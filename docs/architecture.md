@@ -49,8 +49,8 @@ RPC/indexing, snapshots for untrusted fast sync, and production deployment.
 
 ## Modules and dependency direction
 
-Names below are logical modules. If Rust is selected, they become workspace crates
-named `sagittarius-<name>`; no workspace has been created yet.
+Names below are logical modules. Each becomes a Rust workspace crate named
+`sagittarius-<name>` when its milestone starts; `types` and `crypto` exist.
 
 | Module | Responsibility | Interface dependencies |
 | --- | --- | --- |

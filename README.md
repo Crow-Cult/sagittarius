@@ -5,19 +5,33 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **design and planning**. This repository does not yet contain a consensus
-implementation. Hyperliquid is a product and architectural inspiration; Sagittarius
-does not claim HyperBFT compatibility or equivalent performance.
+Status: **M0 protocol review and M1 domain types**. The stack is Rust. The
+consensus protocol is pipelined HotStuff-2; its draft specification awaits review.
+This repository does not yet contain a consensus implementation. Hyperliquid is a
+product and architectural inspiration; Sagittarius does not claim HyperBFT
+compatibility or equivalent performance.
 
 ## Design documents
 
 1. [Scope and architecture](docs/architecture.md) — MVP boundaries, modules, and execution integration.
-2. [Domain model](docs/domain-model.md) — entities, invariants, and validation ownership.
-3. [Interface sketches](docs/interfaces.md) — language-neutral contracts and illustrative Rust types.
-4. [Implementation plan](docs/implementation-plan.md) — milestones, dependencies, and acceptance criteria.
-5. [Verification strategy](docs/verification.md) — invariant tests, simulation, and failure scenarios.
-6. [Decisions and open questions](docs/decisions.md) — proposed defaults, unresolved choices, and sources.
+2. [Consensus protocol](docs/protocol.md) — pipelined HotStuff-2 transition table and safety argument.
+3. [Domain model](docs/domain-model.md) — entities, invariants, and validation ownership.
+4. [Interface sketches](docs/interfaces.md) — language-neutral contracts and illustrative Rust types.
+5. [Implementation plan](docs/implementation-plan.md) — milestones, dependencies, and acceptance criteria.
+6. [Verification strategy](docs/verification.md) — invariant tests, simulation, and failure scenarios.
+7. [Decisions and open questions](docs/decisions.md) — selected stack, unresolved choices, and sources.
 
-Start with the architecture and decision register. Protocol-specific voting,
-locking, timeout, and commit transitions must be specified together before the
-consensus implementation begins. Rust is a recommendation, not a selected language.
+## Workspace
+
+| Crate | Contents |
+| --- | --- |
+| `sagittarius-types` | Domain newtypes, quorum arithmetic, validator sets, canonical codec |
+| `sagittarius-crypto` | BLAKE3 domain-separated hashing, Ed25519 signing and strict verification |
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+Further crates (`config`, `safety`, `pacemaker`, `consensus`, `sim`, ...) are added
+as their milestones start; see the [implementation plan](docs/implementation-plan.md).

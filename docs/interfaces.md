@@ -1,7 +1,8 @@
 # Interface contracts and Rust sketches
 
-These are illustrative design sketches, not compilable source or a language
-decision. Supporting types and error variants are abbreviated. Implementations
+These are illustrative design sketches, not compilable source. Implemented types
+live in the workspace crates and take precedence where they differ. Supporting
+types and error variants are abbreviated. Implementations
 must use private fields and validated constructors as specified in the
 [domain model](domain-model.md).
 
@@ -13,7 +14,7 @@ must use private fields and validated constructors as specified in the
 | Hasher | digest(domain, bytes) | Fixed scheme per protocol version; unambiguous length-delimited preimage. |
 | Signer | sign(authorized_intent) | External effect; only sign intents acknowledged durable by the safety coordinator. |
 | Verifier | verify(key, statement, signature) | Deterministic rejection of malformed keys/signatures and context mismatch. |
-| Aggregator | combine_same_statement(votes), verify_proof(statement, signers, proof) | Scheme-dependent capability; never infer signer weights from signature count. Distinct-statement timeout proof verification is separate. |
+| Aggregator | combine_same_statement(votes), verify_proof(statement, signers, proof) | Scheme-dependent capability; never infer signer weights from signature count. Applies to both QCs and TCs. |
 | LeaderElection | leader(epoch, round) | Total deterministic function over valid active sets and supported rounds. |
 | Consensus | transition(state, input) | Pure state/effect result; no I/O or implicit nondeterminism. |
 | SafetyRules | authorize(candidate, state, ancestry), acknowledge(intent_id) | Returns rejection or pending journal intent; exact lock transitions are protocol-gated. |
@@ -62,7 +63,6 @@ enum CertificateProof {
 struct QuorumCertificate {
     epoch: EpochNumber,
     round: Round,
-    phase: VotePhase,
     block_id: BlockId,
     set_hash: Digest,
     signers: SignerBitmap,
@@ -87,7 +87,6 @@ struct VoteStatement {
     context: ProtocolContext,
     epoch: EpochNumber,
     round: Round,
-    phase: VotePhase,
     block_id: BlockId,
 }
 ```

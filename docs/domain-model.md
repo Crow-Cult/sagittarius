@@ -1,6 +1,7 @@
 # Initial domain model
 
-Status: proposed contracts. Types described here are not implemented. Unless
+Status: proposed contracts. Identity, voting power, quorum arithmetic, and the
+validator set are implemented in `sagittarius-types`; the rest is not. Unless
 explicitly marked future, each invariant needs a validation test before its type
 can be used by consensus. Wire values are untrusted; successful parsing is not
 successful validation. Constructors keep validated fields private.
@@ -56,23 +57,23 @@ executor; proposing a transaction does not remove it permanently.
 | --- | --- | --- |
 | BlockHeader | parent_id, height, round, epoch, proposer, payload_hash, justify, optional logical timestamp | Block validator requires known parent, height = parent.height+1, justify certifies parent, parent QC round matches parent round, and block.round > justify.round. Timestamp is omitted in MVP; future semantics require a protocol rule. |
 | Block | header, payload, derived block_id | Hash/encoding validator computes ID = H(block-domain, context, canonical header). Payload hash matches available bytes. Cached IDs are checked, never trusted. |
-| Proposal | block, optional TC, proposer_signature | Proposal validator checks leader, signature binding the block ID and TC commitment, epoch, and all block invariants. TC necessity and permitted parent selection follow the selected protocol. |
-| Vote | epoch, round, block_id, voter, phase, signature | Verifier checks context, membership, statement, phase, and signature. Safety authorizer reserves at most one block per (epoch,round,phase); initial candidate uses one proposal-vote phase. |
-| QC | epoch, round, block_id, phase, set_hash, signer_bitmap, proof | Certificate verifier rejects unknown/duplicate signers, malformed bitmap/padding, wrong set/context/phase, insufficient power, or invalid proof. QC metadata must match its signed statement and referenced block. |
-| Timeout | epoch, round, sender, high_qc reference/proof, signature | Timeout signature binds high-QC commitment as well as context and round. Validate high QC independently; it cannot refer to a future view relative to the timeout. |
-| TC | epoch, round, signer identities, authenticated timeout statements, proof, selected_high_qc | Verifier requires quorum of unique signers for the same epoch/view, verifies each high-QC binding, and recomputes the selected maximum. Protocol defines tie handling and safe use. |
+| Proposal | block, optional entry TC, proposer_signature | Proposal validator checks leader, signature binding the block ID, epoch, all block invariants, and view-entry evidence: `justify.view == round - 1` or a valid TC for `round - 1` ([protocol](protocol.md) V1). |
+| Vote | epoch, view, block_id, voter, signature | Verifier checks context, membership, statement, and signature. Pipelined HotStuff-2 has one vote kind; safety authorizer reserves at most one block per (epoch, view). |
+| QC | epoch, view, block_id, set_hash, signer_bitmap, proof | Certificate verifier rejects unknown/duplicate signers, malformed bitmap/padding, wrong set/context, insufficient power, or invalid proof. QC view must equal the referenced block's round. |
+| Timeout | epoch, view, sender, signature | Signature binds only context, epoch, and view, so every timeout for a view signs the same statement. |
+| TC | epoch, view, signer_bitmap, proof | Verifier requires quorum power of unique signers over the same timeout statement. |
+| NewView | view, high_qc | Sent to the view's leader after entering by TC. Unsigned; the QC is validated independently and cannot be from a view at or above `view`. |
 
-The phase field prevents accidentally treating a certificate from one voting phase
-as another. If the chosen protocol has multiple phases, its vote slots, signing
-domains, and transitions must be specified explicitly; the initial brief's
-“one vote per round” is not automatically applicable to every two-phase protocol.
+Proposals, votes, and timeouts use distinct signing domains, which prevents one
+signed statement from being replayed as another.
 
 `CertificateProof` supports `IndividualSignatures`, `AggregateSignature`, and
 future `ThresholdSignature` as distinct capabilities. An Ed25519 implementation
-does not fabricate an aggregate signature. Timeouts sign different high-QC
-statements, so they cannot silently use a same-message aggregation API. BLS needs
-appropriate key-registration/rogue-key protection. Threshold signing additionally
-requires a weighted access structure and a key lifecycle, deferred from MVP.
+does not fabricate an aggregate signature. Votes and timeouts both sign one
+statement per certificate, so a later same-message aggregation scheme fits both.
+BLS needs appropriate key-registration/rogue-key protection. Threshold signing
+additionally requires a weighted access structure and a key lifecycle, deferred
+from MVP.
 
 Genesis is a pinned block and a dedicated `GenesisCertificate` variant accepted
 only for that block/context. A normal empty QC never passes verification. MVP
@@ -89,28 +90,27 @@ normalized certificate reference would require a separately specified encoding.
 | Entity | Fields / relations | Invariant and enforcement owner |
 | --- | --- | --- |
 | ConsensusState | current epoch/view, high_qc, block view, pending effects | Reducer processes validated data only and emits deterministic ordered effects. Resource windows bound uncommitted/future data. |
-| SafetyState | version, last vote slots, locked_qc, high_qc, pending sign intent | Safety/storage contracts prevent conflicting authorization, lock regression, and signing before durable acknowledgment. Recovery restores exact signed/authorized bytes. |
+| SafetyState | version, last_voted_view, last_proposed_view, locked_qc, high_qc, pending sign intent | Safety/storage contracts prevent conflicting authorization, lock regression, and signing before durable acknowledgment. Recovery restores exact signed/authorized bytes. |
 | PacemakerState | current_round, timer_generation, base timeout, multiplier, cap, backoff count | Pacemaker ignores stale generations; checked/saturating timeout calculation; only protocol-authorized evidence advances a view. Clock belongs to runtime. |
 | CommitDecision | ordered finalized block IDs, supporting certificates | Commit rule validates required ancestry and certificates before extending committed prefix; never replaces a committed block. |
 | BlockStore / Ledger | block tree, QC index, committed tip, execution cursor | Storage validates parent links, persists atomic updates, preserves proof/recovery data, and prunes only when no safety/sync dependency needs it. |
 | ExecutionResult | block_id, height, state_root, ordered receipts | Executor applies next committed height, matches block identity, and reproduces results on replay. Persisted application cursor advances atomically with application state. |
-| EquivocationEvidence | two signed conflicting statements, offender, epoch/view/phase | Evidence verifier checks same signer and slot, valid signatures, and different block IDs. Duplicate delivery is not evidence. No slashing in MVP. |
+| EquivocationEvidence | two signed conflicting statements, offender, epoch/view/statement kind | Evidence verifier checks same signer and slot, valid signatures, and different block IDs. Duplicate delivery is not evidence. No slashing in MVP. |
 
-The supplied lock predicate—extend the locked block or justify a view higher than
-the lock—is a **candidate**, not the entire voting rule. Likewise, “QC on B and
-its direct child in consecutive rounds commits B” is a candidate commit predicate.
-Their lock-update, timeout, view-entry, ancestry, phase, and recovery rules must be
-derived from one selected protocol. Mixing a two-chain predicate with arbitrary
-HotStuff voting rules is not an approved implementation.
+The vote rule, lock update, and commit predicate come from HotStuff-2 as specified
+in [protocol](protocol.md): vote only if the proposal's certificate ranks at least
+as high as the lock, move the lock to that certificate when voting, and commit a
+block once its child is certified in the next view. The lock is never raised by a
+merely observed certificate; `high_qc` tracks those separately.
 
-High QC only advances by the protocol's defined ordering. For distinct valid QCs
-at equal view/phase, deterministic tie-breaking is not itself a safety proof;
-record evidence and use the protocol-specified handling. Ancestor traversal is
+High QC only advances to a strictly higher view. Distinct valid QCs at the same
+view imply Byzantine power at least `W/3`; record evidence and halt voting rather
+than choosing one. Ancestor traversal is
 bounded and missing ancestry triggers fetching, not optimistic acceptance.
 
 ## Wire and configuration entities
 
-`ConsensusMsg = Proposal | Vote | Timeout | QC | TC | SyncRequest | SyncResponse`.
+`ConsensusMsg = Proposal | Vote | Timeout | TC | NewView | SyncRequest | SyncResponse`.
 Sync responses carry bounded blocks and certificates; every returned object is
 validated as untrusted data. State transfer cannot overwrite finalized history.
 `MempoolMsg = Tx | Batch`; peer discovery is separate.

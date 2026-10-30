@@ -1,0 +1,16 @@
+[package]
+name = "sagittarius-types"
+description = "Domain types, quorum arithmetic, and canonical encoding for Sagittarius"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 # Verification strategy
 
 This is a test specification, not a report of executed consensus tests. There is
-no implementation yet. If Rust is selected, use unit tests plus `proptest` for
+no consensus implementation yet. Use Rust unit tests plus `proptest` for
 generated schedules and values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
@@ -11,14 +11,15 @@ generated schedules and values; preserve failing seeds and minimized traces.
 | Identity/membership | Key-derived ID mismatch; duplicate IDs/keys; wrong ordering; empty/zero-weight set; inactive member; maximum size; checked sum overflow. |
 | Quorum math | W=1,2,3,4,5,6,7 gives quorum 1,2,3,3,4,5,5 and weak quorum 1,1,2,2,2,3,3; boundary totals; no double counting; unknown signer. |
 | Weighted fault model | Few heavy validators versus many light ones; count quorum without power fails; quorum intersection contains honest power when 3B<W. |
-| Encoding/crypto | Golden bytes/hashes; alternate encodings; trailing bytes; bad signatures; chain/version/domain/phase/epoch replay; scheme mismatch; key registration rules. |
+| Encoding/crypto | Golden bytes/hashes; alternate encodings; trailing bytes; bad signatures; chain/version/domain/statement-kind/epoch replay; scheme mismatch; key registration rules. |
 | QC | Exact quorum passes; one power unit below fails; bitmap length/padding, signature count/order, wrong set hash, malformed proof, wrong block/view. |
-| TC | Mixed views/epochs; duplicate sender; high-QC substitution; invalid embedded QC; falsely declared maximum; future QC; equal-view conflict handling. |
+| TC | Mixed views/epochs; duplicate sender; one power unit below quorum; signature over a different view or context. |
+| HotStuff-2 view change | Leader entering by TC waits before proposing; early proposal when a previous-view QC arrives; `NewView` with invalid or future QC; QC withheld by a Byzantine aggregator and revealed after the wait raises `high_qc` but not the lock; proposal without valid entry evidence rejected. |
 | Genesis/epochs | Forged empty QC rejected; only pinned genesis accepted; arbitrary epoch/set injection rejected; live membership change rejected. |
 | Blocks/proposals | Wrong parent/height/QC/view/leader/signature/payload hash; missing ancestors; oversized or unavailable payload; malformed reference batches. |
 | Rounds/timers | Stale and duplicate timers; monotonic views; checked u64 exhaustion; backoff cap; old generation after cancellation; invalid evidence cannot advance view. |
 | Safety | Same-slot conflicting votes; invalid lock override; cross-fork ancestry; pending write race; failure before/after persistence and signing; duplicate acknowledgments; recovery with exact intent. |
-| Commit | Selected protocol's positive and negative traces; conflicting branches; nonconsecutive views where relevant; wrong phase; skipped ancestor; duplicate finality; prefix-only extension. |
+| Commit | Selected protocol's positive and negative traces; conflicting branches; certified child in a nonconsecutive view does not commit; skipped ancestor; duplicate finality; prefix-only extension. |
 | Mempool | ID duplicates; per-sender gaps; eligibility; deterministic local policy under same inputs; exact byte/count limits; eviction/replacement; committed removal. |
 | Execution | Same ordered history yields same roots/receipts; rejected tx semantics; duplicate apply; wrong block at existing height; crash recovery cursor; stalled executor. |
 | Sync/storage | Untrusted response injection; truncation; orphan flood; finalize atomicity; pruning preserves lock/proof dependencies; fetch bounds; recovery resumes correct tip. |
@@ -57,7 +58,8 @@ split with no quorum; partition healing; repeated view changes; lagging recovery
 crash before journal acknowledgment, after acknowledgment, after signing, and
 before send; crash during finality/execution persistence; competing valid-looking
 forks; duplicate and out-of-order traffic; payload withholding; unequal stake;
-resource floods. Exceeding the Byzantine bound is a separate negative-assumption
+resource floods; the two-phase HotStuff livelessness schedule from the Twins
+liveness study, which the HotStuff-2 leader wait must defeat. Exceeding the Byzantine bound is a separate negative-assumption
 experiment, not a failure of the claimed model.
 
 ## Safety and progress criteria

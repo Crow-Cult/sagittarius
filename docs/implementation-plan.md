@@ -1,7 +1,8 @@
 # Implementation plan
 
-Status: proposed backlog. Documentation is the only delivered stage. All code,
-tests, simulations, benchmarks, and devnet capabilities below remain unimplemented.
+Status: M0 protocol draft written ([protocol](protocol.md)); M1 workspace started
+with `sagittarius-types` and `sagittarius-crypto`. Everything from M2 onward is
+unimplemented.
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -27,7 +28,7 @@ three-chain baseline before proceeding; do not silently change the target.
 
 Depends on M0 for phase/wire definitions; generic modeling can start earlier.
 
-Tasks: create workspace if Rust is selected; implement bounded raw/validated
+Tasks: create the Rust workspace; implement bounded raw/validated
 types, canonical encoding, genesis validation, quorum arithmetic, crypto traits,
 individual-signature proof adapter if selected, module interfaces, and mocks.
 
