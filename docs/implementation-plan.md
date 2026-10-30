@@ -1,0 +1,107 @@
+# Implementation plan
+
+Status: proposed backlog. Documentation is the only delivered stage. All code,
+tests, simulations, benchmarks, and devnet capabilities below remain unimplemented.
+Milestones are ordered by dependency; no calendar estimates or performance claims
+are assumed.
+
+## M0 — Freeze the protocol contract
+
+Tasks:
+
+- Choose one published protocol/version and obtain its full specification.
+- Document proposal, vote phases, lock update, QC/TC handling, view entry, leader
+  transition, parent selection, commit predicate, genesis, and recovery transitions.
+- Review the supplied two-chain candidate against that complete protocol; do not
+  label it HotStuff-2 solely because it uses two consecutive certificates.
+- Resolve language, initial crypto/hash/encoding, leader schedule, and test limits.
+- Write cross-view safety scenarios and an argument connecting quorum intersection
+  to lock preservation; define the assumptions needed for progress.
+
+Exit gate: a reviewed protocol decision with source/version references, a complete
+transition table, signed-byte definitions, and no unresolved safety-critical rule.
+If two-chain design remains unresolved, explicitly choose and document a complete
+three-chain baseline before proceeding; do not silently change the target.
+
+## M1 — Domain types and contracts
+
+Depends on M0 for phase/wire definitions; generic modeling can start earlier.
+
+Tasks: create workspace if Rust is selected; implement bounded raw/validated
+types, canonical encoding, genesis validation, quorum arithmetic, crypto traits,
+individual-signature proof adapter if selected, module interfaces, and mocks.
+
+Exit gate: every invariant in the domain model maps to a passing test; malformed
+encoding and membership proofs are rejected; golden byte/hash/signature vectors
+are stable; consensus dependency checks exclude I/O implementations.
+
+## M2 — Deterministic consensus and safety journal
+
+Depends on M1. Implement the selected protocol's reducer, block tree, leader
+schedule, logical pacemaker, safety intents, acknowledgment/signing handshake,
+certificate collection, ancestor fetch effects, and finality output.
+
+Exit gate: identical traces give identical effects; healthy fixtures commit;
+duplicate/reordered events cannot double-vote or double-apply; missing ancestry
+blocks acceptance; modeled crashes at every signing boundary preserve safety.
+
+## M3 — Adversarial simulator: consensus MVP
+
+Depends on M2. Implement N-node virtual scheduling, deterministic seeds and trace
+replay, Byzantine actors, partitions, message loss/reordering/duplication,
+bounded queues, journal crashes, and a deterministic toy executor. Start with
+four equal-weight nodes and one faulty actor, then seven nodes/two faulty actors
+and unequal-weight configurations satisfying the power assumption.
+
+Exit gate: invariant/property scenarios in [verification](verification.md) pass;
+honest commits share one prefix; honest execution roots match at equal committed
+heights; progress resumes after a modeled GST under explicit delay/scheduling
+assumptions. Deliver a repeatable demo and saved fault traces. This is the initial
+consensus MVP, not a deployable blockchain.
+
+## M4 — Durable multi-process devnet
+
+Depends on M3. Implement real bounded transport, authentication, persistent journal
+and ledger, restart recovery, incremental sync from genesis/known finalized
+history, basic transaction submission, and metrics. Keep production key handling
+separate from simulation keys. Demonstrate at least four independently running
+validators with a failed/restarted node.
+
+Exit gate: actual process termination around writes/signing never produces a
+conflicting vote; disk errors stop unsafe work; lagging nodes catch up; unavailable
+quorum produces an observable stall without conflicting finality. Load tests
+report hardware, topology, payload sizes, validator powers, fault conditions, and
+latency distributions. Targets are set before judging performance.
+
+## M5 — Order-book core specification and integration
+
+Depends on stable consensus/execution contracts. Specify accounts, assets,
+fixed-point arithmetic, transaction authorization/nonces, order types, price-time
+priority, partial fills, cancels, fees, balances, and deterministic rejection.
+Decide spot versus derivatives before adding margin/liquidation requirements.
+
+Integrate the core through `Executor`; replay finalized history to reconstruct
+the same book and balances. Decide certified state-root semantics before providing
+state proofs. Add index/query APIs outside consensus.
+
+Exit gate: replay equivalence, balance/asset conservation subject to explicit fee
+rules, deterministic matching, rejection behavior, and agreement across nodes.
+Consensus tests continue to pass without depending on matching internals.
+
+## First implementation backlog
+
+| ID | Work item | Dependency | Evidence of completion |
+| --- | --- | --- | --- |
+| SPEC-01 | Protocol decision and transition table | None | M0 review artifacts |
+| SPEC-02 | Encoding, domains, and genesis manifest | SPEC-01 | Canonical format and examples |
+| TYPE-01 | IDs, weights, membership, round/height types | SPEC-02 | Boundary and duplicate tests |
+| CERT-01 | Signature verifier and QC/TC validation | TYPE-01 | Valid/malformed weighted fixtures |
+| SAFE-01 | Durable intent and recovery model | SPEC-01, TYPE-01 | Crash/retry and concurrent-input tests |
+| CORE-01 | Reducer, safety, logical pacemaker | CERT-01, SAFE-01 | Protocol trace tests |
+| SIM-01 | Virtual scheduler and network/journal mocks | TYPE-01 | Seed replay and fault injection |
+| EXEC-01 | Toy executor and commit cursor | TYPE-01 | Root equality and idempotent replay |
+| MVP-01 | Integrated adversarial demonstration | CORE-01, SIM-01, EXEC-01 | M3 acceptance report |
+
+Changing membership, switching crypto, or changing commit rules requires a new
+protocol/configuration decision and new verification evidence. Interface
+modularity does not make these changes safe to activate mid-epoch.
