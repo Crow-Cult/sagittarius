@@ -1,0 +1,65 @@
+//! Hash domains.
+
+/// Hash domains. Each context string is part of protocol version 0 and must
+/// never change; a new meaning needs a new domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Domain {
+    ValidatorId,
+    ValidatorSet,
+    ProtocolConfig,
+    BlockId,
+    Payload,
+    Transaction,
+    ProposalSignature,
+    VoteSignature,
+    TimeoutSignature,
+    LeaderElection,
+    AccountId,
+    TransactionSignature,
+}
+
+impl Domain {
+    pub const ALL: [Self; 12] = [
+        Self::ValidatorId,
+        Self::ValidatorSet,
+        Self::ProtocolConfig,
+        Self::BlockId,
+        Self::Payload,
+        Self::Transaction,
+        Self::ProposalSignature,
+        Self::VoteSignature,
+        Self::TimeoutSignature,
+        Self::LeaderElection,
+        Self::AccountId,
+        Self::TransactionSignature,
+    ];
+
+    pub const fn context(self) -> &'static str {
+        match self {
+            Self::ValidatorId => "sagittarius 2026-10-30 v0 validator-id",
+            Self::ValidatorSet => "sagittarius 2026-10-30 v0 validator-set",
+            Self::ProtocolConfig => "sagittarius 2026-10-30 v0 protocol-config",
+            Self::BlockId => "sagittarius 2026-10-30 v0 block-id",
+            Self::Payload => "sagittarius 2026-10-30 v0 payload",
+            Self::Transaction => "sagittarius 2026-10-30 v0 transaction",
+            Self::ProposalSignature => "sagittarius 2026-10-30 v0 proposal-signature",
+            Self::VoteSignature => "sagittarius 2026-10-30 v0 vote-signature",
+            Self::TimeoutSignature => "sagittarius 2026-10-30 v0 timeout-signature",
+            Self::LeaderElection => "sagittarius 2026-10-30 v0 leader-election",
+            Self::AccountId => "sagittarius 2026-10-31 v0 account-id",
+            Self::TransactionSignature => "sagittarius 2026-10-31 v0 transaction-signature",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn context_strings_are_distinct() {
+        let contexts: HashSet<_> = Domain::ALL.iter().map(|d| d.context()).collect();
+        assert_eq!(contexts.len(), Domain::ALL.len());
+    }
+}

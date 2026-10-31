@@ -1,0 +1,53 @@
+//! Hash and signature capabilities, implemented by `sagittarius-crypto`.
+//!
+//! Every node in a network uses the same implementations, fixed by the protocol
+//! version. The traits exist so that verification logic can live next to the
+//! types it protects without this crate depending on a cryptography library.
+
+use std::fmt;
+
+use crate::domain::Domain;
+use crate::primitives::{Digest, PublicKeyBytes, SignatureBytes};
+
+pub trait Hasher {
+    fn digest(&self, domain: Domain, bytes: &[u8]) -> Digest;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureError {
+    /// The key cannot be used for verification (malformed or weak).
+    InvalidKey,
+    BadSignature,
+}
+
+impl fmt::Display for SignatureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey => write!(f, "invalid public key"),
+            Self::BadSignature => write!(f, "signature verification failed"),
+        }
+    }
+}
+
+impl std::error::Error for SignatureError {}
+
+/// Verifies a signature over the digest of `statement` in `domain`.
+pub trait Verifier {
+    fn verify(
+        &self,
+        key: &PublicKeyBytes,
+        domain: Domain,
+        statement: &[u8],
+        signature: &SignatureBytes,
+    ) -> Result<(), SignatureError>;
+}
+
+/// Signs the digest of `statement` in `domain`.
+///
+/// This is the raw capability. Consensus signs votes, timeouts, and proposals
+/// only through the durable-intent path (M2), never by calling this directly.
+pub trait Signer {
+    fn public_key(&self) -> PublicKeyBytes;
+
+    fn sign(&self, domain: Domain, statement: &[u8]) -> SignatureBytes;
+}

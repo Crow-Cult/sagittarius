@@ -513,11 +513,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sagittarius-config"
+version = "0.1.0"
+dependencies = [
+ "sagittarius-crypto",
+ "sagittarius-types",
+]
+
+[[package]]
 name = "sagittarius-crypto"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
+ "sagittarius-types",
+]
+
+[[package]]
+name = "sagittarius-testkit"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "proptest",
+ "sagittarius-config",
+ "sagittarius-crypto",
  "sagittarius-types",
 ]
 

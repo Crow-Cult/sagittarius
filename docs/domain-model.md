@@ -1,7 +1,10 @@
 # Initial domain model
 
-Status: proposed contracts. Identity, voting power, quorum arithmetic, and the
-validator set are implemented in `sagittarius-types`; the rest is not. Unless
+Status: the identity, transaction, payload, block, certificate, message, and
+configuration rows are implemented (M1) in `sagittarius-types` and
+`sagittarius-config`, with tests listed in the
+[M1 coverage map](verification.md#m1-coverage). Safety, progress, and committed
+state rows are contracts or later milestones. Unless
 explicitly marked future, each invariant needs a validation test before its type
 can be used by consensus. Wire values are untrusted; successful parsing is not
 successful validation. Constructors keep validated fields private.

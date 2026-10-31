@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Golden vectors for Sagittarius protocol version 0.
+
+An independent implementation of the encodings in docs/protocol.md, written
+from the spec rather than from the Rust code. It writes
+crates/testkit/tests/vectors/v0.txt as `name hex` lines; the Rust test
+crates/testkit/tests/vectors.rs recomputes every entry.
+
+    python3 tools/vectors/gen.py          # regenerate the file
+    python3 tools/vectors/gen.py --check  # fail if the file differs
+"""
+
+import argparse
+import difflib
+import struct
+import sys
+from pathlib import Path
+
+import blake3
+from nacl.signing import SigningKey
+
+OUTPUT = Path(__file__).resolve().parents[2] / "crates/testkit/tests/vectors/v0.txt"
+
+CONTEXTS = {
+    "validator-id": "sagittarius 2026-10-30 v0 validator-id",
+    "validator-set": "sagittarius 2026-10-30 v0 validator-set",
+    "protocol-config": "sagittarius 2026-10-30 v0 protocol-config",
+    "block-id": "sagittarius 2026-10-30 v0 block-id",
+    "payload": "sagittarius 2026-10-30 v0 payload",
+    "transaction": "sagittarius 2026-10-30 v0 transaction",
+    "proposal-signature": "sagittarius 2026-10-30 v0 proposal-signature",
+    "vote-signature": "sagittarius 2026-10-30 v0 vote-signature",
+    "timeout-signature": "sagittarius 2026-10-30 v0 timeout-signature",
+    "leader-election": "sagittarius 2026-10-30 v0 leader-election",
+    "account-id": "sagittarius 2026-10-31 v0 account-id",
+    "transaction-signature": "sagittarius 2026-10-31 v0 transaction-signature",
+}
+
+
+def h(domain, data):
+    return blake3.blake3(data, derive_key_context=CONTEXTS[domain]).digest()
+
+
+def u8(v):
+    return struct.pack(">B", v)
+
+
+def u16(v):
+    return struct.pack(">H", v)
+
+
+def u32(v):
+    return struct.pack(">I", v)
+
+
+def u64(v):
+    return struct.pack(">Q", v)
+
+
+def u128(v):
+    return v.to_bytes(16, "big")
+
+
+def byte_string(b):
+    return u32(len(b)) + b
+
+
+def sequence(items):
+    return u32(len(items)) + b"".join(items)
+
+
+def option(encoded):
+    return b"\x00" if encoded is None else b"\x01" + encoded
+
+
+def keypair(seed):
+    sk = SigningKey(bytes([seed]) * 32)
+    return sk, bytes(sk.verify_key)
+
+
+def sign(sk, domain, statement):
+    return sk.sign(h(domain, statement)).signature
+
+
+def build():
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    # Genesis: seeds 1..4 with powers 1..4, default timing and limits.
+    validators = []
+    for seed in range(1, 5):
+        sk, pk = keypair(seed)
+        validators.append(
+            {"id": h("validator-id", pk), "pk": pk, "power": seed, "sk": sk}
+        )
+    validators.sort(key=lambda v: v["id"])
+    entries = [v["id"] + v["pk"] + u64(v["power"]) for v in validators]
+    total = sum(v["power"] for v in validators)
+
+    timing = u64(250) + u64(1000) + u64(30000)
+    limits = u32(65536) + u32(10000) + u32(4194304) + u32(64)
+    config = u16(0) + sequence(entries) + timing + limits
+    chain_id = h("protocol-config", config)
+    context = chain_id + u16(0)
+    set_hash = h("validator-set", u64(0) + sequence(entries))
+    emit("genesis_config", config)
+    emit("chain_id", chain_id)
+    emit("context", context)
+    emit("validator_set_hash", set_hash)
+
+    def block_id(header):
+        return h("block-id", context + header)
+
+    empty_payload = u32(0)
+    empty_payload_hash = h("payload", empty_payload)
+    genesis_header = (
+        bytes(32) + u64(0) + u64(0) + u64(0) + bytes(32) + empty_payload_hash + b"\x00"
+    )
+    genesis_id = block_id(genesis_header)
+    emit("genesis_header", genesis_header)
+    emit("genesis_id", genesis_id)
+
+    def leader_index(view):
+        digest = h("leader-election", set_hash + u64(0) + u64(view))
+        point = int.from_bytes(digest, "big") % total
+        cumulative = 0
+        for index, v in enumerate(validators):
+            cumulative += v["power"]
+            if point < cumulative:
+                return index
+        raise AssertionError("point below total power")
+
+    # Toy transaction (decision D-17).
+    tx_sk, tx_pk = keypair(9)
+    body = b"hello"
+    tx_preimage = context + tx_pk + u64(1) + byte_string(body)
+    tx_signature = sign(tx_sk, "transaction-signature", tx_preimage)
+    tx = tx_pk + u64(1) + byte_string(body) + tx_signature
+    emit("tx", tx)
+    emit("tx_id", h("transaction", tx_preimage))
+    emit("tx_account_id", h("account-id", tx_pk))
+
+    payload = u32(1) + byte_string(tx)
+    payload_hash = h("payload", payload)
+    emit("payload", payload)
+    emit("payload_hash", payload_hash)
+
+    # Block 1: child of genesis in round 1.
+    leader1 = validators[leader_index(1)]
+    block1_header = (
+        genesis_id
+        + u64(1)
+        + u64(1)
+        + u64(0)
+        + leader1["id"]
+        + payload_hash
+        + b"\x00"
+    )
+    block1_id = block_id(block1_header)
+    block1 = block1_header + payload
+    emit("block1_header", block1_header)
+    emit("block1_id", block1_id)
+    emit("block1", block1)
+
+    # Votes and QC_1 for block 1, signed by every validator.
+    all_signers = u128((1 << len(validators)) - 1)
+    vote_statement = context + u64(0) + u64(1) + block1_id
+    vote_signatures = [sign(v["sk"], "vote-signature", vote_statement) for v in validators]
+    vote = u64(0) + u64(1) + block1_id + validators[0]["id"] + vote_signatures[0]
+    qc1 = u64(0) + u64(1) + block1_id + all_signers + b"\x00" + b"".join(vote_signatures)
+    emit("vote_statement", vote_statement)
+    emit("vote_digest", h("vote-signature", vote_statement))
+    emit("vote_signature", vote_signatures[0])
+    emit("vote", vote)
+    emit("qc1", qc1)
+
+    # View 2 times out.
+    timeout_statement = context + u64(0) + u64(2)
+    timeout_signatures = [
+        sign(v["sk"], "timeout-signature", timeout_statement) for v in validators
+    ]
+    timeout = u64(0) + u64(2) + validators[0]["id"] + timeout_signatures[0]
+    tc2 = u64(0) + u64(2) + all_signers + b"\x00" + b"".join(timeout_signatures)
+    emit("timeout_statement", timeout_statement)
+    emit("timeout_digest", h("timeout-signature", timeout_statement))
+    emit("timeout", timeout)
+    emit("tc2", tc2)
+
+    # Block 2 in round 3, justified by QC_1 and entered with TC_2.
+    leader3 = validators[leader_index(3)]
+    block2_header = (
+        block1_id
+        + u64(2)
+        + u64(3)
+        + u64(0)
+        + leader3["id"]
+        + empty_payload_hash
+        + b"\x01"
+        + qc1
+    )
+    block2_id = block_id(block2_header)
+    proposal_statement = context + u64(0) + u64(3) + block2_id
+    proposal_signature = sign(leader3["sk"], "proposal-signature", proposal_statement)
+    proposal = block2_header + empty_payload + option(tc2) + proposal_signature
+    emit("block2_header", block2_header)
+    emit("block2_id", block2_id)
+    emit("proposal_statement", proposal_statement)
+    emit("proposal_digest", h("proposal-signature", proposal_statement))
+    emit("proposal_signature", proposal_signature)
+    emit("proposal", proposal)
+
+    new_view = u64(3) + b"\x01" + qc1
+    sync_committed = u64(7) + b"\x01" + u64(1) + u32(2)
+    sync_ancestors = u64(8) + b"\x00" + block2_id + u32(2)
+    sync_response = u64(7) + sequence([block1]) + option(qc1)
+    emit("new_view", new_view)
+    emit("sync_request_committed", sync_committed)
+    emit("sync_request_ancestors", sync_ancestors)
+    emit("sync_response", sync_response)
+
+    for tag, (name, body) in enumerate(
+        [
+            ("proposal", proposal),
+            ("vote", vote),
+            ("timeout", timeout),
+            ("timeout_certificate", tc2),
+            ("new_view", new_view),
+            ("sync_request", sync_committed),
+            ("sync_response", sync_response),
+        ]
+    ):
+        emit(f"msg_{name}", u8(tag) + body)
+
+    emit("leader_indices_v1_v32", bytes(leader_index(v) for v in range(1, 33)))
+    return out
+
+
+def render(vectors):
+    lines = ["# Generated by tools/vectors/gen.py. Do not edit."]
+    lines += [f"{name} {value.hex()}" for name, value in vectors]
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="diff instead of writing")
+    args = parser.parse_args()
+
+    text = render(build())
+    if not args.check:
+        OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+        OUTPUT.write_text(text)
+        print(f"wrote {OUTPUT}")
+        return 0
+
+    current = OUTPUT.read_text() if OUTPUT.exists() else ""
+    if current == text:
+        print(f"{OUTPUT} is up to date")
+        return 0
+    diff = difflib.unified_diff(
+        current.splitlines(keepends=True),
+        text.splitlines(keepends=True),
+        "checked-in",
+        "generated",
+    )
+    sys.stdout.writelines(diff)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,7 +1,7 @@
 # Decisions and open questions
 
 Status: updated 2026-10-31. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-26 were selected by the user;
+on-chain order-book core later. Decisions D-08 to D-31 were selected by the user;
 D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
@@ -39,6 +39,11 @@ D-01 to D-07 are working scope directions.
 | D-24 | Protocol context = `chain_id` (BLAKE3 of the canonical genesis config, 32 bytes) and `protocol_version` (`u16`, currently 0) | One value serves as both chain ID and config hash. |
 | D-25 | Certificates: epoch, view, (block ID), fixed 16-byte signer bitmap, proof tag, signatures in bitmap order; no validator set hash | Encodings in [protocol](protocol.md#encodings-and-signed-bytes). |
 | D-26 | M0 closes when TLC verifies the safety invariant: 4 validators with 1 Byzantine, views up to 6, plus an unequal-weight configuration | Passed 2026-10-31: equal weights at 6 views, a 3-validator unequal-weight set at 6 views, and a 4-validator unequal-weight set at 5 views (6 views is out of exhaustive reach); results in [protocol](protocol.md#safety-model-check). Liveness is argued on paper and tested in the simulator, not model-checked. |
+| D-27 | `sagittarius-types` defines the `Hasher`, `Verifier`, and `Signer` traits, the hash `Domain` list, and generic certificate, block, and proposal verification; `sagittarius-crypto` implements the traits | Trusted wrappers (`VerifiedQc`, `VerifiedTc`, `ValidatedBlock`, `ValidatedProposal`) are constructed only by that verification code. `types` keeps zero dependencies. |
+| D-28 | Genesis is a canonical binary value built in Rust; no human-readable format in M1 | The chain ID hashes exactly the bytes nodes validate. A text format is M4 tooling and must convert to the same bytes. |
+| D-29 | Sync has two requests: ancestors of a block ID, and committed blocks by height range; responses are bounded and carry a certificate for the last block | Covers missing parents (M2) and catch-up (M4) with one message pair. Encodings in [protocol](protocol.md#sync-and-the-message-envelope). |
+| D-30 | CI runs on GitHub Actions with the toolchain pinned to 1.89.0 | fmt, clippy with warnings denied, tests, `cargo-deny`, the core-crate I/O dependency check, the golden-vector cross-check, and TLC. Requiring CI on `main` is a branch-protection setting. |
+| D-31 | Default limits: 64 KiB per transaction; 10,000 transactions and 4 MiB of payload per block; 64 blocks per sync response | Genesis-bound and overridable per chain up to protocol maxima (64 MiB payload, 1,048,576 transactions, 1,024 sync blocks). |
 
 ## Unresolved choices
 

@@ -1,6 +1,6 @@
-use sagittarius_types::{Digest, Encode, Round, Validator, ValidatorSet};
+use sagittarius_types::{Digest, Domain, Encode, Round, Validator, ValidatorSet};
 
-use crate::hash::{Domain, digest};
+use crate::hash::digest;
 
 /// Stake-weighted leader for `view` in `set`'s epoch.
 ///

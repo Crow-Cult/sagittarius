@@ -1,9 +1,9 @@
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use sagittarius_types::{PublicKeyBytes, SignatureBytes};
+use sagittarius_types::{Domain, PublicKeyBytes, SignatureBytes, SignatureError, Signer, Verifier};
 
-use crate::hash::{Domain, digest};
+use crate::hash::digest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyError {
@@ -40,6 +40,31 @@ impl fmt::Display for VerifyError {
 }
 
 impl std::error::Error for VerifyError {}
+
+impl From<VerifyError> for SignatureError {
+    fn from(error: VerifyError) -> Self {
+        match error {
+            VerifyError::Key(_) => Self::InvalidKey,
+            VerifyError::BadSignature => Self::BadSignature,
+        }
+    }
+}
+
+/// Strict Ed25519 verification over BLAKE3 domain digests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ed25519Verifier;
+
+impl Verifier for Ed25519Verifier {
+    fn verify(
+        &self,
+        key: &PublicKeyBytes,
+        domain: Domain,
+        statement: &[u8],
+        signature: &SignatureBytes,
+    ) -> Result<(), SignatureError> {
+        verify(key, domain, statement, signature).map_err(SignatureError::from)
+    }
+}
 
 /// Checks a key for registration in a validator set.
 pub fn validate_public_key(key: &PublicKeyBytes) -> Result<(), KeyError> {
@@ -88,6 +113,16 @@ impl Ed25519Signer {
     pub fn sign(&self, domain: Domain, statement: &[u8]) -> SignatureBytes {
         let digest = digest(domain, statement);
         SignatureBytes::new(self.key.sign(digest.as_bytes()).to_bytes())
+    }
+}
+
+impl Signer for Ed25519Signer {
+    fn public_key(&self) -> PublicKeyBytes {
+        Ed25519Signer::public_key(self)
+    }
+
+    fn sign(&self, domain: Domain, statement: &[u8]) -> SignatureBytes {
+        Ed25519Signer::sign(self, domain, statement)
     }
 }
 

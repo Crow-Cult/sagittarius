@@ -1,9 +1,11 @@
 # Implementation plan
 
-Status: M0 complete: the [protocol](protocol.md) is specified and its safety rules
-pass the TLC model check in `spec/tla/`. M1 is in progress with
-`sagittarius-types` and `sagittarius-crypto`. Everything from M2 onward is
-unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+Status: M0 and M1 complete. The [protocol](protocol.md) is specified and its
+safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
+crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
+`sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
+gate evidence is the [M1 coverage map](verification.md#m1-coverage). Everything
+from M2 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -29,7 +31,7 @@ transition table, signed-byte definitions, and no unresolved safety-critical rul
 If two-chain design remains unresolved, explicitly choose and document a complete
 three-chain baseline before proceeding; do not silently change the target.
 
-## M1 — Domain types and contracts
+## M1 — Domain types and contracts (done)
 
 Depends on M0 for phase/wire definitions; generic modeling can start earlier.
 

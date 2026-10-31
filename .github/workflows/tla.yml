@@ -1,0 +1,36 @@
+name: TLA+
+
+on:
+  push:
+    branches: [main]
+    paths: ["spec/tla/**", ".github/workflows/tla.yml"]
+  pull_request:
+    paths: ["spec/tla/**", ".github/workflows/tla.yml"]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tlc:
+    name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'all configurations' || 'negative controls' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: spec/tla/.tools
+          key: tla2tools-${{ hashFiles('spec/tla/run.sh') }}
+      # Changes run the configurations that finish in seconds; the nightly and
+      # manual runs include the passing configurations (about an hour).
+      - if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: spec/tla/run.sh nolock broken witness_commit witness_fork
+      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: spec/tla/run.sh

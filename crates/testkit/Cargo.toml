@@ -1,0 +1,20 @@
+[package]
+name = "sagittarius-testkit"
+description = "Deterministic keys, fixtures, and in-memory mocks for testing Sagittarius. Not for production."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+sagittarius-types.workspace = true
+sagittarius-crypto.workspace = true
+sagittarius-config.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

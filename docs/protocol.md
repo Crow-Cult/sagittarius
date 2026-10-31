@@ -304,7 +304,78 @@ Certificates carry no validator set hash: the epoch selects the set, and the set
 is fixed by the chain ID (decision D-25). The 128-validator limit makes the signer
 bitmap a fixed 16 bytes. Consensus treats transaction bytes as opaque; their
 format is decision D-17 and is validated by execution. The entry TC is not covered
-by the proposal signature because it authenticates itself.
+by the proposal signature because it authenticates itself. A proposal carries an
+entry TC only when its `justify` is not from view `round - 1`; a superfluous TC is
+rejected so that each proposal has one encoding.
+
+### Genesis
+
+```text
+GenesisConfig = protocol_version u16
+              ‖ validators Vec<ValidatorEntry>      (id [32] ‖ public_key [32] ‖ power u64)
+              ‖ delta_ms u64 ‖ base_ms u64 ‖ cap_ms u64
+              ‖ max_tx_bytes u32 ‖ max_block_txs u32 ‖ max_payload_bytes u32
+              ‖ max_sync_blocks u32
+chain_id      = BLAKE3(ProtocolConfig domain, GenesisConfig)
+
+GenesisHeader = BlockHeader with parent_id = 0^32, height 0, round 0, epoch 0,
+                proposer = 0^32, payload_hash = payload_hash(empty Payload),
+                justify = 0x00
+genesis_id    = block_id(GenesisHeader)
+```
+
+The genesis validator set is epoch 0; entries are in ascending ID order and every
+key must pass registration (no weak keys). Genesis validation requires
+`protocol_version = 0`, `delta_ms > 0`, `base_ms >= 4 · delta_ms`,
+`cap_ms >= base_ms`, every limit positive, `max_tx_bytes <= max_payload_bytes`,
+and every limit at or below its protocol maximum: 64 MiB payload, 1,048,576
+transactions per block, 1,024 blocks per sync response. Defaults (decision D-31):
+`delta_ms` 250, `base_ms` 1000, `cap_ms` 30000, `max_tx_bytes` 65,536,
+`max_block_txs` 10,000, `max_payload_bytes` 4,194,304, `max_sync_blocks` 64.
+Genesis is a canonical binary value (decision D-28); a human-readable form is an
+M4 tooling concern and must convert to exactly these bytes.
+
+`ParentCertificate` tag `0x00` is valid only in a header whose `parent_id` is
+`genesis_id`. It never verifies as a certificate for any other block.
+
+### Toy transactions (decision D-17)
+
+Payload entries are opaque to consensus. The MVP executor reads each entry as:
+
+```text
+Transaction  = sender [32] ‖ nonce u64 ‖ body bytes ‖ signature [64]
+TxPreimage   = context ‖ sender [32] ‖ nonce u64 ‖ body bytes
+tx_id        = BLAKE3(Transaction domain, TxPreimage)
+signature    = Ed25519(BLAKE3(TransactionSignature domain, TxPreimage))
+account_id   = BLAKE3(AccountId domain, sender)
+```
+
+`body bytes` is length-prefixed like every byte string. The whole encoded
+transaction must fit in `max_tx_bytes`.
+
+### Sync and the message envelope
+
+```text
+SyncRequest  = request_id u64 ‖ (0x00 ‖ block_id [32] ‖ max u32       ancestors
+                               | 0x01 ‖ from_height u64 ‖ max u32)    committed range
+SyncResponse = request_id u64 ‖ blocks Vec<Block> ‖ tip_qc Option<QuorumCertificate>
+Block        = BlockHeader ‖ Payload
+
+ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 Timeout | 0x03 TimeoutCertificate
+             | 0x04 NewView | 0x05 SyncRequest | 0x06 SyncResponse
+```
+
+An ancestors request asks for `block_id` and up to `max - 1` of its ancestors,
+newest first, for a node missing a parent. A committed-range request asks for up
+to `max` committed blocks in ascending height from `from_height`, for catch-up;
+`tip_qc` certifies the last returned block so the receiver can check the commit
+rule on it (decision D-29). `max` and the response length are at most
+`max_sync_blocks`. Every returned block is validated like any untrusted block.
+
+Decoding applies the genesis limits before allocating: payload entry count, entry
+length, and total payload bytes; sync block count; and the signature count, which
+is the bitmap's popcount and so at most 128. Authenticating the sender and
+binding the envelope to a chain are transport concerns (M4).
 
 ## Safety model check
 
@@ -368,5 +439,5 @@ M0 is complete.
 | --- | --- | --- |
 | Timer bound and `Δ` | D-22: `Δ` = 250 ms, `base >= 4Δ`, adaptive leader wait | None for M0; simulator scenarios in M3. |
 | Conflicting certificates | D-23: record evidence and halt (H1) | None for M0. |
-| Signed bytes | D-24, D-25: encodings above | Golden vectors when M1 implements the types. |
+| Signed bytes | D-24, D-25: encodings above | Done in M1: `crates/testkit/tests/vectors/v0.txt`, generated independently by `tools/vectors/gen.py` and reproduced by the Rust types. |
 | Review | D-26: TLC model check of safety | Done; see [safety model check](#safety-model-check). |

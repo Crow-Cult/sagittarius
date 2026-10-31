@@ -1,0 +1,69 @@
+//! Protocol context bound into every signature and block ID.
+
+use crate::codec::{Decode, DecodeError, Encode, Reader};
+use crate::primitives::ChainId;
+
+/// The only protocol version this implementation accepts.
+pub const PROTOCOL_VERSION: u16 = 0;
+
+/// `chain_id ‖ protocol_version`, prefixed to every signed statement and to
+/// every block-ID preimage, so nothing signed on one chain or version is valid
+/// on another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProtocolContext {
+    chain_id: ChainId,
+    protocol_version: u16,
+}
+
+impl ProtocolContext {
+    pub const fn new(chain_id: ChainId, protocol_version: u16) -> Self {
+        Self {
+            chain_id,
+            protocol_version,
+        }
+    }
+
+    pub const fn chain_id(&self) -> ChainId {
+        self.chain_id
+    }
+
+    pub const fn protocol_version(&self) -> u16 {
+        self.protocol_version
+    }
+}
+
+impl Encode for ProtocolContext {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.chain_id.encode(out);
+        self.protocol_version.encode(out);
+    }
+}
+
+impl Decode for ProtocolContext {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            chain_id: ChainId::decode(reader)?,
+            protocol_version: u16::decode(reader)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{DecodeLimits, decode_exact};
+    use crate::primitives::Digest;
+
+    #[test]
+    fn encodes_as_chain_id_then_version() {
+        let context = ProtocolContext::new(ChainId::new(Digest::new([0xab; 32])), 0x0102);
+        let bytes = context.to_canonical_bytes();
+        assert_eq!(bytes.len(), 34);
+        assert_eq!(&bytes[..32], &[0xab; 32]);
+        assert_eq!(&bytes[32..], &[0x01, 0x02]);
+        assert_eq!(
+            decode_exact::<ProtocolContext>(&bytes, DecodeLimits::new(0, 0)),
+            Ok(context)
+        );
+    }
+}

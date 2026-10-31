@@ -1,0 +1,15 @@
+[package]
+name = "sagittarius-config"
+description = "Genesis configuration, chain identity, and local node settings for Sagittarius"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+sagittarius-crypto.workspace = true
+
+[lints]
+workspace = true

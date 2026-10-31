@@ -1,0 +1,210 @@
+//! Recomputes the golden vectors in `vectors/v0.txt`, which an independent
+//! Python implementation (`tools/vectors/gen.py`) generates from the spec.
+
+use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
+use sagittarius_testkit::{TestNetwork, signer};
+use sagittarius_types::{
+    ConsensusMsg, Domain, Encode, EpochNumber, Height, NewView, ParentCertificate, Payload,
+    ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest, SyncResponse,
+    Transaction, account_id, decode_exact_with, genesis_header,
+};
+
+const VECTORS: &str = include_str!("vectors/v0.txt");
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Follows `gen.py` step for step, so the two can be read side by side.
+#[allow(clippy::too_many_lines)]
+fn compute() -> Vec<(&'static str, Vec<u8>)> {
+    let mut out: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    let mut emit = |name, value: &[u8]| out.push((name, value.to_vec()));
+
+    let net = TestNetwork::new(&[1, 2, 3, 4]);
+    let genesis = net.genesis();
+    let context = net.context();
+    emit("genesis_config", &genesis.config().to_bytes());
+    emit("chain_id", genesis.chain_id().as_bytes());
+    emit("context", &context.to_canonical_bytes());
+    emit("validator_set_hash", genesis.set_hash().as_bytes());
+    emit(
+        "genesis_header",
+        &genesis_header(&Blake3Hasher).to_canonical_bytes(),
+    );
+    emit("genesis_id", genesis.genesis_id().as_bytes());
+
+    let tx = Transaction::sign(&signer(9), context, 1, b"hello".to_vec());
+    let verified = tx
+        .clone()
+        .verify(context, genesis.limits(), &Blake3Hasher, &Ed25519Verifier)
+        .expect("vector transaction verifies");
+    let tx_bytes = tx.to_canonical_bytes();
+    emit("tx", &tx_bytes);
+    emit("tx_id", verified.id().as_bytes());
+    emit(
+        "tx_account_id",
+        account_id(&Blake3Hasher, &tx.sender).as_bytes(),
+    );
+
+    let payload = Payload::new(vec![tx_bytes]);
+    emit("payload", &payload.to_canonical_bytes());
+    emit("payload_hash", payload.hash(&Blake3Hasher).as_bytes());
+
+    let validator = net.block_validator();
+    let genesis_parent = net.genesis_parent();
+    let round1 = Round::new(1);
+    let block1 = net.block(&genesis_parent, ParentCertificate::Genesis, round1, payload);
+    let proposal1 = net.proposal(block1.clone(), None);
+    let validated1 = validator
+        .validate_proposal(proposal1, &genesis_parent, net.id(net.leader_index(round1)))
+        .expect("block 1 is a valid proposal");
+    let block1_id = validated1.block().id();
+    emit("block1_header", &block1.header.to_canonical_bytes());
+    emit("block1_id", block1_id.as_bytes());
+    emit("block1", &block1.to_canonical_bytes());
+
+    let vote_statement = net.vote_statement(round1, block1_id).to_canonical_bytes();
+    let vote = net.vote(0, round1, block1_id);
+    let qc1 = net.full_qc(round1, block1_id);
+    emit("vote_statement", &vote_statement);
+    emit(
+        "vote_digest",
+        digest(Domain::VoteSignature, &vote_statement).as_bytes(),
+    );
+    emit("vote_signature", vote.signature.as_bytes());
+    emit("vote", &vote.to_canonical_bytes());
+    emit("qc1", &qc1.to_canonical_bytes());
+
+    let round2 = Round::new(2);
+    let timeout_statement = net.timeout_statement(round2).to_canonical_bytes();
+    let timeout = net.timeout(0, round2);
+    let tc2 = net.full_tc(round2);
+    emit("timeout_statement", &timeout_statement);
+    emit(
+        "timeout_digest",
+        digest(Domain::TimeoutSignature, &timeout_statement).as_bytes(),
+    );
+    emit("timeout", &timeout.to_canonical_bytes());
+    emit("tc2", &tc2.to_canonical_bytes());
+
+    let round3 = Round::new(3);
+    let parent1 = validated1.block().as_parent();
+    let block2 = net.block(
+        &parent1,
+        ParentCertificate::Quorum(qc1.clone()),
+        round3,
+        Payload::default(),
+    );
+    let proposal = net.proposal(block2.clone(), Some(tc2.clone()));
+    let validated2 = validator
+        .validate_proposal(proposal.clone(), &parent1, net.id(net.leader_index(round3)))
+        .expect("block 2 is a valid proposal");
+    let block2_id = validated2.block().id();
+    let proposal_statement = ProposalStatement {
+        context: *context,
+        epoch: EpochNumber::ZERO,
+        round: round3,
+        block_id: block2_id,
+    }
+    .to_canonical_bytes();
+    emit("block2_header", &block2.header.to_canonical_bytes());
+    emit("block2_id", block2_id.as_bytes());
+    emit("proposal_statement", &proposal_statement);
+    emit(
+        "proposal_digest",
+        digest(Domain::ProposalSignature, &proposal_statement).as_bytes(),
+    );
+    emit("proposal_signature", proposal.signature.as_bytes());
+    emit("proposal", &proposal.to_canonical_bytes());
+
+    let new_view = NewView {
+        view: round3,
+        high_qc: ParentCertificate::Quorum(qc1.clone()),
+    };
+    let sync_committed = SyncRequest {
+        request_id: RequestId::new(7),
+        kind: SyncKind::Committed {
+            from_height: Height::new(1),
+            max: 2,
+        },
+    };
+    let sync_ancestors = SyncRequest {
+        request_id: RequestId::new(8),
+        kind: SyncKind::Ancestors {
+            block_id: block2_id,
+            max: 2,
+        },
+    };
+    let sync_response = SyncResponse {
+        request_id: RequestId::new(7),
+        blocks: vec![block1],
+        tip_qc: Some(qc1),
+    };
+    emit("new_view", &new_view.to_canonical_bytes());
+    emit(
+        "sync_request_committed",
+        &sync_committed.to_canonical_bytes(),
+    );
+    emit(
+        "sync_request_ancestors",
+        &sync_ancestors.to_canonical_bytes(),
+    );
+    emit("sync_response", &sync_response.to_canonical_bytes());
+
+    let messages = [
+        ("msg_proposal", ConsensusMsg::Proposal(Box::new(proposal))),
+        ("msg_vote", ConsensusMsg::Vote(vote)),
+        ("msg_timeout", ConsensusMsg::Timeout(timeout)),
+        (
+            "msg_timeout_certificate",
+            ConsensusMsg::TimeoutCertificate(tc2),
+        ),
+        ("msg_new_view", ConsensusMsg::NewView(new_view)),
+        (
+            "msg_sync_request",
+            ConsensusMsg::SyncRequest(sync_committed),
+        ),
+        (
+            "msg_sync_response",
+            ConsensusMsg::SyncResponse(sync_response),
+        ),
+    ];
+    for (name, message) in messages {
+        let bytes = message.to_canonical_bytes();
+        assert_eq!(
+            decode_exact_with::<ConsensusMsg>(&bytes, &ProtocolLimits::DEFAULT),
+            Ok(message),
+            "{name} round-trips"
+        );
+        emit(name, &bytes);
+    }
+
+    let leaders: Vec<u8> = (1..=32)
+        .map(|v| u8::try_from(net.leader_index(Round::new(v))).unwrap())
+        .collect();
+    emit("leader_indices_v1_v32", &leaders);
+    out
+}
+
+#[test]
+fn rust_matches_independent_python_vectors() {
+    let expected: Vec<(&str, &str)> = VECTORS
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .map(|line| line.split_once(' ').expect("`name hex` line"))
+        .collect();
+    let actual = compute();
+
+    let expected_names: Vec<&str> = expected.iter().map(|(name, _)| *name).collect();
+    let actual_names: Vec<&str> = actual.iter().map(|(name, _)| *name).collect();
+    assert_eq!(actual_names, expected_names, "vector names and order");
+
+    for ((name, want), (_, got)) in expected.iter().zip(&actual) {
+        assert_eq!(&hex(got), want, "vector {name}");
+    }
+}

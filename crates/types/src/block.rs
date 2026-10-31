@@ -1,0 +1,613 @@
+//! Block headers, block IDs, genesis, and block validation.
+
+use std::fmt;
+
+use crate::cert::{CertError, CertVerifier, ParentCertificate, VerifiedParent};
+use crate::codec::{Decode, DecodeError, Encode, Reader};
+use crate::context::ProtocolContext;
+use crate::domain::Domain;
+use crate::params::{DecodeWith, ProtocolLimits};
+use crate::payload::{InlinePayload, Payload, PayloadError};
+use crate::primitives::{BlockId, Digest, EpochNumber, Height, PayloadHash, Round, ValidatorId};
+use crate::scheme::{Hasher, Verifier};
+
+/// `parent_id ‖ height ‖ round ‖ epoch ‖ proposer ‖ payload_hash ‖ justify`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    pub parent_id: BlockId,
+    pub height: Height,
+    pub round: Round,
+    pub epoch: EpochNumber,
+    pub proposer: ValidatorId,
+    pub payload_hash: PayloadHash,
+    /// Certificate for the parent block.
+    pub justify: ParentCertificate,
+}
+
+impl BlockHeader {
+    pub fn id(&self, hasher: &impl Hasher, context: &ProtocolContext) -> BlockId {
+        let mut preimage = context.to_canonical_bytes();
+        self.encode(&mut preimage);
+        BlockId::new(hasher.digest(Domain::BlockId, &preimage))
+    }
+}
+
+impl Encode for BlockHeader {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.parent_id.encode(out);
+        self.height.encode(out);
+        self.round.encode(out);
+        self.epoch.encode(out);
+        self.proposer.encode(out);
+        self.payload_hash.encode(out);
+        self.justify.encode(out);
+    }
+}
+
+impl Decode for BlockHeader {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            parent_id: BlockId::decode(reader)?,
+            height: Height::decode(reader)?,
+            round: Round::decode(reader)?,
+            epoch: EpochNumber::decode(reader)?,
+            proposer: ValidatorId::decode(reader)?,
+            payload_hash: PayloadHash::decode(reader)?,
+            justify: ParentCertificate::decode(reader)?,
+        })
+    }
+}
+
+/// `header ‖ payload`, as carried by sync responses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub header: BlockHeader,
+    pub payload: Payload,
+}
+
+impl Encode for Block {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.header.encode(out);
+        self.payload.encode(out);
+    }
+}
+
+impl DecodeWith for Block {
+    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+        Ok(Self {
+            header: BlockHeader::decode(reader)?,
+            payload: Payload::decode_with(reader, limits)?,
+        })
+    }
+}
+
+/// The genesis header: zero parent and proposer, height, round, and epoch 0,
+/// the empty payload, and the genesis certificate.
+pub fn genesis_header(hasher: &impl Hasher) -> BlockHeader {
+    BlockHeader {
+        parent_id: BlockId::new(Digest::new([0; 32])),
+        height: Height::ZERO,
+        round: Round::ZERO,
+        epoch: EpochNumber::ZERO,
+        proposer: ValidatorId::new(Digest::new([0; 32])),
+        payload_hash: Payload::default().hash(hasher),
+        justify: ParentCertificate::Genesis,
+    }
+}
+
+pub fn genesis_id(hasher: &impl Hasher, context: &ProtocolContext) -> BlockId {
+    genesis_header(hasher).id(hasher, context)
+}
+
+/// The facts about an already-accepted parent that its child must agree with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParentRef {
+    pub id: BlockId,
+    pub height: Height,
+    pub round: Round,
+}
+
+impl ParentRef {
+    pub fn genesis(genesis_id: BlockId) -> Self {
+        Self {
+            id: genesis_id,
+            height: Height::ZERO,
+            round: Round::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockError {
+    WrongEpoch {
+        expected: EpochNumber,
+        found: EpochNumber,
+    },
+    UnknownProposer(ValidatorId),
+    WrongParent {
+        expected: BlockId,
+        found: BlockId,
+    },
+    WrongHeight {
+        expected: Height,
+        found: Height,
+    },
+    Justify(CertError),
+    /// The justify certifies the parent from a different view than the
+    /// parent's round.
+    JustifyViewMismatch {
+        parent_round: Round,
+        justify_view: Round,
+    },
+    RoundNotAboveJustify {
+        round: Round,
+        justify_view: Round,
+    },
+    Payload(PayloadError),
+    PayloadHashMismatch {
+        header: PayloadHash,
+        computed: PayloadHash,
+    },
+}
+
+impl fmt::Display for BlockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongEpoch { expected, found } => {
+                write!(f, "block epoch {found}, expected {expected}")
+            }
+            Self::UnknownProposer(id) => write!(f, "proposer {id} is not a validator"),
+            Self::WrongParent { expected, found } => {
+                write!(f, "parent {found}, expected {expected}")
+            }
+            Self::WrongHeight { expected, found } => {
+                write!(f, "height {found}, expected {expected}")
+            }
+            Self::Justify(e) => write!(f, "justify: {e}"),
+            Self::JustifyViewMismatch {
+                parent_round,
+                justify_view,
+            } => write!(
+                f,
+                "justify view {justify_view} differs from parent round {parent_round}"
+            ),
+            Self::RoundNotAboveJustify {
+                round,
+                justify_view,
+            } => write!(f, "round {round} is not above justify view {justify_view}"),
+            Self::Payload(e) => write!(f, "payload: {e}"),
+            Self::PayloadHashMismatch { header, computed } => {
+                write!(f, "payload hash {computed} differs from header {header}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BlockError {}
+
+/// A block whose header, justify, and payload satisfy the block validity rules
+/// against its parent. Leader and signature checks belong to the proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedBlock {
+    id: BlockId,
+    header: BlockHeader,
+    payload: InlinePayload,
+    justify: VerifiedParent,
+}
+
+impl ValidatedBlock {
+    pub fn id(&self) -> BlockId {
+        self.id
+    }
+
+    pub fn header(&self) -> &BlockHeader {
+        &self.header
+    }
+
+    pub fn payload(&self) -> &InlinePayload {
+        &self.payload
+    }
+
+    pub fn justify(&self) -> &VerifiedParent {
+        &self.justify
+    }
+
+    pub fn height(&self) -> Height {
+        self.header.height
+    }
+
+    pub fn round(&self) -> Round {
+        self.header.round
+    }
+
+    pub fn as_parent(&self) -> ParentRef {
+        ParentRef {
+            id: self.id,
+            height: self.header.height,
+            round: self.header.round,
+        }
+    }
+
+    pub fn to_block(&self) -> Block {
+        Block {
+            header: self.header.clone(),
+            payload: self.payload.payload().clone(),
+        }
+    }
+}
+
+pub struct BlockValidator<'a, H, V> {
+    certs: CertVerifier<'a, V>,
+    hasher: &'a H,
+    limits: ProtocolLimits,
+}
+
+impl<'a, H: Hasher, V: Verifier> BlockValidator<'a, H, V> {
+    pub fn new(certs: CertVerifier<'a, V>, hasher: &'a H, limits: ProtocolLimits) -> Self {
+        Self {
+            certs,
+            hasher,
+            limits,
+        }
+    }
+
+    pub fn certs(&self) -> &CertVerifier<'a, V> {
+        &self.certs
+    }
+
+    pub fn hasher(&self) -> &'a H {
+        self.hasher
+    }
+
+    pub fn limits(&self) -> &ProtocolLimits {
+        &self.limits
+    }
+
+    pub fn block_id(&self, header: &BlockHeader) -> BlockId {
+        header.id(self.hasher, self.certs.context())
+    }
+
+    /// Checks, in order: epoch, proposer membership, parent link, height, the
+    /// justify certificate, `justify.view == parent.round`,
+    /// `round > justify.view`, payload limits, and payload hash.
+    pub fn validate_block(
+        &self,
+        block: Block,
+        parent: &ParentRef,
+    ) -> Result<ValidatedBlock, BlockError> {
+        let Block { header, payload } = block;
+        let set = self.certs.set();
+        if header.epoch != set.epoch() {
+            return Err(BlockError::WrongEpoch {
+                expected: set.epoch(),
+                found: header.epoch,
+            });
+        }
+        if set.index_of(&header.proposer).is_none() {
+            return Err(BlockError::UnknownProposer(header.proposer));
+        }
+        if header.parent_id != parent.id {
+            return Err(BlockError::WrongParent {
+                expected: parent.id,
+                found: header.parent_id,
+            });
+        }
+        let expected_height = parent
+            .height
+            .checked_next()
+            .ok_or(BlockError::WrongHeight {
+                expected: parent.height,
+                found: header.height,
+            })?;
+        if header.height != expected_height {
+            return Err(BlockError::WrongHeight {
+                expected: expected_height,
+                found: header.height,
+            });
+        }
+        let justify = self
+            .certs
+            .verify_parent(&header.justify, &parent.id)
+            .map_err(BlockError::Justify)?;
+        if justify.view() != parent.round {
+            return Err(BlockError::JustifyViewMismatch {
+                parent_round: parent.round,
+                justify_view: justify.view(),
+            });
+        }
+        if header.round <= justify.view() {
+            return Err(BlockError::RoundNotAboveJustify {
+                round: header.round,
+                justify_view: justify.view(),
+            });
+        }
+        let payload = payload
+            .validate(&self.limits)
+            .map_err(BlockError::Payload)?;
+        let computed = payload.payload().hash(self.hasher);
+        if computed != header.payload_hash {
+            return Err(BlockError::PayloadHashMismatch {
+                header: header.payload_hash,
+                computed,
+            });
+        }
+        Ok(ValidatedBlock {
+            id: self.block_id(&header),
+            header,
+            payload,
+            justify,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::bitmap::SignerBitmap;
+    use crate::cert::{CertificateProof, QuorumCertificate};
+    use crate::codec::DecodeLimits;
+    use crate::params::decode_exact_with;
+    use crate::statement::{Statement, VoteStatement};
+    use crate::test_scheme::{FakeHasher, FakeScheme, FakeSigner, context, fake_set};
+    use crate::validator::ValidatorSet;
+
+    pub(crate) fn certify(
+        set: &ValidatorSet,
+        signers: &[FakeSigner],
+        view: Round,
+        block_id: BlockId,
+    ) -> QuorumCertificate {
+        let statement = VoteStatement {
+            context: context(1),
+            epoch: EpochNumber::ZERO,
+            view,
+            block_id,
+        };
+        let all = 0..set.len();
+        QuorumCertificate {
+            epoch: EpochNumber::ZERO,
+            view,
+            block_id,
+            signers: SignerBitmap::from_indices(all.clone(), set.len()).unwrap(),
+            proof: CertificateProof::Individual(
+                all.map(|i| statement.sign_with(&signers[i])).collect(),
+            ),
+        }
+    }
+
+    pub(crate) fn child(
+        set: &ValidatorSet,
+        parent: &ParentRef,
+        justify: ParentCertificate,
+        round: u64,
+        payload: Payload,
+    ) -> Block {
+        Block {
+            header: BlockHeader {
+                parent_id: parent.id,
+                height: parent.height.checked_next().unwrap(),
+                round: Round::new(round),
+                epoch: EpochNumber::ZERO,
+                proposer: set.validators()[0].id(),
+                payload_hash: payload.hash(&FakeHasher),
+                justify,
+            },
+            payload,
+        }
+    }
+
+    struct Chain {
+        set: ValidatorSet,
+        signers: Vec<FakeSigner>,
+        genesis: ParentRef,
+    }
+
+    impl Chain {
+        fn new() -> Self {
+            let (set, signers) = fake_set(&[1, 1, 1, 1]);
+            let genesis = ParentRef::genesis(genesis_id(&FakeHasher, &context(1)));
+            Self {
+                set,
+                signers,
+                genesis,
+            }
+        }
+
+        fn validator(&self) -> BlockValidator<'_, FakeHasher, FakeScheme> {
+            BlockValidator::new(
+                CertVerifier::new(context(1), &self.set, self.genesis.id, &FakeScheme),
+                &FakeHasher,
+                ProtocolLimits::DEFAULT,
+            )
+        }
+    }
+
+    fn payload() -> Payload {
+        Payload::new(vec![b"tx".to_vec()])
+    }
+
+    #[test]
+    fn genesis_header_layout() {
+        let header = genesis_header(&FakeHasher);
+        let bytes = header.to_canonical_bytes();
+        assert_eq!(bytes.len(), 32 + 8 + 8 + 8 + 32 + 32 + 1);
+        assert_eq!(bytes[..88], [0; 88]);
+        assert_eq!(*bytes.last().unwrap(), 0);
+        assert_ne!(
+            genesis_id(&FakeHasher, &context(1)),
+            genesis_id(&FakeHasher, &context(2))
+        );
+    }
+
+    #[test]
+    fn accepts_child_of_genesis_and_grandchild() {
+        let chain = Chain::new();
+        let v = chain.validator();
+        let b1 = child(
+            &chain.set,
+            &chain.genesis,
+            ParentCertificate::Genesis,
+            1,
+            payload(),
+        );
+        let b1 = v.validate_block(b1, &chain.genesis).unwrap();
+        assert_eq!(b1.justify().view(), Round::ZERO);
+        assert_eq!(b1.id(), v.block_id(b1.header()));
+
+        let qc1 = certify(&chain.set, &chain.signers, Round::new(1), b1.id());
+        let b2 = child(
+            &chain.set,
+            &b1.as_parent(),
+            ParentCertificate::Quorum(qc1),
+            3,
+            payload(),
+        );
+        let b2 = v.validate_block(b2, &b1.as_parent()).unwrap();
+        assert_eq!(b2.height(), Height::new(2));
+        assert_eq!(b2.justify().block_id(), b1.id());
+    }
+
+    #[test]
+    fn rejects_each_validity_rule() {
+        let chain = Chain::new();
+        let v = chain.validator();
+        let good = child(
+            &chain.set,
+            &chain.genesis,
+            ParentCertificate::Genesis,
+            1,
+            payload(),
+        );
+        let check = |edit: &dyn Fn(&mut Block)| {
+            let mut block = good.clone();
+            edit(&mut block);
+            v.validate_block(block, &chain.genesis).unwrap_err()
+        };
+
+        assert!(matches!(
+            check(&|b| b.header.epoch = EpochNumber::new(1)),
+            BlockError::WrongEpoch { .. }
+        ));
+        let stranger = ValidatorId::new(Digest::new([0x55; 32]));
+        assert_eq!(
+            check(&|b| b.header.proposer = stranger),
+            BlockError::UnknownProposer(stranger)
+        );
+        assert!(matches!(
+            check(&|b| b.header.parent_id = BlockId::new(Digest::new([1; 32]))),
+            BlockError::WrongParent { .. }
+        ));
+        assert_eq!(
+            check(&|b| b.header.height = Height::new(2)),
+            BlockError::WrongHeight {
+                expected: Height::new(1),
+                found: Height::new(2)
+            }
+        );
+        assert_eq!(
+            check(&|b| b.header.round = Round::ZERO),
+            BlockError::RoundNotAboveJustify {
+                round: Round::ZERO,
+                justify_view: Round::ZERO
+            }
+        );
+        assert!(matches!(
+            check(&|b| b.payload.transactions.push(vec![1])),
+            BlockError::PayloadHashMismatch { .. }
+        ));
+        let oversized = Payload::new(vec![vec![0; 64 * 1024 + 1]]);
+        assert!(matches!(
+            check(&|b| {
+                b.header.payload_hash = oversized.hash(&FakeHasher);
+                b.payload = oversized.clone();
+            }),
+            BlockError::Payload(PayloadError::TransactionTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn justify_must_certify_the_parent_in_its_round() {
+        let chain = Chain::new();
+        let v = chain.validator();
+        let b1 = child(
+            &chain.set,
+            &chain.genesis,
+            ParentCertificate::Genesis,
+            2,
+            payload(),
+        );
+        let b1 = v.validate_block(b1, &chain.genesis).unwrap();
+        let parent = b1.as_parent();
+
+        // Genesis certificate on a non-genesis parent.
+        let forged = child(
+            &chain.set,
+            &parent,
+            ParentCertificate::Genesis,
+            3,
+            payload(),
+        );
+        assert_eq!(
+            v.validate_block(forged, &parent),
+            Err(BlockError::Justify(CertError::GenesisMismatch))
+        );
+        // QC for the parent, but from a view other than its round.
+        let stale = certify(&chain.set, &chain.signers, Round::new(1), b1.id());
+        let block = child(
+            &chain.set,
+            &parent,
+            ParentCertificate::Quorum(stale),
+            3,
+            payload(),
+        );
+        assert_eq!(
+            v.validate_block(block, &parent),
+            Err(BlockError::JustifyViewMismatch {
+                parent_round: Round::new(2),
+                justify_view: Round::new(1)
+            })
+        );
+        // Round must exceed the justify view.
+        let qc = certify(&chain.set, &chain.signers, Round::new(2), b1.id());
+        let block = child(
+            &chain.set,
+            &parent,
+            ParentCertificate::Quorum(qc),
+            2,
+            payload(),
+        );
+        assert!(matches!(
+            v.validate_block(block, &parent),
+            Err(BlockError::RoundNotAboveJustify { .. })
+        ));
+    }
+
+    #[test]
+    fn block_codec_round_trips_under_limits() {
+        let chain = Chain::new();
+        let block = child(
+            &chain.set,
+            &chain.genesis,
+            ParentCertificate::Genesis,
+            1,
+            payload(),
+        );
+        let bytes = block.to_canonical_bytes();
+        assert_eq!(
+            decode_exact_with::<Block>(&bytes, &ProtocolLimits::DEFAULT),
+            Ok(block.clone())
+        );
+        let tight = ProtocolLimits {
+            max_tx_bytes: 1,
+            ..ProtocolLimits::DEFAULT
+        };
+        assert!(decode_exact_with::<Block>(&bytes, &tight).is_err());
+        assert!(
+            crate::codec::decode_exact::<BlockHeader>(
+                &block.header.to_canonical_bytes(),
+                DecodeLimits::new(0, 0)
+            )
+            .is_ok()
+        );
+    }
+}

@@ -65,6 +65,34 @@ counter!(
     /// Voting weight of one validator. Totals are summed as `u128`.
     VotingPower
 );
+counter!(
+    /// Correlates a block fetch effect with its completion.
+    FetchId
+);
+counter!(
+    /// Correlates a payload or sync request with its response.
+    RequestId
+);
+counter!(
+    /// Identifies one armed timer; a stale expiry carries an old ID.
+    TimerId
+);
+counter!(
+    /// Identifies one pending safety intent (vote, timeout, or proposal).
+    IntentId
+);
+counter!(
+    /// Identifies one finality batch handed to storage and execution.
+    CommitId
+);
+counter!(
+    /// Identifies any asynchronous effect, for failure reporting.
+    EffectId
+);
+counter!(
+    /// Position of an acknowledged record in the safety journal.
+    JournalSequence
+);
 
 macro_rules! fixed_bytes {
     ($(#[$meta:meta])* $name:ident, $len:expr) => {
@@ -126,43 +154,77 @@ fixed_bytes!(
     64
 );
 
-/// Domain-separated hash of a validator's consensus public key.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ValidatorId(Digest);
+/// Digests with distinct meanings get distinct types so they cannot be swapped.
+macro_rules! digest_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(Digest);
 
-impl ValidatorId {
-    pub const fn new(digest: Digest) -> Self {
-        Self(digest)
-    }
+        impl $name {
+            pub const fn new(digest: Digest) -> Self {
+                Self(digest)
+            }
 
-    pub const fn digest(&self) -> &Digest {
-        &self.0
-    }
+            pub const fn digest(&self) -> &Digest {
+                &self.0
+            }
+
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                self.0.as_bytes()
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), Hex(self.0.as_bytes()))
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl Encode for $name {
+            fn encode(&self, out: &mut Vec<u8>) {
+                self.0.encode(out);
+            }
+        }
+
+        impl Decode for $name {
+            fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+                Digest::decode(reader).map(Self)
+            }
+        }
+    };
 }
 
-impl fmt::Debug for ValidatorId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ValidatorId({})", Hex(self.0.as_bytes()))
-    }
-}
-
-impl fmt::Display for ValidatorId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Encode for ValidatorId {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.0.encode(out);
-    }
-}
-
-impl Decode for ValidatorId {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        Digest::decode(reader).map(Self)
-    }
-}
+digest_id!(
+    /// Domain-separated hash of a validator's consensus public key.
+    ValidatorId
+);
+digest_id!(
+    /// Hash of the canonical genesis configuration; also the config hash.
+    ChainId
+);
+digest_id!(
+    /// Hash of the protocol context and a canonical block header.
+    BlockId
+);
+digest_id!(
+    /// Hash of a canonical payload.
+    PayloadHash
+);
+digest_id!(
+    /// Domain-separated hash of an account's public key.
+    AccountId
+);
+digest_id!(
+    /// Hash of the protocol context and a transaction's signed fields.
+    TxId
+);
 
 struct Hex<'a>(&'a [u8]);
 

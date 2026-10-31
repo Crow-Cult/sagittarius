@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/types", "crates/crypto"]
+members = ["crates/types", "crates/crypto", "crates/config", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,8 @@ publish = false
 [workspace.dependencies]
 sagittarius-types = { path = "crates/types" }
 sagittarius-crypto = { path = "crates/crypto" }
+sagittarius-config = { path = "crates/config" }
+sagittarius-testkit = { path = "crates/testkit" }
 
 blake3 = "1.8"
 ed25519-dalek = "2.2"

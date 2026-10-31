@@ -4,11 +4,17 @@
 //!   [`Domain`], so a digest from one domain is never valid in another.
 //! - Signatures: Ed25519 over the 32-byte domain digest of a canonical statement,
 //!   verified with `verify_strict` and rejecting weak keys.
+//!
+//! [`Blake3Hasher`], [`Ed25519Verifier`], and [`Ed25519Signer`] implement the
+//! `sagittarius-types` scheme traits.
 
 pub mod ed25519;
 pub mod hash;
 pub mod leader;
 
-pub use ed25519::{Ed25519Signer, KeyError, VerifyError, validate_public_key, verify};
-pub use hash::{Blake3IdScheme, Domain, digest, validator_set_hash};
+pub use ed25519::{
+    Ed25519Signer, Ed25519Verifier, KeyError, VerifyError, validate_public_key, verify,
+};
+pub use hash::{Blake3Hasher, Blake3IdScheme, digest, validator_set_hash};
 pub use leader::leader;
+pub use sagittarius_types::Domain;

@@ -1,8 +1,9 @@
 # Verification strategy
 
-This is a test specification, not a report of executed consensus tests. There is
-no consensus implementation yet. Use Rust unit tests plus `proptest` for
-generated schedules and values; preserve failing seeds and minimized traces.
+This is a test specification. The domain types and contracts of M1 are
+implemented and tested (see [M1 coverage](#m1-coverage)); the consensus reducer
+is not yet. Use Rust unit tests plus `proptest` for generated schedules and
+values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
 
@@ -31,6 +32,56 @@ generated schedules and values; preserve failing seeds and minimized traces.
 Every transition that updates a lock or commits a block needs a protocol-derived
 positive case and a near-miss negative case. A test duplicating the code's own
 predicate is insufficient: use independently specified multi-view traces.
+
+## M1 coverage
+
+Each row of the [domain model](domain-model.md) that M1 implements, with the
+tests that check it. Test names are `crate::module::test`; `types` is
+`sagittarius-types`, and `testkit/certs`, `testkit/mocks`, and `testkit/vectors`
+are the integration tests in `crates/testkit/tests/`, which use real BLAKE3 and
+Ed25519. Unit tests in `types` use a fake hasher and signature scheme so that
+`types` keeps no dependencies (D-27).
+
+Golden vectors (`testkit/vectors::rust_matches_independent_python_vectors`) cover
+every encoding below: `tools/vectors/gen.py` reimplements the spec in Python, and
+the Rust test must reproduce all 42 entries byte for byte.
+
+| Domain-model row | Tests |
+| --- | --- |
+| ProtocolContext | `types::context::encodes_as_chain_id_then_version`; `config::genesis::every_field_changes_the_chain_id_and_genesis_block`; `testkit/certs::signatures_do_not_cross_chains`; `types::cert::rejects_malformed_certificates` (other chain) |
+| ValidatorId | `types::validator::rejects_invalid_entries` (ID mismatch); `crypto::hash::golden_vectors`; `config::genesis::rejects_each_class_of_invalid_genesis` (forged ID, weak key) |
+| Validator | `types::validator::rejects_invalid_entries`; network addresses are `LocalSettings`, never consensus data; status and jailing are later (epoch reconfiguration) |
+| VotingPower | `types::validator::builds_weighted_set`, `power_counts_each_validator_once`; `types::quorum` table tests |
+| ValidatorSet | `types::validator::rejects_invalid_entries` (empty, zero power, duplicate, order, 128 limit), `heavy_validator_cannot_be_outvoted_by_count`, `power_points_map_to_stake_intervals`; `crypto/tests/validator_set` |
+| Epoch | Epoch 0 only: `types::cert::rejects_malformed_certificates` and `types::block::rejects_each_validity_rule` (wrong epoch). Transitions are later |
+| Round / View, Height | `types::primitives::counters_do_not_wrap`; `types::block::rejects_each_validity_rule` (height). Reducer use is M2 |
+| Leader election | `crypto::leader` tests (determinism, single validator, frequency, set-hash dependence, reduction); vector `leader_indices_v1_v32` |
+| Transaction | `types::transaction::signed_transaction_verifies_and_binds_every_field`, `entry_decoding_round_trips_and_bounds_size`; vectors `tx`, `tx_id`, `tx_account_id`. Nonce rules are execution (E3.4) |
+| Batch / Payload | `types::payload::encodes_count_then_length_prefixed_entries`, `validation_enforces_each_limit_at_the_boundary`, `decoding_rejects_oversized_input_before_copying`; `types::block::rejects_each_validity_rule` (payload hash, oversized entry) |
+| Mempool state | M4 (E4.4) |
+| BlockHeader | `types::block::accepts_child_of_genesis_and_grandchild`, `rejects_each_validity_rule`, `justify_must_certify_the_parent_in_its_round`. Fetching unknown parents is M2 (E2.3) |
+| Block | `types::block::genesis_header_layout`, `block_codec_round_trips_under_limits`; vectors `block1_id`, `block2_id` |
+| Proposal | `types::message::happy_path_proposal_needs_no_entry_tc`, `proposal_after_timeout_needs_the_previous_view_tc`, `proposal_must_come_from_the_leader_with_its_signature`; `testkit/certs::proposals_validate_end_to_end` |
+| Vote | `types::cert::votes_and_timeouts_verify_membership_and_signature`; `types::statement::vote_and_proposal_with_same_fields_do_not_share_signatures`. One vote per view is M2 (E2.2) |
+| QC | `types::cert::exact_quorum_passes_and_one_unit_below_fails`, `weighted_power_decides_not_signer_count`, `rejects_malformed_certificates`, `codec_round_trips_and_rejects_unknown_tags`, `qc_verifies_exactly_when_signers_hold_quorum`; `testkit/certs::one_heavy_validator_against_many_light_ones`, `tampered_certificates_are_rejected`, `real_qc_verifies_exactly_at_quorum` |
+| Timeout | `types::cert::votes_and_timeouts_verify_membership_and_signature` (a vote signature is not a timeout signature) |
+| TC | `types::cert::timeout_certificate_signs_only_the_view`; `testkit/certs::equal_weights_need_three_of_four` |
+| NewView | `types::message::new_view_certificate_must_be_below_the_view` |
+| Genesis certificate | `types::cert::genesis_certificate_is_pinned_to_the_genesis_block`; `types::block::justify_must_certify_the_parent_in_its_round` |
+| ConsensusState, SafetyState, PacemakerState, CommitDecision | M2 |
+| BlockStore / Ledger | Contract and mock: `testkit/mocks::store_finalizes_atomically_and_prunes_forks`, `store_rejects_orphans_and_qcs_for_unknown_blocks`. Durable store is M4 |
+| ExecutionResult | Contract and mock: `testkit/mocks::executor_applies_in_order_and_replays_idempotently`. Toy executor is E3.4 |
+| Safety journal | Contract and mock: `testkit/mocks::journal_keeps_exactly_the_durable_records_across_restart`. Intents are M2 |
+| EquivocationEvidence | M2 (H1) |
+| ConsensusMsg | `types::message::envelope_round_trips_every_variant_and_rejects_unknown_tags`, `decoding_arbitrary_bytes_never_panics`, `sync_limits_are_enforced_while_decoding`; vectors `msg_*`. Sender authentication is M4 |
+| Protocol config | `config::genesis::default_config_validates_and_round_trips`, `builder_order_does_not_change_the_chain`, `every_field_changes_the_chain_id_and_genesis_block`, `rejects_each_class_of_invalid_genesis`, `decoding_rejects_oversized_validator_lists`; `types::params::limits_reject_zero_excess_and_inconsistency`, `timing_boundaries` |
+| Local config | `config::local::log_levels_parse_case_insensitively`; `LocalSettings` is not an input to any hash |
+
+Signing domains are distinct (`types::domain::context_strings_are_distinct`,
+`crypto::hash::same_bytes_hash_differently_per_domain`,
+`crypto::ed25519::signature_does_not_transfer_across_domains`). The core crates
+are checked free of I/O dependencies by `scripts/check_core_deps.py`, whose
+`--self-test` fails on a deliberate violation.
 
 ## Simulator contract
 

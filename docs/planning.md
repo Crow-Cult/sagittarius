@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-10-31. M0 is complete; M1 is in progress. This document
+Status: updated 2026-10-31. M0 and M1 are complete; M2 is next. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -25,7 +25,7 @@ decisions log.
 | Milestone | Outcome | Status | Exit gate |
 | --- | --- | --- | --- |
 | M0 | Protocol contract frozen | Done | Reviewed protocol, transition table, signed bytes, TLC safety check |
-| M1 | Domain types and contracts | In progress | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
+| M1 | Domain types and contracts | Done | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
 | M2 | Deterministic consensus reducer and safety journal | Not started | Deterministic traces, healthy commits, crash-safe signing |
 | M3 | Adversarial simulator: **consensus MVP** | Not started | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Not started | Real crashes stay safe, lagging nodes catch up, measured baseline |
@@ -55,11 +55,12 @@ once M3 fixes the execution interface; its implementation waits for M4.
 
 In order, the work that unblocks the most:
 
-1. E1.2.1 protocol context, block ID, and signer bitmap types.
-2. E1.3 vote, QC, timeout, and TC types with validation (CERT-01).
-3. E1.5.1 genesis configuration and chain ID.
-4. E1.1.2 continuous integration, so every later task is checked.
-5. E1.6 golden vectors, which close the "signed bytes" row of the M0 checklist.
+1. Make the CI workflow a required check on the main branch (repository setting;
+   closes E1.1).
+2. E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.
+3. E2.1 pacemaker view timer and view entry.
+4. E2.3 block tree, then E2.4 reducer transitions and E2.5 protocol traces.
+5. In parallel: E3.1 virtual scheduler and E3.4 toy executor, which need only M1.
 
 ---
 
@@ -93,7 +94,10 @@ In order, the work that unblocks the most:
 
 ---
 
-## M1 — Domain types and contracts
+## M1 — Domain types and contracts (done)
+
+Test names for each domain-model row are in the
+[M1 coverage map](verification.md#m1-coverage).
 
 ### E1.1 Workspace and tooling
 
@@ -102,18 +106,25 @@ Crates: workspace root.
 - **E1.1.1 Workspace** — done
   - [x] Cargo workspace, edition 2024, `rust-version = "1.89"` (D-08).
   - [x] Workspace lints: `unsafe_code` forbidden, clippy pedantic.
-- **E1.1.2 Continuous integration**
-  - [ ] Pin the exact toolchain in CI (D-08).
-  - [ ] Jobs: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`.
-  - [ ] Run `spec/tla/run.sh nolock broken witness_commit witness_fork` on every change to `spec/tla/` (seconds); run the full set, about an hour, nightly or on demand.
-  - [ ] Cache the cargo registry and the TLC jar.
-- **E1.1.3 Dependency policy**
-  - [ ] `cargo deny` (or equivalent) for licenses, advisories, and duplicate versions.
-  - [ ] A check that `types`, `crypto`, `safety`, `pacemaker`, and `consensus` do not depend on I/O crates (tokio, std networking or filesystem wrappers, databases, clocks, random sources).
+- **E1.1.2 Continuous integration** — done (`.github/workflows/ci.yml`)
+  - [x] Pin the exact toolchain in CI (D-08): Rust 1.89.0.
+  - [x] Jobs: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`.
+  - [x] TLA+ in its own workflow, `.github/workflows/tla.yml`: the negative controls
+        (`nolock broken witness_commit witness_fork`, seconds) on every change to
+        `spec/tla/`, and the full set, about an hour, nightly or on demand.
+  - [x] Cache the cargo registry and the TLC jar.
+- **E1.1.3 Dependency policy** — done
+  - [x] `cargo deny` for licenses, advisories, sources, and duplicate versions (`deny.toml`).
+  - [x] `scripts/check_core_deps.py`: `types`, `crypto`, `safety`, `pacemaker`, and
+        `consensus` must not depend on I/O, runtime, database, or randomness crates.
+        It reads the resolved normal-dependency tree, so dev-dependencies do not
+        count; `--self-test` shows it fails on a deliberate violation.
 
-Done when: CI is required on the main branch and the I/O dependency check fails on a deliberate violation.
+Done when: CI is required on the main branch and the I/O dependency check fails on
+a deliberate violation. The check's self-test runs in CI; making the workflow a
+required check is a repository setting to apply once the repository is hosted.
 
-### E1.2 Core domain types (TYPE-01)
+### E1.2 Core domain types (TYPE-01) — done
 
 Crate: `sagittarius-types`.
 
@@ -123,91 +134,87 @@ Crate: `sagittarius-types`.
   - [x] Quorum and weak-quorum thresholds with the verification-table tests.
   - [x] `ValidatorSet`: canonical order, key-derived IDs, size limit 128 (D-15), power lookups, `validator_at_power`.
 - **E1.2.1 Protocol identifiers**
-  - [ ] `ProtocolContext { chain_id, protocol_version }` with codec (D-24).
-  - [ ] `BlockId`, `PayloadHash` newtypes over `Digest` so they cannot be swapped.
-  - [ ] `SignerBitmap(u128)`: bits beyond the set size rejected, popcount, iteration in index order.
+  - [x] `ProtocolContext { chain_id, protocol_version }` with codec (D-24).
+  - [x] `ChainId`, `BlockId`, `PayloadHash`, `AccountId`, `TxId` newtypes over `Digest` so they cannot be swapped.
+  - [x] `SignerBitmap(u128)`: bits beyond the set size rejected, popcount, iteration in index order.
 - **E1.2.2 Payload and transactions**
-  - [ ] `InlinePayload` with byte and count limits (D-18).
-  - [ ] Toy transaction envelope: account ID from the public key, sequential `u64` nonce, signature, no fee (D-17).
-  - [ ] Raw versus validated payload types.
+  - [x] `InlinePayload` with byte and count limits (D-18), checked while decoding before any copy.
+  - [x] Toy transaction envelope: account ID from the public key, sequential `u64` nonce, signature, no fee (D-17).
+  - [x] Raw versus validated types: `Payload`/`InlinePayload`, `Transaction`/`VerifiedTransaction`.
 
-Done when: every row of the domain model for these types maps to a passing test, including boundary and duplicate cases.
+### E1.3 Votes and certificates (CERT-01) — done
 
-### E1.3 Votes and certificates (CERT-01)
-
-Crates: `sagittarius-types` (records), `sagittarius-crypto` (verification).
+Crate: `sagittarius-types`, verifying through the `Verifier` trait that
+`sagittarius-crypto` implements (D-27).
 
 - **E1.3.1 Statements and messages**
-  - [ ] `VoteStatement`, `TimeoutStatement`, and their signing digests in the vote and timeout domains.
-  - [ ] `Vote` and `Timeout` messages with codec.
+  - [x] `VoteStatement`, `TimeoutStatement`, `ProposalStatement`, each with its own signing domain.
+  - [x] `Vote` and `Timeout` messages with codec.
 - **E1.3.2 Quorum certificate**
-  - [ ] Raw `QuorumCertificate` (epoch, view, block ID, bitmap, proof tag, signatures in bitmap order).
-  - [ ] `VerifiedQc` constructed only by the verifier, keeping its epoch and context.
-  - [ ] Rejections: below quorum by one power unit, signature count different from popcount, unknown proof tag, other epoch or chain ID, wrong block or view.
-  - [ ] `ParentCertificate::{Genesis, Quorum}`; forged genesis certificates rejected.
+  - [x] Raw `QuorumCertificate` (epoch, view, block ID, bitmap, proof tag, signatures in bitmap order).
+  - [x] `VerifiedQc` constructed only by `CertVerifier`, keeping its context and signer power.
+  - [x] Rejections: below quorum by one power unit, signature count different from popcount, unknown proof tag, other epoch or chain ID, wrong block or view.
+  - [x] `ParentCertificate::{Genesis, Quorum}`; the genesis certificate verifies only for the genesis block.
 - **E1.3.3 Timeout certificate**
-  - [ ] Raw and verified `TimeoutCert`; duplicate senders, mixed views, and below-quorum power rejected.
+  - [x] Raw `TimeoutCertificate` and `VerifiedTc`; below-quorum power and signatures
+        over another view rejected. Duplicate senders cannot be expressed: a signer
+        is a bitmap bit.
 - **E1.3.4 Fixtures**
-  - [ ] Weighted fixtures: few heavy versus many light validators, exact-quorum and quorum-minus-one sets.
-  - [ ] Property test: a quorum-power signer set always verifies, a sub-quorum set never does.
+  - [x] Weighted fixtures: few heavy versus many light validators, exact-quorum and quorum-minus-one sets.
+  - [x] Property test: a quorum-power signer set always verifies, a sub-quorum set never does (fake and real keys).
 
-Done when: valid and malformed weighted fixtures for QCs and TCs pass, and verified wrappers cannot be built outside the verifier.
-
-### E1.4 Blocks and consensus messages
+### E1.4 Blocks and consensus messages — done
 
 Crate: `sagittarius-types`.
 
 - **E1.4.1 Block**
-  - [ ] `BlockHeader` and `block_id` per the encoding section; `Block { header, payload }`.
-  - [ ] Validation: height is parent height plus one, round above justify view, payload hash matches.
+  - [x] `BlockHeader` and `block_id` per the encoding section; `Block { header, payload }`.
+  - [x] Validation: parent link, height is parent height plus one, justify certifies the parent in the parent's round, round above justify view, payload limits and hash.
 - **E1.4.2 Proposal**
-  - [ ] `Proposal` with optional entry TC; proposal signature over the header digest.
-  - [ ] Entry evidence check from V1: `justify.view == v - 1` or `entry_tc` is `TC_{v-1}`.
+  - [x] `Proposal` with optional entry TC; proposer signature over the proposal statement, which binds the block ID.
+  - [x] Entry evidence check from V1: `justify.view == v - 1` with no TC, or `entry_tc` is `TC_{v-1}`.
 - **E1.4.3 View change and sync messages**
-  - [ ] `NewView(view, high_qc)`.
-  - [ ] Sync request and response records with bounded counts.
+  - [x] `NewView(view, high_qc)`, with `high_qc.view < view`.
+  - [x] Sync request (ancestors or committed range, D-29) and response records with bounded counts.
 - **E1.4.4 Envelope**
-  - [ ] One `ConsensusMsg` enum with a tag per message kind and decode limits per kind.
+  - [x] One `ConsensusMsg` enum with a tag per message kind and decode limits per kind.
 
-Done when: each message round-trips, every malformed variant in the verification matrix is rejected, and oversized inputs fail before allocation.
+### E1.5 Configuration and genesis — done
 
-### E1.5 Configuration and genesis
-
-Crate: `sagittarius-config` (new).
+Crate: `sagittarius-config`.
 
 - **E1.5.1 Genesis manifest**
-  - [ ] Canonical genesis record: protocol version, validator entries, timer parameters, limits.
-  - [ ] `chain_id` = BLAKE3 of the canonical genesis in the protocol-config domain (D-24).
+  - [x] Canonical binary genesis record (D-28): protocol version, validator entries, timer parameters, limits.
+  - [x] `chain_id` = BLAKE3 of the canonical genesis in the protocol-config domain (D-24).
 - **E1.5.2 Validation**
-  - [ ] `Δ > 0`, `base >= 4Δ`, `cap >= base` (D-22); defaults 250 ms, 1 s, 30 s (D-14).
-  - [ ] Limits are positive and below protocol maxima; unsupported versions rejected.
+  - [x] `Δ > 0`, `base >= 4Δ`, `cap >= base` (D-22); defaults 250 ms, 1 s, 30 s (D-14).
+  - [x] Limits are positive and below protocol maxima (D-31); unsupported versions and weak keys rejected.
 - **E1.5.3 Local settings**
-  - [ ] Separate local settings (paths, ports, log level) that cannot change consensus results.
+  - [x] `LocalSettings` (data directory, listen address, log level), never hashed.
 
-Done when: invalid timer settings and limits are rejected with distinct errors, and two genesis files that differ in any consensus field produce different chain IDs.
+### E1.6 Golden vectors — done
 
-### E1.6 Golden vectors
-
-Crates: `sagittarius-types`, `sagittarius-crypto`.
+Crates: `sagittarius-crypto`, `sagittarius-testkit`.
 
 - [x] Hash domain vectors (empty input, sample input, validator ID).
-- [ ] Byte vectors for every signed statement and certificate, checked in under `crates/*/tests/vectors/`.
-- [ ] Ed25519 signature vectors from fixed seeds.
-- [ ] Leader-election vectors for a fixed set and views.
-- [ ] An independent generator script (for example Python with `blake3` and `pynacl`) that reproduces the vectors.
+- [x] Byte vectors for genesis, every signed statement, certificate, block, payload,
+      transaction, and message kind, in `crates/testkit/tests/vectors/v0.txt`.
+- [x] Ed25519 signature vectors from fixed seeds.
+- [x] Leader-election vectors for a fixed weighted set over views 1 to 32.
+- [x] `tools/vectors/gen.py`, an independent Python implementation (`blake3`, `pynacl`),
+      reproduces the file; CI diffs its output against the checked-in copy.
 
-Done when: vectors are produced by two independent implementations and a change to any encoding fails a test.
+### E1.7 Interfaces and mocks — done
 
-### E1.7 Interfaces and mocks
+Crates: `sagittarius-types` (traits), `sagittarius-testkit` (test support).
 
-Crates: `sagittarius-types` (traits), test-support crate as needed.
-
-- [ ] `Signer`, `Verifier`, `Hasher` traits matching the interface sketches; production Ed25519 adapter.
-- [ ] Deterministic test keys, clearly marked as non-production.
-- [ ] `Executor`, `SafetyJournal`, `BlockStore` traits with in-memory mocks.
-- [ ] `Input` and `Effect` enums with correlation IDs.
-
-Done when: the M1 exit gate in the implementation plan passes.
+- [x] `Signer`, `Verifier`, `Hasher` traits; production Ed25519 and BLAKE3 adapters in `sagittarius-crypto`.
+- [x] Deterministic test keys and a weighted network builder, marked non-production.
+- [x] `Executor`, `SafetyJournal`, `BlockStore` traits with in-memory mocks; the
+      journal mock injects failures before and after the durable write.
+- [x] Correlation IDs: `FetchId`, `RequestId`, `TimerId`, `IntentId`, `CommitId`, `EffectId`, `JournalSequence`.
+- The `Input` and `Effect` enums moved to E2.4.1: `SignIntent` and `DurableIntent`
+  need safety types whose constructors are private to the M2 safety crate.
 
 ---
 
@@ -249,7 +256,8 @@ Crate: `sagittarius-safety` (new).
   - [ ] Recovery restores the exact pending intent; a retry never signs a different block.
   - [ ] Halt flag and evidence persisted atomically; survives restart.
 - **E2.2.5 Crash model**
-  - [ ] Crashable in-memory journal separating volatile from acknowledged records.
+  - [ ] Crashable in-memory journal separating volatile from acknowledged records
+        (start from `sagittarius_testkit::mocks::MemoryJournal`).
   - [ ] Crash at each signing boundary: before persist, after persist, after sign, before send.
 
 Done when: crash and retry tests at every boundary show no conflicting signature, and concurrent inputs cannot authorize two votes.
@@ -268,6 +276,7 @@ Crate: `sagittarius-consensus` (new).
 Crate: `sagittarius-consensus`.
 
 - **E2.4.1 Reducer skeleton**
+  - [ ] `Input` and `Effect` enums carrying the M1 correlation IDs (moved from E1.7).
   - [ ] `transition(state, input) -> (state, effects)` with no I/O, clock, or randomness.
   - [ ] Stable effect order.
 - **E2.4.2 Transitions**

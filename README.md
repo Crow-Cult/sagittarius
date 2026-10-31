@@ -5,10 +5,11 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 complete; M1 domain types in progress**. The stack is Rust. The
-consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
-with TLA+ and TLC (`spec/tla/`). This repository does not yet contain a consensus
-implementation. Hyperliquid is a
+Status: **M0 and M1 complete; M2 (consensus reducer) next**. The stack is Rust.
+The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
+with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
+validation, genesis, and wire messages are implemented; the consensus reducer is
+not yet. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 
@@ -27,14 +28,19 @@ compatibility or equivalent performance.
 
 | Crate | Contents |
 | --- | --- |
-| `sagittarius-types` | Domain newtypes, quorum arithmetic, validator sets, canonical codec |
-| `sagittarius-crypto` | BLAKE3 domain-separated hashing, Ed25519 signing and strict verification |
+| `sagittarius-types` | Canonical codec, identifiers, validator sets and quorums, certificates, blocks, wire messages, and their verification behind the `Hasher`/`Verifier`/`Signer` traits; runtime contracts (`Executor`, `SafetyJournal`, `BlockStore`). No dependencies. |
+| `sagittarius-crypto` | BLAKE3 domain-separated hashing, Ed25519 signing and strict verification, leader election |
+| `sagittarius-config` | Canonical genesis config, chain ID, genesis validation, local node settings |
+| `sagittarius-testkit` | Test-only: deterministic keys, weighted networks, fixtures, in-memory mocks, golden-vector tests |
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
+python3 scripts/check_core_deps.py               # core crates free of I/O dependencies
+python3 tools/vectors/gen.py --check             # independent golden vectors; pip install -r tools/vectors/requirements.txt
 spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour for all configurations
 ```
 
-Further crates (`config`, `safety`, `pacemaker`, `consensus`, `sim`, ...) are added
-as their milestones start; see the [implementation plan](docs/implementation-plan.md).
+CI (`.github/workflows/`) runs all of the above plus `cargo deny`; the full TLC
+set runs nightly. Further crates (`safety`, `pacemaker`, `consensus`, `sim`, ...)
+are added as their milestones start; see the [planning](docs/planning.md).
