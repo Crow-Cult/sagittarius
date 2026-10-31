@@ -1,8 +1,8 @@
 # Decisions and open questions
 
-Status: updated 2026-10-30. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-12 were selected by the user;
-the remaining defaults are recommendations, not claims of user approval.
+Status: updated 2026-10-31. User direction establishes consensus first and an
+on-chain order-book core later. Decisions D-08 to D-21 were selected by the user;
+D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -25,22 +25,25 @@ the remaining defaults are recommendations, not claims of user approval.
 | D-10 | Hash: BLAKE3, domain-separated with `derive_key` mode and a fixed context string per domain | IDs, payload hashes, and signing digests. Context strings are part of the protocol version. |
 | D-11 | Serialization: hand-written canonical codec | Big-endian fixed-width integers, `u32` length prefixes checked against limits before allocation, one-byte enum and option tags, strict booleans, no trailing bytes. |
 | D-12 | Signatures: individual Ed25519 via `ed25519-dalek`, strict verification | Signs the 32-byte domain-separated BLAKE3 digest of the canonical statement. Weak (small-order) keys rejected at registration. Aggregation remains a future proof variant. |
+| D-13 | Leader election: stake-weighted sampling from a hash of `(validator set hash, epoch, view)` | Stateless and `O(log n)` per lookup; see [protocol](protocol.md#leader-election). The honest-leader bound becomes probabilistic, and leaders are predictable in advance. |
+| D-14 | View timeout: `min(base · 1.5^k, cap)` with base 1 s and cap 30 s, `k` = consecutive views since the last observed QC | Integer arithmetic only; observing a QC resets `k`. Values are devnet defaults bound in protocol config; the simulator uses virtual time. |
+| D-15 | At most 128 validators per epoch | Protocol constant `MAX_VALIDATORS`. Individual-signature QCs stay under about 5.5 KB of signatures. |
+| D-16 | Protocol verification: TLA+ model of the transition table, model-checked for safety, plus Twins-style simulator scenarios | Both are M0 exit evidence; the TLA+ model lives in `spec/tla/`. |
+| D-17 | Toy transaction envelope: Ed25519-signed, account ID = domain-separated hash of the public key, strictly sequential `u64` nonce, no fees | Execution rejects stale or gapped nonces deterministically. Fees are added with the order-book specification. |
+| D-18 | Data availability: leader-batched inline payloads; vote only with the full payload | Confirms D-03. A DAG or digest mode is a later protocol version. |
+| D-19 | No state root in MVP block headers | Confirms D-05. Choose pre-execution or lagged root before the order book exposes state proofs. |
+| D-20 | Performance targets are set at M4 once workload and hardware are defined | No TPS or latency number is a requirement before then. |
+| D-21 | Order book: spot markets first; perpetuals later | First order-book version needs no margin, funding, liquidation, or price oracle. |
 
 ## Unresolved choices
 
-| Placeholder / decision | Recommendation or alternatives | Design impact / deadline |
+| Decision | Current position | Deadline |
 | --- | --- | --- |
-| Protocol review | Review [protocol](protocol.md) derived rules, complete the liveness bound | Blocks M0 exit. |
-| {{TARGET_TPS}} | Unset; define workload and hardware first | Batch policy and benchmark gate, never correctness evidence. |
-| {{TARGET_LATENCY_MS}} | Unset; distinguish finality from applied receipt latency | Timeout/batching tradeoffs and benchmark acceptance. |
-| {{MAX_VALIDATORS}} | Unset; fixtures begin with 4 and 7 | Bitmap bounds, proof sizes, fanout, benchmark matrix. Fixtures are not a maximum. |
-| {{DA_MODE}} | Leader-batched inline payloads proposed | Future DAG/digest mode needs authenticated availability and retrieval before voting. |
-| Leader rotation | Round-robin for equal-weight fixtures; precisely specified stake-weighted rotation proposed | Long runs for large weights, fairness, leader unpredictability, progress bound; choose at M0. |
-| Transaction envelope | Application auth, nonce, fee semantics need a toy version | Mempool admission versus deterministic execution rejection; choose before EXEC-01. |
-| State commitments | No header root in MVP; pre-execution or indexed lagged root later | State proofs, execution bottleneck, speculation/rollback; choose before order-book proof APIs. |
-| Epoch reconfiguration | Deferred | Previous-set finalization alone is not the full cross-epoch handoff/recovery protocol. |
-| Timeouts | Base, multiplier, cap, reset policy unset | Progress assumes eventual delay fits policy; specify protocol behavior in M0 and operational defaults before devnet. |
-| Order-book market model | Spot or derivatives not selected | Balances versus margin/risk/liquidation; decide during M5 specification. |
+| Protocol review | Method chosen (D-16); TLA+ model and simulator traces not yet written | Blocks M0 exit. |
+| Network delay bound `Δ` | Protocol config parameter; the leader waits `2Δ` after entering a view by timeout | Default needed before devnet; must stay well below the timeout cap. |
+| State root semantics | Deferred by D-19 | Before order-book proof APIs. |
+| Performance targets | Deferred by D-20 | M4. |
+| Epoch reconfiguration | Deferred | Previous-set finalization alone is not the full cross-epoch handoff/recovery protocol; after M4. |
 
 Crypto traits allow different implementations in testing and future versions.
 They do not permit validators to choose incompatible schemes or encodings within

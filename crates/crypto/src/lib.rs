@@ -7,6 +7,8 @@
 
 pub mod ed25519;
 pub mod hash;
+pub mod leader;
 
 pub use ed25519::{Ed25519Signer, KeyError, VerifyError, validate_public_key, verify};
 pub use hash::{Blake3IdScheme, Domain, digest, validator_set_hash};
+pub use leader::leader;

@@ -23,13 +23,8 @@ fn entries(powers: &[u64]) -> Vec<ValidatorEntry> {
 
 #[test]
 fn genesis_set_from_real_keys() {
-    let set = ValidatorSet::try_new(
-        EpochNumber::ZERO,
-        entries(&[1, 1, 1, 1]),
-        &Blake3IdScheme,
-        64,
-    )
-    .unwrap();
+    let set =
+        ValidatorSet::try_new(EpochNumber::ZERO, entries(&[1, 1, 1, 1]), &Blake3IdScheme).unwrap();
     assert_eq!(set.quorum(), 3);
     assert_eq!(set.weak_quorum(), 2);
 }
@@ -40,27 +35,17 @@ fn id_must_match_key_under_blake3_scheme() {
     let stolen_key = forged[1].public_key;
     forged[0].public_key = stolen_key;
     assert_eq!(
-        ValidatorSet::try_new(EpochNumber::ZERO, forged, &Blake3IdScheme, 64),
+        ValidatorSet::try_new(EpochNumber::ZERO, forged, &Blake3IdScheme),
         Err(ValidatorSetError::IdMismatch { index: 0 })
     );
 }
 
 #[test]
 fn set_hash_commits_to_weights() {
-    let a = ValidatorSet::try_new(
-        EpochNumber::ZERO,
-        entries(&[1, 1, 1, 1]),
-        &Blake3IdScheme,
-        64,
-    )
-    .unwrap();
-    let b = ValidatorSet::try_new(
-        EpochNumber::ZERO,
-        entries(&[1, 1, 1, 2]),
-        &Blake3IdScheme,
-        64,
-    )
-    .unwrap();
+    let a =
+        ValidatorSet::try_new(EpochNumber::ZERO, entries(&[1, 1, 1, 1]), &Blake3IdScheme).unwrap();
+    let b =
+        ValidatorSet::try_new(EpochNumber::ZERO, entries(&[1, 1, 1, 2]), &Blake3IdScheme).unwrap();
     assert_ne!(validator_set_hash(&a), validator_set_hash(&b));
     assert_eq!(validator_set_hash(&a), validator_set_hash(&a.clone()));
 }

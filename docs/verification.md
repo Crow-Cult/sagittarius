@@ -17,7 +17,8 @@ generated schedules and values; preserve failing seeds and minimized traces.
 | HotStuff-2 view change | Leader entering by TC waits before proposing; early proposal when a previous-view QC arrives; `NewView` with invalid or future QC; QC withheld by a Byzantine aggregator and revealed after the wait raises `high_qc` but not the lock; proposal without valid entry evidence rejected. |
 | Genesis/epochs | Forged empty QC rejected; only pinned genesis accepted; arbitrary epoch/set injection rejected; live membership change rejected. |
 | Blocks/proposals | Wrong parent/height/QC/view/leader/signature/payload hash; missing ancestors; oversized or unavailable payload; malformed reference batches. |
-| Rounds/timers | Stale and duplicate timers; monotonic views; checked u64 exhaustion; backoff cap; old generation after cancellation; invalid evidence cannot advance view. |
+| Leader election | Same inputs give the same leader; single validator always leads; sampled frequencies track voting power over many views; boundary values of `r` map to the correct validator; changing the set hash changes the schedule. |
+| Rounds/timers | Stale and duplicate timers; monotonic views; checked u64 exhaustion; ×1.5 growth reaching the cap; reset after an observed QC; huge `k` does not loop or overflow; old generation after cancellation; invalid evidence cannot advance view. |
 | Safety | Same-slot conflicting votes; invalid lock override; cross-fork ancestry; pending write race; failure before/after persistence and signing; duplicate acknowledgments; recovery with exact intent. |
 | Commit | Selected protocol's positive and negative traces; conflicting branches; certified child in a nonconsecutive view does not commit; skipped ancestor; duplicate finality; prefix-only extension. |
 | Mempool | ID duplicates; per-sender gaps; eligibility; deterministic local policy under same inputs; exact byte/count limits; eviction/replacement; committed removal. |

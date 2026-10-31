@@ -15,10 +15,11 @@ pub enum Domain {
     ProposalSignature,
     VoteSignature,
     TimeoutSignature,
+    LeaderElection,
 }
 
 impl Domain {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -28,6 +29,7 @@ impl Domain {
         Self::ProposalSignature,
         Self::VoteSignature,
         Self::TimeoutSignature,
+        Self::LeaderElection,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -41,6 +43,7 @@ impl Domain {
             Self::ProposalSignature => "sagittarius 2026-10-30 v0 proposal-signature",
             Self::VoteSignature => "sagittarius 2026-10-30 v0 vote-signature",
             Self::TimeoutSignature => "sagittarius 2026-10-30 v0 timeout-signature",
+            Self::LeaderElection => "sagittarius 2026-10-30 v0 leader-election",
         }
     }
 }

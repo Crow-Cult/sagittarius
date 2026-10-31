@@ -120,8 +120,13 @@ impl std::error::Error for PowerError {}
 pub struct ValidatorSet {
     epoch: EpochNumber,
     validators: Vec<Validator>,
+    /// `cumulative_power[i]` is the summed power of validators `0..=i`.
+    cumulative_power: Vec<u128>,
     total_power: NonZeroU128,
 }
+
+/// Protocol version 0 limit on active validators per epoch.
+pub const MAX_VALIDATORS: usize = 128;
 
 impl ValidatorSet {
     /// Entries must already be in strictly ascending ID order. Because IDs are
@@ -130,19 +135,19 @@ impl ValidatorSet {
         epoch: EpochNumber,
         entries: Vec<ValidatorEntry>,
         id_scheme: &impl ValidatorIdScheme,
-        max_validators: usize,
     ) -> Result<Self, ValidatorSetError> {
         if entries.is_empty() {
             return Err(ValidatorSetError::Empty);
         }
-        if entries.len() > max_validators {
+        if entries.len() > MAX_VALIDATORS {
             return Err(ValidatorSetError::TooMany {
                 count: entries.len(),
-                max: max_validators,
+                max: MAX_VALIDATORS,
             });
         }
 
         let mut total: u128 = 0;
+        let mut cumulative_power = Vec::with_capacity(entries.len());
         let mut validators = Vec::with_capacity(entries.len());
         for (index, entry) in entries.into_iter().enumerate() {
             if id_scheme.validator_id(&entry.public_key) != entry.id {
@@ -161,6 +166,7 @@ impl ValidatorSet {
             }
             // A u128 cannot overflow from summing fewer than 2^64 u64 values.
             total += u128::from(entry.voting_power.get());
+            cumulative_power.push(total);
             validators.push(Validator {
                 id: entry.id,
                 public_key: entry.public_key,
@@ -172,6 +178,7 @@ impl ValidatorSet {
         Ok(Self {
             epoch,
             validators,
+            cumulative_power,
             total_power,
         })
     }
@@ -229,6 +236,14 @@ impl ValidatorSet {
     pub fn has_quorum(&self, ids: &[ValidatorId]) -> Result<bool, PowerError> {
         Ok(self.power_of(ids)? >= self.quorum())
     }
+
+    /// Maps a point `r` in `[0, total_power)` to the validator whose stake
+    /// interval contains it, in canonical order. Returns `None` if `r` is out of
+    /// range.
+    pub fn validator_at_power(&self, r: u128) -> Option<&Validator> {
+        let index = self.cumulative_power.partition_point(|&c| c <= r);
+        self.validators.get(index)
+    }
 }
 
 impl Encode for ValidatorSet {
@@ -272,7 +287,7 @@ mod tests {
     }
 
     fn set(entries: Vec<ValidatorEntry>) -> Result<ValidatorSet, ValidatorSetError> {
-        ValidatorSet::try_new(EpochNumber::ZERO, entries, &IdentityScheme, 16)
+        ValidatorSet::try_new(EpochNumber::ZERO, entries, &IdentityScheme)
     }
 
     #[test]
@@ -307,11 +322,33 @@ mod tests {
             Err(ValidatorSetError::IdMismatch { index: 1 })
         );
 
-        let too_many = (1..=17).map(|b| entry(b, 1)).collect();
+        assert!(set((1..=128).map(|b| entry(b, 1)).collect()).is_ok());
         assert_eq!(
-            set(too_many),
-            Err(ValidatorSetError::TooMany { count: 17, max: 16 })
+            set((1..=129).map(|b| entry(b, 1)).collect()),
+            Err(ValidatorSetError::TooMany {
+                count: 129,
+                max: 128
+            })
         );
+    }
+
+    #[test]
+    fn power_points_map_to_stake_intervals() {
+        let s = set(vec![entry(1, 10), entry(2, 20), entry(3, 30), entry(4, 40)]).unwrap();
+        let owner = |r| s.validator_at_power(r).map(Validator::voting_power);
+        for (r, power) in [
+            (0, 10),
+            (9, 10),
+            (10, 20),
+            (29, 20),
+            (30, 30),
+            (59, 30),
+            (60, 40),
+            (99, 40),
+        ] {
+            assert_eq!(owner(r), Some(VotingPower::new(power)), "r = {r}");
+        }
+        assert_eq!(owner(100), None);
     }
 
     #[test]

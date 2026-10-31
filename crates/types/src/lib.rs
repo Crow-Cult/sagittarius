@@ -14,5 +14,6 @@ pub use primitives::{
 };
 pub use quorum::{quorum_threshold, weak_quorum_threshold};
 pub use validator::{
-    PowerError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet, ValidatorSetError,
+    MAX_VALIDATORS, PowerError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet,
+    ValidatorSetError,
 };

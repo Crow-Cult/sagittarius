@@ -18,6 +18,8 @@ Tasks:
 - Resolve language, initial crypto/hash/encoding, leader schedule, and test limits.
 - Write cross-view safety scenarios and an argument connecting quorum intersection
   to lock preservation; define the assumptions needed for progress.
+- Model the transition table in TLA+ under `spec/tla/` and model-check the safety
+  theorem for small configurations (4 validators, one Byzantine, bounded views).
 
 Exit gate: a reviewed protocol decision with source/version references, a complete
 transition table, signed-byte definitions, and no unresolved safety-critical rule.
@@ -79,7 +81,8 @@ latency distributions. Targets are set before judging performance.
 Depends on stable consensus/execution contracts. Specify accounts, assets,
 fixed-point arithmetic, transaction authorization/nonces, order types, price-time
 priority, partial fills, cancels, fees, balances, and deterministic rejection.
-Decide spot versus derivatives before adding margin/liquidation requirements.
+The first version covers spot markets only (decision D-21); perpetuals, with
+margin, funding, liquidation, and oracle requirements, come later.
 
 Integrate the core through `Executor`; replay finalized history to reconstruct
 the same book and balances. Decide certified state-root semantics before providing
@@ -93,7 +96,7 @@ Consensus tests continue to pass without depending on matching internals.
 
 | ID | Work item | Dependency | Evidence of completion |
 | --- | --- | --- | --- |
-| SPEC-01 | Protocol decision and transition table | None | M0 review artifacts |
+| SPEC-01 | Protocol decision and transition table | None | TLA+ safety model check and review notes |
 | SPEC-02 | Encoding, domains, and genesis manifest | SPEC-01 | Canonical format and examples |
 | TYPE-01 | IDs, weights, membership, round/height types | SPEC-02 | Boundary and duplicate tests |
 | CERT-01 | Signature verifier and QC/TC validation | TYPE-01 | Valid/malformed weighted fixtures |

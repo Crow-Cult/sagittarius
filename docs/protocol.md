@@ -107,6 +107,8 @@ Derived for Sagittarius (each needs reviewer sign-off):
 
 Proposals, votes, and timeouts use distinct signing domains (see
 [decisions](decisions.md): BLAKE3 domain separation, Ed25519 over the digest).
+Leader election and the timer are defined in the sections after the transition
+table.
 
 ## Transition table
 
@@ -164,6 +166,35 @@ by views `(w, w+1)` with `v <= w`. `QC_w(C)` has view `>= v`, so by Lemma 2 `C`
 equals or extends `B`. Every committed block is an ancestor of a directly
 committed block, so honest committed histories are prefix-compatible.
 
+## Leader election
+
+`leader(epoch, view)` is a stake-weighted sample (decision D-13):
+
+```text
+x      = BLAKE3(LeaderElection domain, set_hash ‖ epoch as u64 BE ‖ view as u64 BE)
+r      = x read as a 256-bit big-endian integer, reduced mod W
+leader = first validator i in canonical order whose cumulative power through i exceeds r
+```
+
+Each validator leads a view with probability `power / W`, up to a bias below
+`W / 2^256`. `set_hash` is fixed at genesis, so no participant can grind the
+schedule. The schedule is public in advance, which makes upcoming leaders
+targets for denial of service; that is accepted for the MVP.
+
+## View timer
+
+The view timer for a view entered with `high_qc` at view `q` is (decision D-14):
+
+```text
+k        = current_view - q - 1            (saturating; 0 when entered with the previous view's QC)
+d_0      = base
+d_{j+1}  = min(d_j * 3 / 2, cap)           (integer milliseconds; stop once cap is reached)
+timer    = d_k
+```
+
+Defaults: `base` = 1000 ms, `cap` = 30000 ms, both bound in protocol config.
+Observing a QC resets `k` for the next view entered.
+
 ## Liveness sketch (incomplete; M0 open item)
 
 Assume time is after GST with known delay bound `Δ`, and an honest `leader(v)`.
@@ -181,18 +212,21 @@ Assume time is after GST with known delay bound `Δ`, and an honest `leader(v)`.
   form `QC_v` and propose, and `leader(v+2)` to form `QC_{v+1}` and publish it.
   With rotating leaders this needs three consecutive honest leaders after GST.
   This is the BeeGees limitation; the MVP accepts it and records it as a known
-  liveness cost.
+  liveness cost. Under stake-weighted sampling each window of three views has
+  honest leaders with probability above `(2/3)^3 ≈ 0.30`, so commits arrive in
+  expectation rather than within a fixed worst-case number of views.
 
 Still to derive before M0 closes: the minimum view timer duration in terms of
-`Δ` and the leader wait, and the timeout growth policy. The policy must avoid the
-known timer-doubling desynchronization attacks on HotStuff pacemakers.
+`Δ` and the leader wait, which bounds how small `cap` may be relative to `Δ`.
+Nodes with different `high_qc` compute different `k`, so the review must check
+that timeout-certificate entry keeps timers aligned enough to avoid the known
+timer-doubling desynchronization attacks on HotStuff pacemakers.
 
 ## Open items blocking M0 exit
 
 | Item | Current proposal |
 | --- | --- |
-| Leader schedule | Round-robin over canonical validator order for equal-weight fixtures; specify a deterministic stake-weighted rotation and its effect on the honest-leader bound. |
-| View timer policy | `min(base · 2^k, cap)` where `k` counts consecutive views since the last observed QC; derive the lower bound from the liveness proof. |
+| Timer lower bound | Derive the minimum timer and the allowed `cap / Δ` ratio from the liveness proof; choose a default `Δ`. |
 | Conflicting certificates in one view | Only possible if `3B >= W`. Record both as evidence and halt voting; do not pick one. |
 | Signed bytes | Exact canonical encodings of the three signed statements and the proposal envelope (SPEC-02). |
-| Review | Independent review of derived rules 1–5 above, plus simulator traces for the scenarios listed in [verification](verification.md). |
+| Review | TLA+ model of this transition table, model-checked for the safety theorem, plus simulator traces for the scenarios in [verification](verification.md) (decision D-16). |

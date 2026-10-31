@@ -14,7 +14,7 @@ successful validation. Constructors keep validated fields private.
 | ValidatorId / NodeId | domain-separated hash of canonical consensus public key | Identity constructor recomputes ID; transport peer identity is separately authenticated and mapped to validator identity. |
 | Validator | id, consensus_pubkey, network_address, voting_power, status | Registry constructor checks key/ID consistency and valid weight; an address is a mutable local routing hint, not consensus identity. |
 | VotingPower / Stake | nonnegative integer units | Proposed u64 individual power, u128 checked total; active voters have positive power. No floating point. |
-| ValidatorSet | epoch, ordered active validators, total_power, set_hash | Constructor rejects duplicate IDs and keys, zero total, over-limit size, arithmetic overflow, and noncanonical order. Active set is immutable for its epoch. |
+| ValidatorSet | epoch, ordered active validators, total_power, set_hash | Constructor rejects duplicate IDs and keys, zero total, more than 128 validators, arithmetic overflow, and noncanonical order. Active set is immutable for its epoch. |
 | Epoch | number, validator_set, start_round, start_height, config_hash | Genesis fixes epoch zero. Future activation requires a committed transition certified by the preceding set plus a specified handoff protocol. |
 | Round / View | u64 logical view | Reducer uses checked increments; stale events cannot move backwards. Round does not equal height; empty/failed views are possible. |
 | Height | u64 block distance from genesis | Genesis height is zero; branch blocks have heights before commitment. A separate committed_height tracks finalized length. |
@@ -30,17 +30,17 @@ Weak quorum is not sufficient to finalize a block. The familiar `n >= 3f+1`
 condition applies to equal weights; the actual assumption here is `3B < W` for
 Byzantine power `B`. Membership changes cannot repair an invalid fault assumption.
 
-`LeaderElection.leader(epoch, round)` returns an active validator deterministically.
-Stake-weighted rotation is proposed, but its exact algorithm and epoch seed/offset
-must be pinned before implementation. No node-local randomness or map order may
-affect the answer. Weighting determines influence, not an implementation shortcut
+`LeaderElection.leader(epoch, round)` returns an active validator deterministically,
+by stake-weighted sampling from a hash of the validator set hash, epoch, and view
+(algorithm in [protocol](protocol.md#leader-election)). No node-local randomness
+or map order may affect the answer. Weighting determines influence, not an implementation shortcut
 that allocates a list with one entry per stake unit.
 
 ## Transactions and payloads
 
 | Entity | Fields | Invariant and enforcement owner |
 | --- | --- | --- |
-| Transaction | sender, nonce, fee, payload bytes, authorization proof, tx_id | Transaction validator checks bounded canonical bytes, application-defined authorization, and ID = H(domain, chain, canonical body excluding tx_id/proof). Exact proof binding is versioned. |
+| Transaction | sender public key, nonce, payload bytes, Ed25519 signature, tx_id | Transaction validator checks bounded canonical bytes, the signature, and ID = H(domain, chain, canonical body excluding signature). Sender account = domain-separated hash of the public key. Nonces are strictly sequential `u64`; execution rejects stale or gapped nonces deterministically. No fee field in the MVP. |
 | Batch / Payload | Inline(ordered transactions); future References(ordered batch digests) | Payload validator enforces byte/count limits and committed order; hash commits to canonical ordered contents. Reference-only payloads are rejected in MVP. |
 | Mempool state | tx index, sender queues, byte/count accounting | Admission checks syntax/auth, dedupes IDs, bounds per-sender gaps and resources; reap is bounded and preserves eligible sender nonce order. |
 
