@@ -1,7 +1,7 @@
 # Decisions and open questions
 
 Status: updated 2026-10-31. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-21 were selected by the user;
+on-chain order-book core later. Decisions D-08 to D-26 were selected by the user;
 D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
@@ -21,26 +21,29 @@ D-01 to D-07 are working scope directions.
 | ID | Decision | Consequence |
 | --- | --- | --- |
 | D-08 | Language: Rust, edition 2024, minimum version 1.89 (`rust-version` in the workspace manifest) | Cargo workspace with `sagittarius-<module>` crates; `unsafe` forbidden by workspace lints. Pin an exact toolchain when CI is added. |
-| D-09 | Protocol: HotStuff-2 (ePrint 2023/397), pipelined, with a timeout-certificate pacemaker | Specified in [protocol](protocol.md). Pipelining, lock-update timing, and the pacemaker substitution are Sagittarius derivations awaiting review. |
+| D-09 | Protocol: HotStuff-2 (ePrint 2023/397), pipelined, with a timeout-certificate pacemaker | Specified in [protocol](protocol.md). Pipelining, lock-update timing, and the pacemaker substitution are Sagittarius derivations; their safety rules are model-checked (D-26), and liveness is argued on paper. |
 | D-10 | Hash: BLAKE3, domain-separated with `derive_key` mode and a fixed context string per domain | IDs, payload hashes, and signing digests. Context strings are part of the protocol version. |
 | D-11 | Serialization: hand-written canonical codec | Big-endian fixed-width integers, `u32` length prefixes checked against limits before allocation, one-byte enum and option tags, strict booleans, no trailing bytes. |
 | D-12 | Signatures: individual Ed25519 via `ed25519-dalek`, strict verification | Signs the 32-byte domain-separated BLAKE3 digest of the canonical statement. Weak (small-order) keys rejected at registration. Aggregation remains a future proof variant. |
 | D-13 | Leader election: stake-weighted sampling from a hash of `(validator set hash, epoch, view)` | Stateless and `O(log n)` per lookup; see [protocol](protocol.md#leader-election). The honest-leader bound becomes probabilistic, and leaders are predictable in advance. |
 | D-14 | View timeout: `min(base · 1.5^k, cap)` with base 1 s and cap 30 s, `k` = consecutive views since the last observed QC | Integer arithmetic only; observing a QC resets `k`. Values are devnet defaults bound in protocol config; the simulator uses virtual time. |
 | D-15 | At most 128 validators per epoch | Protocol constant `MAX_VALIDATORS`. Individual-signature QCs stay under about 5.5 KB of signatures. |
-| D-16 | Protocol verification: TLA+ model of the transition table, model-checked for safety, plus Twins-style simulator scenarios | Both are M0 exit evidence; the TLA+ model lives in `spec/tla/`. |
+| D-16 | Protocol verification: TLA+ model of the transition table, model-checked for safety, plus Twins-style simulator scenarios | The TLC safety check closes M0 (D-26); simulator scenarios are M3 exit evidence. The TLA+ model lives in `spec/tla/`. |
 | D-17 | Toy transaction envelope: Ed25519-signed, account ID = domain-separated hash of the public key, strictly sequential `u64` nonce, no fees | Execution rejects stale or gapped nonces deterministically. Fees are added with the order-book specification. |
 | D-18 | Data availability: leader-batched inline payloads; vote only with the full payload | Confirms D-03. A DAG or digest mode is a later protocol version. |
 | D-19 | No state root in MVP block headers | Confirms D-05. Choose pre-execution or lagged root before the order book exposes state proofs. |
 | D-20 | Performance targets are set at M4 once workload and hardware are defined | No TPS or latency number is a requirement before then. |
 | D-21 | Order book: spot markets first; perpetuals later | First order-book version needs no margin, funding, liquidation, or price oracle. |
+| D-22 | `Δ` = 250 ms default; genesis requires `base >= 4Δ`; leader wait `max(2Δ, timer/3)`, recomputed as the leader's `high_qc` rises | Progress is guaranteed when real delay is at most `Δ`, and recovers from benign delays up to `cap / 6` (5 s). See [protocol](protocol.md#liveness-argument). |
+| D-23 | Conflicting QCs in one view, or a conflicting commit: record evidence, persist a `halted` flag, stop voting and proposing | Keeps committed history and sync serving; restart requires operator action. |
+| D-24 | Protocol context = `chain_id` (BLAKE3 of the canonical genesis config, 32 bytes) and `protocol_version` (`u16`, currently 0) | One value serves as both chain ID and config hash. |
+| D-25 | Certificates: epoch, view, (block ID), fixed 16-byte signer bitmap, proof tag, signatures in bitmap order; no validator set hash | Encodings in [protocol](protocol.md#encodings-and-signed-bytes). |
+| D-26 | M0 closes when TLC verifies the safety invariant: 4 validators with 1 Byzantine, views up to 6, plus an unequal-weight configuration | Passed 2026-10-31: equal weights at 6 views, a 3-validator unequal-weight set at 6 views, and a 4-validator unequal-weight set at 5 views (6 views is out of exhaustive reach); results in [protocol](protocol.md#safety-model-check). Liveness is argued on paper and tested in the simulator, not model-checked. |
 
 ## Unresolved choices
 
 | Decision | Current position | Deadline |
 | --- | --- | --- |
-| Protocol review | Method chosen (D-16); TLA+ model and simulator traces not yet written | Blocks M0 exit. |
-| Network delay bound `Δ` | Protocol config parameter; the leader waits `2Δ` after entering a view by timeout | Default needed before devnet; must stay well below the timeout cap. |
 | State root semantics | Deferred by D-19 | Before order-book proof APIs. |
 | Performance targets | Deferred by D-20 | M4. |
 | Epoch reconfiguration | Deferred | Previous-set finalization alone is not the full cross-epoch handoff/recovery protocol; after M4. |

@@ -64,8 +64,7 @@ struct QuorumCertificate {
     epoch: EpochNumber,
     round: Round,
     block_id: BlockId,
-    set_hash: Digest,
-    signers: SignerBitmap,
+    signers: SignerBitmap, // u128, bit i = canonical validator index i
     proof: CertificateProof,
 }
 enum ParentCertificate {

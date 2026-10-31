@@ -1,9 +1,9 @@
 # Consensus protocol: pipelined HotStuff-2
 
-Status: SPEC-01 draft, 2026-10-30. Not yet reviewed. This document is the M0
-protocol contract for the consensus reducer. M0 closes only after review, the
-open items below are resolved, and the scenarios in [verification](verification.md)
-have protocol-derived traces.
+Status: SPEC-01 and SPEC-02 complete, updated 2026-10-31. All design decisions
+are made and the TLA+ safety model check passes (see
+[safety model check](#safety-model-check)), which closes M0. This document is the
+protocol contract for the consensus reducer.
 
 ## Sources
 
@@ -67,6 +67,13 @@ Derived for Sagittarius (each needs reviewer sign-off):
    certificate from view `v-1` (its `justify`) or a timeout certificate for view
    `v-1`. Nodes can therefore enter view `v` from the proposal alone, and a
    Byzantine leader cannot pull nodes into an arbitrary future view.
+6. **Adaptive leader wait.** The paper's leader waits a fixed `P_pc + Δ`. Here the
+   wait is `max(2Δ, timer/3)` and grows with timeout backoff, so progress
+   resumes even if the configured `Δ` underestimates real delay (see
+   [view timer](#view-timer)). This affects liveness only.
+7. **Halt on conflicting certificates.** Two valid certificates for different
+   blocks in one view prove the `3B < W` assumption is broken (or a bug). The
+   node records evidence and stops voting and proposing instead of choosing one.
 
 ## Definitions
 
@@ -91,6 +98,7 @@ Derived for Sagittarius (each needs reviewer sign-off):
 | `locked_qc` | Certificate of the last proposal the node voted for | Yes, atomically with `last_voted_view` |
 | `high_qc` | Highest-ranked valid certificate observed from any source | Recommended; recoverable via sync |
 | `last_proposed_view` | Highest view in which the node signed a proposal | Yes, before signing (prevents leader equivocation) |
+| `halted` | Set when conflicting certificates or a conflicting commit are detected | Yes, with the evidence |
 | `committed_tip` | Last committed block | Yes, via the finality record |
 | Vote and timeout collectors | Partial certificates keyed by `(view, block_id)` or `view` | No |
 
@@ -122,16 +130,18 @@ acknowledgment, emit `SignAuthorized`, wait for the signature, then send.
 | T1 | Valid `QC_w(B)` observed (from a proposal, vote collection, `NewView`, or sync) | — | If `w > high_qc.view`: `high_qc := QC_w(B)`. | Run C1 on `B`. If `w + 1 > current_view`: E1 with entry `Qc(w)`. |
 | T2 | Valid `TC_w` received or formed | `w + 1 > current_view` | — | Broadcast `TC_w` (once). E1 with entry `Tc(w)`. |
 | E1 | Enter view `v` | `v > current_view` | `current_view := v`; reset vote and timeout collectors below `v`. | Cancel the old view timer; arm `ViewTimer(v)`. If the entry was `Tc(v-1)`: send `NewView(v, high_qc)` to `leader(v)`. If self is `leader(v)`: P1. |
-| P1 | Leader starts view `v` | self is `leader(v)` | — | If `high_qc.view == v - 1`: P2 now. Otherwise arm `LeaderWait(v)` for `2Δ`. |
-| P1a | `LeaderWait(v)` fires, or `high_qc.view` becomes `v - 1` while waiting | `current_view == v`, not yet proposed in `v` | — | P2. |
-| P2 | Propose in view `v` | `v > last_proposed_view` | Intent: `last_proposed_view := v`. | Request a payload; build `B` with `parent = high_qc.block`, `round = v`, `justify = high_qc`; attach `entry_tc = TC_{v-1}` if `high_qc.view != v - 1`. Persist, then sign, then broadcast. |
+| P1 | Leader starts view `v` | self is `leader(v)` | — | If `high_qc.view == v - 1`: P2 now. Otherwise arm `LeaderWait(v)` at `entry_time + wait(high_qc)` (see [view timer](#view-timer)). |
+| P1a | `high_qc` rises while waiting | `current_view == v`, not yet proposed in `v` | — | If `high_qc.view == v - 1`: P2 now. Otherwise move the `LeaderWait(v)` deadline to `entry_time + wait(high_qc)`; if that time has passed, P2 now. |
+| P1b | `LeaderWait(v)` fires | `current_view == v`, not yet proposed in `v` | — | P2. |
+| P2 | Propose in view `v` | not `halted`; `v > last_proposed_view` | Intent: `last_proposed_view := v`. | Request a payload; build `B` with `parent = high_qc.block`, `round = v`, `justify = high_qc`; attach `entry_tc = TC_{v-1}` if `high_qc.view != v - 1`. Persist, then sign, then broadcast. |
 | V1 | Valid proposal for `B` in round `v` | `proposer == leader(v)`; entry evidence valid (`B.justify.view == v - 1` or `entry_tc` is `TC_{v-1}`); ancestry and payload available (else emit fetch and buffer) | — | Run T1 on `B.justify` and T2 on `entry_tc`, then V2. |
-| V2 | Vote decision | `v == current_view`; `v > last_voted_view`; `B.justify.view >= locked_qc.view` | Intent: `last_voted_view := v`, `locked_qc := B.justify`. | Persist, then sign, then send `Vote` to `leader(v + 1)`. |
+| V2 | Vote decision | not `halted`; `v == current_view`; `v > last_voted_view`; `B.justify.view >= locked_qc.view` | Intent: `last_voted_view := v`, `locked_qc := B.justify`. | Persist, then sign, then send `Vote` to `leader(v + 1)`. |
 | Q1 | Valid vote for `(v, block_id)` | self is `leader(v + 1)`; no duplicate voter | Add to the collector. | On reaching quorum power: form `QC_v`, then T1. |
-| O1 | `ViewTimer(v)` fires | `v == current_view` | Intent: `last_voted_view := max(last_voted_view, v)`. | Persist, then sign, then broadcast `Timeout(v)`. Re-arm a retransmission timer. |
+| O1 | `ViewTimer(v)` fires | not `halted`; `v == current_view` | Intent: `last_voted_view := max(last_voted_view, v)`. | Persist, then sign, then broadcast `Timeout(v)`. Re-arm a retransmission timer. |
 | O2 | Valid `Timeout(w)` from another validator | `w >= current_view`; no duplicate sender | Add to the collector for `w`. | At weak-quorum power with no own timeout for `w`: send own `Timeout(w)` as in O1. At quorum power: form `TC_w`, then T2. |
 | N1 | Valid `NewView(v, qc)` | self is `leader(v)` | — | T1 on `qc`. |
-| C1 | Commit check on certified block `B'` with parent `B` | `B'.round == B.round + 1`, i.e. `B'.justify.view + 1 == B'.round` | — | If `B` is above `committed_tip`: emit `PersistFinality` for `B` and every uncommitted ancestor, in height order. Missing ancestors produce fetch effects; commit waits for them. |
+| C1 | Commit check on certified block `B'` with parent `B` | `B'.round == B.round + 1`, i.e. `B'.justify.view + 1 == B'.round` | — | If `B` is above `committed_tip`: emit `PersistFinality` for `B` and every uncommitted ancestor, in height order. Missing ancestors produce fetch effects; commit waits for them. If `B` does not extend `committed_tip`: H1. |
+| H1 | Two valid QCs with equal `(epoch, view)` and different `block_id`, or a commit that does not extend `committed_tip` | — | `halted := true`. | Persist the evidence and the flag atomically. Stop voting, proposing, and timing out; keep committed history and keep answering sync requests. Leaving this state requires operator action. |
 
 The node only votes in its current view. After entering view `v`, votes for
 earlier views are never cast, so a node's lock cannot change between sending
@@ -192,22 +202,52 @@ d_{j+1}  = min(d_j * 3 / 2, cap)           (integer milliseconds; stop once cap 
 timer    = d_k
 ```
 
-Defaults: `base` = 1000 ms, `cap` = 30000 ms, both bound in protocol config.
+The leader wait after entering by timeout certificate (decision D-22) is computed
+from the same `k`, using the leader's current `high_qc`:
+
+```text
+wait(high_qc) = max(2Δ, d_k / 3)
+```
+
+The leader recomputes the deadline whenever `high_qc` rises (P1a). Without this,
+a Byzantine aggregator could reveal a recent certificate to some honest nodes but
+not to the leader: those nodes would run short timers while the stale leader
+waited out a long one. Their `NewView` messages carry that certificate to the
+leader, which shrinks its wait to match the shortest honest timer.
+
+Defaults, all bound in protocol config: `base` = 1000 ms, `cap` = 30000 ms,
+`Δ` = 250 ms. Genesis validation requires `base >= 4Δ` and `cap >= base`.
 Observing a QC resets `k` for the next view entered.
 
-## Liveness sketch (incomplete; M0 open item)
+## Liveness argument
 
-Assume time is after GST with known delay bound `Δ`, and an honest `leader(v)`.
+Assume time is after GST with actual delay bound `δ`, and an honest `leader(v)`.
+The argument is on paper; it is tested in the simulator (M3), not model-checked.
 
 - **Entered with `QC_{v-1}`.** Every honest lock comes from a proposal in a view
   `<= v - 1`, so its view is `<= v - 2`. Every honest node in view `v` votes.
 - **Entered with `TC_{v-1}`.** The first honest node to enter `v` broadcasts the
-  TC; every honest node enters within `Δ` and sends `NewView` with its `high_qc`,
-  which is at least its lock. Waiting `2Δ` from the leader's own entry therefore
-  collects every honest `high_qc`. Locks cannot change before voting in `v`, so the
-  leader's `justify` is ranked at least as high as every honest lock. A
-  certificate withheld by a Byzantine aggregator and revealed later can raise an
+  TC; every honest node enters within `δ` and sends `NewView` with its `high_qc`,
+  which is at least its lock. A wait of at least `2δ` from the leader's own entry
+  therefore collects every honest `high_qc`. Locks cannot change before voting in
+  `v`, so the leader's `justify` is ranked at least as high as every honest lock.
+  A certificate withheld by a Byzantine aggregator and revealed later can raise an
   honest node's `high_qc`, but not its lock.
+- **Timer bound.** Honest nodes enter `v` up to `δ` before the leader. The
+  proposal reaches them by `wait + δ` after the leader's entry, so each honest
+  timer must exceed `wait + 2δ`. With the leader holding QC `q`, no honest node
+  can hold `QC_{v-1}` (only `leader(v)` receives view `v-1` votes), so every
+  honest `k >= 1` and every honest timer is at least `1.5 · base`.
+  - If `δ <= Δ`: the wait is at least `2Δ >= 2δ`. When it equals `2Δ`, honest
+    timers satisfy `1.5 · base >= 6Δ > 2Δ + 2δ`. When it equals `d_k / 3`, the
+    leader's `k` is at most every honest `k` after P1a, so honest timers are at
+    least `d_k > d_k / 3 + 2δ`. Progress needs only `base >= 4Δ`.
+  - If `δ > Δ` and no Byzantine node is interfering with QC propagation: after
+    consecutive failed views, `d_k` grows until `d_k / 3 >= 2δ`, which also gives
+    `d_k > d_k / 3 + 2δ`. This requires `cap >= 6δ`, so the defaults recover from
+    real delays of up to 5 s. If Byzantine nodes keep revealing recent
+    certificates to keep `k` small, adaptation is not guaranteed; progress then
+    relies on `δ <= Δ`.
 - **Commit.** Direct commit of the block from view `v` requires `leader(v+1)` to
   form `QC_v` and propose, and `leader(v+2)` to form `QC_{v+1}` and publish it.
   With rotating leaders this needs three consecutive honest leaders after GST.
@@ -216,17 +256,117 @@ Assume time is after GST with known delay bound `Δ`, and an honest `leader(v)`.
   honest leaders with probability above `(2/3)^3 ≈ 0.30`, so commits arrive in
   expectation rather than within a fixed worst-case number of views.
 
-Still to derive before M0 closes: the minimum view timer duration in terms of
-`Δ` and the leader wait, which bounds how small `cap` may be relative to `Δ`.
-Nodes with different `high_qc` compute different `k`, so the review must check
-that timeout-certificate entry keeps timers aligned enough to avoid the known
-timer-doubling desynchronization attacks on HotStuff pacemakers.
+Timers are re-aligned at every view entry by the broadcast timeout certificate,
+which is the mitigation for the timer-doubling desynchronization attacks reported
+against HotStuff pacemakers. The simulator must include that attack schedule.
 
-## Open items blocking M0 exit
+## Encodings and signed bytes
 
-| Item | Current proposal |
-| --- | --- |
-| Timer lower bound | Derive the minimum timer and the allowed `cap / Δ` ratio from the liveness proof; choose a default `Δ`. |
-| Conflicting certificates in one view | Only possible if `3B >= W`. Record both as evidence and halt voting; do not pick one. |
-| Signed bytes | Exact canonical encodings of the three signed statements and the proposal envelope (SPEC-02). |
-| Review | TLA+ model of this transition table, model-checked for the safety theorem, plus simulator traces for the scenarios in [verification](verification.md) (decision D-16). |
+All values use the canonical codec (decision D-11). `‖` is concatenation.
+
+```text
+ProtocolContext   = chain_id [32] ‖ protocol_version u16
+chain_id          = BLAKE3(ProtocolConfig domain, canonical genesis config)
+protocol_version  = 0
+
+VoteStatement     = context ‖ epoch u64 ‖ view u64 ‖ block_id [32]
+TimeoutStatement  = context ‖ epoch u64 ‖ view u64
+ProposalStatement = context ‖ epoch u64 ‖ round u64 ‖ block_id [32]
+signature         = Ed25519(BLAKE3(<Vote|Timeout|Proposal>Signature domain, statement))
+```
+
+The genesis config hash and the chain ID are the same value (decision D-24), so
+any change to membership, weights, limits, or timing parameters produces a
+different chain whose signatures do not verify on this one.
+
+```text
+SignerBitmap       = u128; bit i (least significant = 0) is the validator at
+                     canonical index i; bits at or above the set size must be 0
+CertificateProof   = 0x00 ‖ signature [64] × popcount(signers)   (individual Ed25519,
+                     ascending index order); other tags rejected in version 0
+QuorumCertificate  = epoch u64 ‖ view u64 ‖ block_id [32] ‖ signers SignerBitmap ‖ proof
+TimeoutCertificate = epoch u64 ‖ view u64 ‖ signers SignerBitmap ‖ proof
+ParentCertificate  = 0x00 (genesis) | 0x01 ‖ QuorumCertificate
+
+BlockHeader = parent_id [32] ‖ height u64 ‖ round u64 ‖ epoch u64 ‖ proposer [32]
+              ‖ payload_hash [32] ‖ justify ParentCertificate
+block_id    = BLAKE3(BlockId domain, context ‖ BlockHeader)
+Payload     = u32 count ‖ (u32 length ‖ transaction bytes) × count
+payload_hash = BLAKE3(Payload domain, Payload)
+
+Proposal    = BlockHeader ‖ Payload ‖ entry_tc Option<TimeoutCertificate> ‖ signature [64]
+Vote        = epoch u64 ‖ view u64 ‖ block_id [32] ‖ voter [32] ‖ signature [64]
+Timeout     = epoch u64 ‖ view u64 ‖ sender [32] ‖ signature [64]
+NewView     = view u64 ‖ high_qc ParentCertificate
+```
+
+Certificates carry no validator set hash: the epoch selects the set, and the set
+is fixed by the chain ID (decision D-25). The 128-validator limit makes the signer
+bitmap a fixed 16 bytes. Consensus treats transaction bytes as opaque; their
+format is decision D-17 and is validated by execution. The entry TC is not covered
+by the proposal signature because it authenticates itself.
+
+## Safety model check
+
+The TLA+ model `spec/tla/HotStuff2.tla` encodes the five rules the safety
+argument depends on: one vote per view, the vote rule
+`B.justify.view >= locked_qc.view`, the lock update `locked_qc := B.justify`,
+block validity `round > justify.view`, and the commit check C1, under
+stake-weighted quorums. It over-approximates the protocol, so safety in the model
+implies safety of the transition table:
+
+- Byzantine validators sign every block in every view.
+- Any validator may propose, up to two blocks per view, so every leader may
+  equivocate.
+- Honest validators may vote in any view above their last vote. View entry,
+  timeouts (which only raise `last_voted_view`), the leader wait, `NewView`, and
+  halting are omitted.
+- Every QC is visible to every node, so commits are evaluated on the global set
+  of certificates.
+
+Three state-space reductions keep every reachable configuration of proposed and
+certified blocks; the module header gives the argument for each. Votes are kept
+as tallied honest power per block, tallies stop at certification, and a proposal
+is created together with its first honest vote.
+
+TLC checks `Safety` (committed blocks form one chain), `OneCertificatePerView`
+(Lemma 1), `CommitLock` (Lemma 2), `LockMonotonic`, and the fault assumption.
+Results with TLC 2.19 (tla2tools v1.7.4), 5 workers, Apple silicon, 2026-10-31:
+
+| Configuration | Validators and power | Views | Distinct states | Depth | Time | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `equal` | 3 honest and 1 Byzantine, power 1 each; W = 4, quorum 3 | 1–6 | 68,630,251 | 19 | 46 min 52 s | Pass |
+| `weighted` | Honest 1, 2, 2; Byzantine 2; W = 7, quorum 5 | 1–5 | 26,956,095 | 16 | 13 min 8 s | Pass |
+| `heavy` | Honest 1, 2; Byzantine 1; W = 4, quorum 3 | 1–6 | 10,965,672 | 13 | 6 min 39 s | Pass |
+
+Both weighted configurations put Byzantine power at the bound `(W-1)/3`. The
+four-validator weighted set stops at 5 views: its weights leave only two
+validators interchangeable, and growth of about 47 times per view puts 6 views
+near 1.5 billion states. `heavy` covers unequal weights at 6 views, with a heavy
+honest validator present in every certificate.
+
+Negative controls confirm the checks are not vacuous. TLC must report each as
+violated:
+
+| Configuration | Change | Violated |
+| --- | --- | --- |
+| `nolock` | Vote rule ignores the lock | `Safety`: block 1 commits through block 2, then two honest validators vote for a conflicting block justified by genesis, which commits through its view-4 child. |
+| `broken` | 2 honest and 2 Byzantine, so `3B >= W` | `Safety` |
+| `witness_commit` | Asserts no block above view 1 commits | `NoCommitAboveView2` |
+| `witness_fork` | Asserts certified blocks never conflict | `NoCertifiedFork` |
+
+`spec/tla/run.sh` downloads the pinned jar, verifies its checksum, and checks
+every configuration against its expected outcome. The model does not check
+liveness, the pacemaker, or conformance of the Rust reducer; those are M2 trace
+tests and M3 simulator scenarios.
+
+## M0 exit checklist
+
+M0 is complete.
+
+| Item | Decision | Remaining work |
+| --- | --- | --- |
+| Timer bound and `Δ` | D-22: `Δ` = 250 ms, `base >= 4Δ`, adaptive leader wait | None for M0; simulator scenarios in M3. |
+| Conflicting certificates | D-23: record evidence and halt (H1) | None for M0. |
+| Signed bytes | D-24, D-25: encodings above | Golden vectors when M1 implements the types. |
+| Review | D-26: TLC model check of safety | Done; see [safety model check](#safety-model-check). |

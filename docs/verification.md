@@ -12,9 +12,10 @@ generated schedules and values; preserve failing seeds and minimized traces.
 | Quorum math | W=1,2,3,4,5,6,7 gives quorum 1,2,3,3,4,5,5 and weak quorum 1,1,2,2,2,3,3; boundary totals; no double counting; unknown signer. |
 | Weighted fault model | Few heavy validators versus many light ones; count quorum without power fails; quorum intersection contains honest power when 3B<W. |
 | Encoding/crypto | Golden bytes/hashes; alternate encodings; trailing bytes; bad signatures; chain/version/domain/statement-kind/epoch replay; scheme mismatch; key registration rules. |
-| QC | Exact quorum passes; one power unit below fails; bitmap length/padding, signature count/order, wrong set hash, malformed proof, wrong block/view. |
+| QC | Exact quorum passes; one power unit below fails; bitmap bits beyond the set size; signature count not equal to popcount; unknown proof tag; signature from another epoch or chain ID; wrong block/view. |
+| Halting | Two valid QCs for one view halt voting, proposing, and timeouts; the halt flag and evidence survive restart; sync requests are still answered; identical duplicate QCs do not halt. |
 | TC | Mixed views/epochs; duplicate sender; one power unit below quorum; signature over a different view or context. |
-| HotStuff-2 view change | Leader entering by TC waits before proposing; early proposal when a previous-view QC arrives; `NewView` with invalid or future QC; QC withheld by a Byzantine aggregator and revealed after the wait raises `high_qc` but not the lock; proposal without valid entry evidence rejected. |
+| HotStuff-2 view change | Leader entering by TC waits `max(2Δ, timer/3)` before proposing; the deadline moves earlier when a `NewView` raises `high_qc`; early proposal when a previous-view QC arrives; genesis rejects `base < 4Δ`; `NewView` with invalid or future QC; QC withheld by a Byzantine aggregator and revealed after the wait raises `high_qc` but not the lock; proposal without valid entry evidence rejected. |
 | Genesis/epochs | Forged empty QC rejected; only pinned genesis accepted; arbitrary epoch/set injection rejected; live membership change rejected. |
 | Blocks/proposals | Wrong parent/height/QC/view/leader/signature/payload hash; missing ancestors; oversized or unavailable payload; malformed reference batches. |
 | Leader election | Same inputs give the same leader; single validator always leads; sampled frequencies track voting power over many views; boundary values of `r` map to the correct validator; changing the set hash changes the schedule. |
@@ -80,7 +81,10 @@ Property tests cover event interleavings, membership/weight distributions,
 canonical encoding round trips, signer-set permutations, recovery equivalence,
 and deterministic replay. Minimized counterexamples become fixed regression
 cases. Small-state exhaustive exploration is a useful additional check for view
-change/locking, but finite tests do not establish a general safety proof.
+change/locking, but finite tests do not establish a general safety proof. The
+TLA+ model in `spec/tla/` is that check for the lock and commit rules (see
+[protocol](protocol.md#safety-model-check)); its counterexample for the no-lock
+variant is a ready-made negative trace for the reducer.
 
 ## Performance evidence
 

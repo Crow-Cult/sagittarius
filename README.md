@@ -5,9 +5,10 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 protocol review and M1 domain types**. The stack is Rust. The
-consensus protocol is pipelined HotStuff-2; its draft specification awaits review.
-This repository does not yet contain a consensus implementation. Hyperliquid is a
+Status: **M0 complete; M1 domain types in progress**. The stack is Rust. The
+consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
+with TLA+ and TLC (`spec/tla/`). This repository does not yet contain a consensus
+implementation. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 
@@ -20,6 +21,7 @@ compatibility or equivalent performance.
 5. [Implementation plan](docs/implementation-plan.md) — milestones, dependencies, and acceptance criteria.
 6. [Verification strategy](docs/verification.md) — invariant tests, simulation, and failure scenarios.
 7. [Decisions and open questions](docs/decisions.md) — selected stack, unresolved choices, and sources.
+8. [Roadmap and task breakdown](docs/planning.md) — epics, tasks, and subtasks per milestone.
 
 ## Workspace
 
@@ -31,6 +33,7 @@ compatibility or equivalent performance.
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
+spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour for all configurations
 ```
 
 Further crates (`config`, `safety`, `pacemaker`, `consensus`, `sim`, ...) are added

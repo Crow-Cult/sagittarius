@@ -1,0 +1,433 @@
+# Roadmap and task breakdown
+
+Status: updated 2026-10-31. M0 is complete; M1 is in progress. This document
+breaks the milestones of the [implementation plan](implementation-plan.md) into
+epics, tasks, and subtasks. The implementation plan stays the source for
+milestone scope and exit gates; the [decisions](decisions.md) log stays the source
+for design choices. No calendar estimates are given.
+
+## How to read this
+
+- **Epic** `E<milestone>.<n>`: a deliverable that closes part of a milestone exit
+  gate. Each epic lists the backlog IDs from the implementation plan it covers and
+  the crate it lands in.
+- **Task** `E<m>.<n>.<k>`: a reviewable unit, normally one pull request.
+- **Subtask**: a checklist item inside a task. `[x]` is done, `[ ]` is open.
+- **Done when**: the evidence that closes the epic. An epic is not done because its
+  code exists; it is done when that evidence passes.
+
+Transition names (T1, V2, C1, ...) refer to the
+[transition table](protocol.md#transition-table). Decision IDs (D-xx) refer to the
+decisions log.
+
+## Roadmap
+
+| Milestone | Outcome | Status | Exit gate |
+| --- | --- | --- | --- |
+| M0 | Protocol contract frozen | Done | Reviewed protocol, transition table, signed bytes, TLC safety check |
+| M1 | Domain types and contracts | In progress | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
+| M2 | Deterministic consensus reducer and safety journal | Not started | Deterministic traces, healthy commits, crash-safe signing |
+| M3 | Adversarial simulator: **consensus MVP** | Not started | Verification scenarios pass, prefix-compatible commits, progress after GST |
+| M4 | Durable multi-process devnet | Not started | Real crashes stay safe, lagging nodes catch up, measured baseline |
+| M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
+| Later | Perpetuals, epoch reconfiguration, certified state, scale-out | Not planned | Each needs its own protocol or configuration decision |
+
+```mermaid
+flowchart LR
+    M0[M0 protocol] --> M1[M1 types]
+    M1 --> M2[M2 reducer]
+    M1 --> SIM[E3.1 to E3.2 scheduler and mocks]
+    M1 --> EXEC[E3.4 toy executor]
+    M2 --> M3[M3 consensus MVP]
+    SIM --> M3
+    EXEC --> M3
+    M3 --> M4[M4 devnet]
+    M3 --> M5S[E5.1 order-book spec]
+    M4 --> M5[M5 order book]
+    M5S --> M5
+```
+
+The simulator scheduler and the toy executor depend only on M1 types, so they can
+proceed in parallel with the M2 reducer. The order-book specification can start
+once M3 fixes the execution interface; its implementation waits for M4.
+
+## Next up
+
+In order, the work that unblocks the most:
+
+1. E1.2.1 protocol context, block ID, and signer bitmap types.
+2. E1.3 vote, QC, timeout, and TC types with validation (CERT-01).
+3. E1.5.1 genesis configuration and chain ID.
+4. E1.1.2 continuous integration, so every later task is checked.
+5. E1.6 golden vectors, which close the "signed bytes" row of the M0 checklist.
+
+---
+
+## M0 — Protocol contract (done)
+
+### E0.1 Protocol specification (SPEC-01) — done
+
+- **E0.1.1 Choose the protocol**
+  - [x] Review the HotStuff-2 extended abstract (ePrint 2023/397) and cross-check against HotShot (D-09).
+  - [x] Record taken versus derived rules (pipelining, lock timing, pacemaker, weights, entry evidence, leader wait, halting).
+- **E0.1.2 Transition table**
+  - [x] Per-validator state, messages, transitions T1 to H1.
+  - [x] Safety argument for weighted quorums (Lemma 1, Lemma 2, theorem).
+  - [x] Liveness argument and timer bound (D-14, D-22).
+  - [x] Leader election (D-13) and halting on conflicting QCs (D-23).
+
+### E0.2 Encodings and signed bytes (SPEC-02) — done
+
+- [x] Protocol context = chain ID and protocol version (D-24).
+- [x] Vote, timeout, and proposal statements; certificate encoding with a 128-bit signer bitmap (D-25).
+- [x] Block header, block ID, payload, and message encodings.
+- Golden vectors move to E1.6.
+
+### E0.3 Formal safety check (D-16, D-26) — done
+
+- [x] TLA+ model of the safety-critical rules in `spec/tla/HotStuff2.tla`.
+- [x] TLC passes 4 equal validators with 1 Byzantine at views 1 to 6 (68.6 million states).
+- [x] TLC passes unequal weights at the fault bound: 3 validators at views 1 to 6, and 4 validators at views 1 to 5.
+- [x] Negative controls fail as expected: no lock rule, broken fault bound, and two reachability witnesses.
+- [x] `spec/tla/run.sh` reproduces every result with a pinned, checksummed TLC jar.
+
+---
+
+## M1 — Domain types and contracts
+
+### E1.1 Workspace and tooling
+
+Crates: workspace root.
+
+- **E1.1.1 Workspace** — done
+  - [x] Cargo workspace, edition 2024, `rust-version = "1.89"` (D-08).
+  - [x] Workspace lints: `unsafe_code` forbidden, clippy pedantic.
+- **E1.1.2 Continuous integration**
+  - [ ] Pin the exact toolchain in CI (D-08).
+  - [ ] Jobs: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`.
+  - [ ] Run `spec/tla/run.sh nolock broken witness_commit witness_fork` on every change to `spec/tla/` (seconds); run the full set, about an hour, nightly or on demand.
+  - [ ] Cache the cargo registry and the TLC jar.
+- **E1.1.3 Dependency policy**
+  - [ ] `cargo deny` (or equivalent) for licenses, advisories, and duplicate versions.
+  - [ ] A check that `types`, `crypto`, `safety`, `pacemaker`, and `consensus` do not depend on I/O crates (tokio, std networking or filesystem wrappers, databases, clocks, random sources).
+
+Done when: CI is required on the main branch and the I/O dependency check fails on a deliberate violation.
+
+### E1.2 Core domain types (TYPE-01)
+
+Crate: `sagittarius-types`.
+
+- **E1.2.0 Foundations** — done
+  - [x] Canonical codec with decode limits, strict booleans, no trailing bytes (D-11).
+  - [x] Counters (`EpochNumber`, `Round`, `Height`, `VotingPower`) and fixed-size byte types.
+  - [x] Quorum and weak-quorum thresholds with the verification-table tests.
+  - [x] `ValidatorSet`: canonical order, key-derived IDs, size limit 128 (D-15), power lookups, `validator_at_power`.
+- **E1.2.1 Protocol identifiers**
+  - [ ] `ProtocolContext { chain_id, protocol_version }` with codec (D-24).
+  - [ ] `BlockId`, `PayloadHash` newtypes over `Digest` so they cannot be swapped.
+  - [ ] `SignerBitmap(u128)`: bits beyond the set size rejected, popcount, iteration in index order.
+- **E1.2.2 Payload and transactions**
+  - [ ] `InlinePayload` with byte and count limits (D-18).
+  - [ ] Toy transaction envelope: account ID from the public key, sequential `u64` nonce, signature, no fee (D-17).
+  - [ ] Raw versus validated payload types.
+
+Done when: every row of the domain model for these types maps to a passing test, including boundary and duplicate cases.
+
+### E1.3 Votes and certificates (CERT-01)
+
+Crates: `sagittarius-types` (records), `sagittarius-crypto` (verification).
+
+- **E1.3.1 Statements and messages**
+  - [ ] `VoteStatement`, `TimeoutStatement`, and their signing digests in the vote and timeout domains.
+  - [ ] `Vote` and `Timeout` messages with codec.
+- **E1.3.2 Quorum certificate**
+  - [ ] Raw `QuorumCertificate` (epoch, view, block ID, bitmap, proof tag, signatures in bitmap order).
+  - [ ] `VerifiedQc` constructed only by the verifier, keeping its epoch and context.
+  - [ ] Rejections: below quorum by one power unit, signature count different from popcount, unknown proof tag, other epoch or chain ID, wrong block or view.
+  - [ ] `ParentCertificate::{Genesis, Quorum}`; forged genesis certificates rejected.
+- **E1.3.3 Timeout certificate**
+  - [ ] Raw and verified `TimeoutCert`; duplicate senders, mixed views, and below-quorum power rejected.
+- **E1.3.4 Fixtures**
+  - [ ] Weighted fixtures: few heavy versus many light validators, exact-quorum and quorum-minus-one sets.
+  - [ ] Property test: a quorum-power signer set always verifies, a sub-quorum set never does.
+
+Done when: valid and malformed weighted fixtures for QCs and TCs pass, and verified wrappers cannot be built outside the verifier.
+
+### E1.4 Blocks and consensus messages
+
+Crate: `sagittarius-types`.
+
+- **E1.4.1 Block**
+  - [ ] `BlockHeader` and `block_id` per the encoding section; `Block { header, payload }`.
+  - [ ] Validation: height is parent height plus one, round above justify view, payload hash matches.
+- **E1.4.2 Proposal**
+  - [ ] `Proposal` with optional entry TC; proposal signature over the header digest.
+  - [ ] Entry evidence check from V1: `justify.view == v - 1` or `entry_tc` is `TC_{v-1}`.
+- **E1.4.3 View change and sync messages**
+  - [ ] `NewView(view, high_qc)`.
+  - [ ] Sync request and response records with bounded counts.
+- **E1.4.4 Envelope**
+  - [ ] One `ConsensusMsg` enum with a tag per message kind and decode limits per kind.
+
+Done when: each message round-trips, every malformed variant in the verification matrix is rejected, and oversized inputs fail before allocation.
+
+### E1.5 Configuration and genesis
+
+Crate: `sagittarius-config` (new).
+
+- **E1.5.1 Genesis manifest**
+  - [ ] Canonical genesis record: protocol version, validator entries, timer parameters, limits.
+  - [ ] `chain_id` = BLAKE3 of the canonical genesis in the protocol-config domain (D-24).
+- **E1.5.2 Validation**
+  - [ ] `Δ > 0`, `base >= 4Δ`, `cap >= base` (D-22); defaults 250 ms, 1 s, 30 s (D-14).
+  - [ ] Limits are positive and below protocol maxima; unsupported versions rejected.
+- **E1.5.3 Local settings**
+  - [ ] Separate local settings (paths, ports, log level) that cannot change consensus results.
+
+Done when: invalid timer settings and limits are rejected with distinct errors, and two genesis files that differ in any consensus field produce different chain IDs.
+
+### E1.6 Golden vectors
+
+Crates: `sagittarius-types`, `sagittarius-crypto`.
+
+- [x] Hash domain vectors (empty input, sample input, validator ID).
+- [ ] Byte vectors for every signed statement and certificate, checked in under `crates/*/tests/vectors/`.
+- [ ] Ed25519 signature vectors from fixed seeds.
+- [ ] Leader-election vectors for a fixed set and views.
+- [ ] An independent generator script (for example Python with `blake3` and `pynacl`) that reproduces the vectors.
+
+Done when: vectors are produced by two independent implementations and a change to any encoding fails a test.
+
+### E1.7 Interfaces and mocks
+
+Crates: `sagittarius-types` (traits), test-support crate as needed.
+
+- [ ] `Signer`, `Verifier`, `Hasher` traits matching the interface sketches; production Ed25519 adapter.
+- [ ] Deterministic test keys, clearly marked as non-production.
+- [ ] `Executor`, `SafetyJournal`, `BlockStore` traits with in-memory mocks.
+- [ ] `Input` and `Effect` enums with correlation IDs.
+
+Done when: the M1 exit gate in the implementation plan passes.
+
+---
+
+## M2 — Deterministic consensus and safety journal
+
+### E2.1 Pacemaker (part of CORE-01)
+
+Crate: `sagittarius-pacemaker` (new).
+
+- **E2.1.1 View timer**
+  - [ ] `d_0 = base`, `d_{j+1} = min(d_j * 3/2, cap)` in integer arithmetic; `k = current_view - high_qc.view - 1`.
+  - [ ] Huge `k` saturates at the cap without looping or overflow.
+- **E2.1.2 View entry (E1)**
+  - [ ] Enter on `Qc(v-1)` or `Tc(v-1)` evidence only; views are monotonic.
+  - [ ] Timer generations so a stale expiry after cancellation is ignored.
+- **E2.1.3 Leader wait (P1, P1a, P1b)**
+  - [ ] Wait `max(2Δ, d_k / 3)` after entry by TC; propose at once on a previous-view QC.
+  - [ ] Recompute the deadline when `high_qc` rises; propose at once if it has passed.
+- **E2.1.4 Timeouts (O1, O2, T2)**
+  - [ ] Own timeout on expiry; join at weak-quorum power; form TC at quorum power.
+  - [ ] Retransmission timer.
+
+Done when: the "Rounds/timers" and "HotStuff-2 view change" rows of the verification matrix pass.
+
+### E2.2 Safety rules and journal (SAFE-01)
+
+Crate: `sagittarius-safety` (new).
+
+- **E2.2.1 Vote authorization (V2)**
+  - [ ] Rule: not halted, current view, `v > last_voted_view`, `justify.view >= locked_qc.view`.
+  - [ ] Update: `last_voted_view := v`, `locked_qc := justify`, never moving the lock backwards.
+- **E2.2.2 Proposal and timeout authorization (P2, O1)**
+  - [ ] `last_proposed_view` and timeout updates as intents.
+- **E2.2.3 Durable intents**
+  - [ ] Reserve exact signable bytes and the next safety state in a pending intent.
+  - [ ] Sign only after the matching journal acknowledgment; release only after the matching signature.
+  - [ ] An in-memory reservation blocks concurrent authorization while persistence is pending.
+- **E2.2.4 Recovery and halting (H1)**
+  - [ ] Recovery restores the exact pending intent; a retry never signs a different block.
+  - [ ] Halt flag and evidence persisted atomically; survives restart.
+- **E2.2.5 Crash model**
+  - [ ] Crashable in-memory journal separating volatile from acknowledged records.
+  - [ ] Crash at each signing boundary: before persist, after persist, after sign, before send.
+
+Done when: crash and retry tests at every boundary show no conflicting signature, and concurrent inputs cannot authorize two votes.
+
+### E2.3 Block tree
+
+Crate: `sagittarius-consensus` (new).
+
+- [ ] Insert validated blocks; ancestry queries; conflict detection against the committed tip.
+- [ ] Buffer blocks with missing ancestors and emit bounded fetch effects.
+- [ ] QC index and `high_qc` tracking (T1).
+- [ ] Pruning that keeps lock and sync dependencies.
+
+### E2.4 Consensus reducer (CORE-01)
+
+Crate: `sagittarius-consensus`.
+
+- **E2.4.1 Reducer skeleton**
+  - [ ] `transition(state, input) -> (state, effects)` with no I/O, clock, or randomness.
+  - [ ] Stable effect order.
+- **E2.4.2 Transitions**
+  - [ ] Proposal handling V1, vote collection Q1, NewView N1.
+  - [ ] Proposal construction P2: payload request, parent = `high_qc` block, entry TC when needed.
+  - [ ] Commit check C1: two-chain rule, finality in height order, waiting on missing ancestors.
+  - [ ] Halt H1 on conflicting QCs or a non-extending commit.
+- **E2.4.3 Finality output**
+  - [ ] `PersistFinality` then `ApplyCommitted`; duplicate finality ignored.
+
+### E2.5 Protocol trace tests
+
+- [ ] For every lock-updating or committing transition, a positive multi-view trace and a near-miss negative trace taken from the protocol, not from the code's own predicate.
+- [ ] Replay the TLC counterexample from `nolock.cfg` as a reducer trace; V2 must refuse the vote that breaks the lock.
+- [ ] Determinism: identical input sequences give identical effects.
+- [ ] Duplicate and reordered inputs never double-vote or double-apply.
+
+Done when: the M2 exit gate in the implementation plan passes.
+
+---
+
+## M3 — Adversarial simulator: consensus MVP
+
+### E3.1 Virtual scheduler (SIM-01)
+
+Crate: `sagittarius-sim` (new). Depends on M1 only.
+
+- [ ] Event queue keyed by `(virtual_time, insertion_sequence)`.
+- [ ] Seeded schedule generator outside consensus; event budget.
+- [ ] Trace recording (seed, events, state and effect digests) and exact replay.
+- [ ] Minimized failing traces saved as regression fixtures.
+
+### E3.2 Network, journal, and store mocks
+
+- [ ] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ.
+- [ ] Crashable journal and block store wired into node restarts.
+- [ ] Bounded queues with explicit overflow behavior.
+
+### E3.3 Byzantine actors
+
+- [ ] Equivocating proposer; split proposals to different peers.
+- [ ] Withholding votes, QCs, and payloads; revealing a QC late (the leader-wait attack).
+- [ ] Replaying old messages and sending malformed data.
+- [ ] Signing only with compromised keys.
+
+### E3.4 Toy executor (EXEC-01)
+
+Crate: `sagittarius-execution` (new). Depends on M1 only.
+
+- [ ] Key-value state applying the D-17 transaction envelope; stale and gapped nonces rejected with receipts.
+- [ ] Local state root and receipts (not certified, D-19).
+- [ ] Commit cursor: idempotent replay; a different block at an applied height is fatal.
+
+### E3.5 Scenarios and assertions
+
+- [ ] Per-event assertions: prefix-compatible commits, one authorized block per honest slot, equal roots at equal heights, cursors never regress.
+- [ ] Scenarios from the verification strategy: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods.
+- [ ] The Twins two-phase livelessness schedule; the leader wait must defeat it.
+- [ ] Liveness: progress within the derived bound after GST.
+- [ ] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound.
+
+### E3.6 MVP demonstration (MVP-01)
+
+- [ ] Repeatable demo command and saved fault traces.
+- [ ] M3 acceptance report listing each scenario, its seed, and its result.
+
+Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deployable blockchain.
+
+---
+
+## M4 — Durable multi-process devnet
+
+### E4.1 Transport
+
+Crate: `sagittarius-network` (new).
+
+- [ ] Length-framed messages with per-kind size limits; authenticated peers.
+- [ ] Bounded per-peer queues and backpressure.
+- [ ] Retransmission matching the simulator's delivery assumptions.
+
+### E4.2 Durable storage
+
+Crate: `sagittarius-storage` (new).
+
+- [ ] Safety journal with fsync ordering and checksummed records; write failure halts signing.
+- [ ] Block store and committed ledger with atomic finality.
+- [ ] Kill-the-process tests around every write and signing step.
+
+### E4.3 Sync and recovery
+
+- [ ] Incremental sync from genesis or a known finalized height; untrusted responses verified.
+- [ ] Restart recovery to the correct tip and lock.
+
+### E4.4 Mempool and submission
+
+Crate: `sagittarius-mempool` (new).
+
+- [ ] Bounded admission, deduplication, per-sender nonce eligibility, eviction.
+- [ ] Transaction submission endpoint for the devnet.
+
+### E4.5 Node binary and operations
+
+- [ ] `sagittarius-node` wiring reducer, adapters, and timers; key handling separate from simulation keys.
+- [ ] Structured logs and metrics (view, commits, timeouts, queue depth).
+- [ ] Local four-validator devnet script with a kill and restart.
+
+### E4.6 Performance baseline (D-20)
+
+- [ ] Define workload, hardware, and topology; then set targets.
+- [ ] Measure proposal-to-finality, submission-to-receipt, throughput, view-change and catch-up duration, with p50, p95, and p99.
+
+Done when: the M4 exit gate passes and the baseline report states its conditions.
+
+---
+
+## M5 — Spot order-book core (D-21)
+
+### E5.1 Specification
+
+- [ ] Accounts, assets, and deposits for the devnet.
+- [ ] Fixed-point prices and quantities with defined rounding.
+- [ ] Order types (limit, cancel; others listed explicitly), price-time priority keyed by `(height, transaction_index, operation_index)`.
+- [ ] Partial fills, self-trade policy, fees (replacing the no-fee rule of D-17), deterministic rejection.
+
+### E5.2 Matching engine
+
+Crate: `sagittarius-orderbook` (new).
+
+- [ ] Book data structure with deterministic iteration (no unordered maps on the result path).
+- [ ] Matching, balances, and fee accounting.
+- [ ] Property tests: conservation of assets, priority order, no negative balances.
+
+### E5.3 Executor integration
+
+- [ ] Implement `Executor` for the order book; consensus crates unchanged.
+- [ ] Replay finalized history to rebuild the same book and balances.
+- [ ] Agreement across nodes in the simulator and on the devnet.
+
+### E5.4 State root decision (D-19 follow-up)
+
+- [ ] Choose pre-vote execution or a lagged, indexed root before any state-proof API.
+- [ ] Protocol version bump and verification evidence for the chosen rule.
+
+### E5.5 Query and indexing
+
+- [ ] Read APIs for books, orders, and balances, outside consensus.
+
+Done when: the M5 exit gate passes.
+
+---
+
+## Later
+
+Each item needs its own decision and verification evidence before work starts.
+
+| Epic | Depends on | Note |
+| --- | --- | --- |
+| Perpetual markets | M5 | Margin, funding, liquidation, oracle. |
+| Epoch reconfiguration | M4 | Cross-epoch handoff and recovery; extend the TLA+ model first. |
+| Aggregate or threshold signatures | M4 | New proof tag (D-25); QC size and verification cost. |
+| Separate data availability (DAG or digests) | M4 | New protocol version (D-18). |
+| Certified state proofs | E5.4 | Follows the state root decision. |
+| Staking, slashing, token economics | Epoch reconfiguration | Out of MVP scope (architecture). |

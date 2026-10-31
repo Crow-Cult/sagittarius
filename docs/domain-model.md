@@ -10,7 +10,7 @@ successful validation. Constructors keep validated fields private.
 
 | Entity | Fields / relations | Invariant and enforcement owner |
 | --- | --- | --- |
-| ProtocolContext | chain_id, protocol_version, config_hash | Genesis validation pins context; all consensus signing preimages bind chain and version. |
+| ProtocolContext | chain_id (BLAKE3 of the canonical genesis config), protocol_version | Genesis validation pins context; all consensus signing preimages and block IDs bind it. The chain ID doubles as the config hash. |
 | ValidatorId / NodeId | domain-separated hash of canonical consensus public key | Identity constructor recomputes ID; transport peer identity is separately authenticated and mapped to validator identity. |
 | Validator | id, consensus_pubkey, network_address, voting_power, status | Registry constructor checks key/ID consistency and valid weight; an address is a mutable local routing hint, not consensus identity. |
 | VotingPower / Stake | nonnegative integer units | Proposed u64 individual power, u128 checked total; active voters have positive power. No floating point. |
@@ -59,7 +59,7 @@ executor; proposing a transaction does not remove it permanently.
 | Block | header, payload, derived block_id | Hash/encoding validator computes ID = H(block-domain, context, canonical header). Payload hash matches available bytes. Cached IDs are checked, never trusted. |
 | Proposal | block, optional entry TC, proposer_signature | Proposal validator checks leader, signature binding the block ID, epoch, all block invariants, and view-entry evidence: `justify.view == round - 1` or a valid TC for `round - 1` ([protocol](protocol.md) V1). |
 | Vote | epoch, view, block_id, voter, signature | Verifier checks context, membership, statement, and signature. Pipelined HotStuff-2 has one vote kind; safety authorizer reserves at most one block per (epoch, view). |
-| QC | epoch, view, block_id, set_hash, signer_bitmap, proof | Certificate verifier rejects unknown/duplicate signers, malformed bitmap/padding, wrong set/context, insufficient power, or invalid proof. QC view must equal the referenced block's round. |
+| QC | epoch, view, block_id, signer_bitmap (u128), proof | Certificate verifier rejects bits beyond the set size, wrong epoch/context, insufficient power, unknown proof tags, or invalid signatures. The epoch selects the validator set. QC view must equal the referenced block's round. |
 | Timeout | epoch, view, sender, signature | Signature binds only context, epoch, and view, so every timeout for a view signs the same statement. |
 | TC | epoch, view, signer_bitmap, proof | Verifier requires quorum power of unique signers over the same timeout statement. |
 | NewView | view, high_qc | Sent to the view's leader after entering by TC. Unsigned; the QC is validated independently and cannot be from a view at or above `view`. |

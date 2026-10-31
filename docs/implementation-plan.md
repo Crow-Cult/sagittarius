@@ -1,12 +1,13 @@
 # Implementation plan
 
-Status: M0 protocol draft written ([protocol](protocol.md)); M1 workspace started
-with `sagittarius-types` and `sagittarius-crypto`. Everything from M2 onward is
-unimplemented.
+Status: M0 complete: the [protocol](protocol.md) is specified and its safety rules
+pass the TLC model check in `spec/tla/`. M1 is in progress with
+`sagittarius-types` and `sagittarius-crypto`. Everything from M2 onward is
+unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
-## M0 — Freeze the protocol contract
+## M0 — Freeze the protocol contract (done)
 
 Tasks:
 
@@ -19,7 +20,9 @@ Tasks:
 - Write cross-view safety scenarios and an argument connecting quorum intersection
   to lock preservation; define the assumptions needed for progress.
 - Model the transition table in TLA+ under `spec/tla/` and model-check the safety
-  theorem for small configurations (4 validators, one Byzantine, bounded views).
+  theorem with TLC: 4 validators with one Byzantine (arbitrary votes and
+  equivocation), views up to 6, plus unequal-weight configurations. Done; see
+  [protocol](protocol.md#safety-model-check).
 
 Exit gate: a reviewed protocol decision with source/version references, a complete
 transition table, signed-byte definitions, and no unresolved safety-critical rule.
