@@ -530,6 +530,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sagittarius-pacemaker"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sagittarius-crypto",
+ "sagittarius-testkit",
+ "sagittarius-types",
+]
+
+[[package]]
 name = "sagittarius-testkit"
 version = "0.1.0"
 dependencies = [

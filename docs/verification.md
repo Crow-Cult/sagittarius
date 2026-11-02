@@ -1,8 +1,8 @@
 # Verification strategy
 
 This is a test specification. The domain types and contracts of M1 are
-implemented and tested (see [M1 coverage](#m1-coverage)); the consensus reducer
-is not yet. Use Rust unit tests plus `proptest` for generated schedules and
+implemented and tested (see [M1 coverage](#m1-coverage)), as is the M2
+pacemaker (see [M2 coverage](#m2-coverage)); the consensus reducer is not yet. Use Rust unit tests plus `proptest` for generated schedules and
 values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
@@ -82,6 +82,37 @@ Signing domains are distinct (`types::domain::context_strings_are_distinct`,
 `crypto::ed25519::signature_does_not_transfer_across_domains`). The core crates
 are checked free of I/O dependencies by `scripts/check_core_deps.py`, whose
 `--self-test` fails on a deliberate violation.
+
+## M2 coverage
+
+Tests for the M2 work completed so far. Names are `crate::module::test` for
+unit tests and `crate/file::test` for integration tests in `crates/<crate>/tests/`.
+`pacemaker` is `sagittarius-pacemaker`; its integration tests use real keys
+from the test kit and a virtual clock that carries out the timer actions.
+
+### Pacemaker (E2.1)
+
+| Matrix cell | Tests |
+| --- | --- |
+| Rounds/timers: ×1.5 growth reaching the cap | `pacemaker::timer::tests::grows_by_one_and_a_half_until_the_cap`, `recurrence_is_applied_to_the_previous_value`, `ladder_ends_at_the_wait_and_contains_every_shorter_wait` (proptest); `pacemaker/timers::timer_grows_by_half_per_failed_view_and_resets_after_a_qc` |
+| Rounds/timers: reset after an observed QC | `pacemaker/timers::timer_grows_by_half_per_failed_view_and_resets_after_a_qc`, `an_older_qc_shortens_the_next_view_timer_not_the_current_one` |
+| Rounds/timers: huge `k` does not loop or overflow | `pacemaker::timer::tests::huge_k_saturates_at_the_cap`, `backoff_exponent_counts_views_since_the_last_certificate`; `pacemaker/timers::huge_backoff_saturates_at_the_cap` |
+| Rounds/timers: stale and duplicate timers; old generation after cancellation | `pacemaker/timers::stale_and_duplicate_expiries_are_ignored`, `timer_ids_are_never_reused`; `pacemaker/determinism` (stale expiries have no effect) |
+| Rounds/timers: monotonic views | `pacemaker/timers::views_move_forward_only_on_previous_view_evidence`; `pacemaker/determinism` |
+| Rounds/timers: checked u64 exhaustion | `pacemaker/timers::view_counter_exhaustion_stops_entry_without_wrapping`, `qc_at_the_last_view_never_yields_a_proposal_without_entry_evidence`; `pacemaker::pacemaker::tests::exhausted_timer_ids_stop_the_pacemaker_instead_of_wrapping` |
+| Rounds/timers: invalid evidence cannot advance the view | Inputs are `Verified*` types only; `pacemaker/timers::evidence_from_another_chain_cannot_advance_the_view`; `pacemaker/timeouts::weak_quorum_and_quorum_are_measured_in_power_not_count`, `timeouts_below_the_current_view_are_ignored` |
+| View change: leader entering by TC waits `max(2Δ, timer/3)` | `pacemaker/view_change::leader_entering_by_tc_waits_max_of_two_delta_and_a_third_of_the_timer`, `long_backoff_lengthens_the_wait_to_a_third_of_the_timer` |
+| View change: deadline moves earlier when `NewView` raises `high_qc` | `pacemaker/view_change::new_view_raising_high_qc_moves_the_deadline_earlier` |
+| View change: early proposal on a previous-view QC | `pacemaker/view_change::leader_entering_by_qc_proposes_at_once_without_entry_tc`, `previous_view_qc_ends_the_wait_at_once_and_drops_the_entry_tc` |
+| View change: genesis rejects `base < 4Δ` | `config::genesis::rejects_each_class_of_invalid_genesis`; `pacemaker/timers::invalid_timing_is_rejected_by_the_config` |
+| View change: `NewView` with invalid or future QC | `types::message::new_view_certificate_must_be_below_the_view` (M1) |
+| View change: QC withheld and revealed after the wait | `pacemaker/view_change::certificate_revealed_after_the_proposal_does_not_repropose` (raises `high_qc`, no second proposal). The "not the lock" half is a safety-rule test, E2.2 |
+| View change: proposal without valid entry evidence rejected | `types::message::proposal_after_timeout_needs_the_previous_view_tc` (M1); the pacemaker attaches `TC_{v-1}` exactly when needed (`pacemaker/determinism`) |
+| O1, O2, T2 | `pacemaker/timeouts::own_timeout_on_view_timer_expiry`, `join_at_weak_quorum_and_form_tc_at_quorum`, `view_timer_after_joining_does_not_sign_again`, `timeouts_for_a_future_view_can_form_its_tc`, `joined_future_view_retransmits_once_entered`; `pacemaker/timers::own_timeout_is_retransmitted_every_view_timer_until_the_view_ends`; `types::cert::assembled_timeout_certificate_matches_the_signed_one` |
+| E1 effects | `pacemaker/view_change::non_leader_sends_new_view_only_after_a_tc`, `leader_does_not_send_new_view_to_itself`, `view_entry_actions_come_in_protocol_order`, `stake_weighted_schedule_is_supplied_by_the_runtime`; `pacemaker/timers::restart_enters_the_view_after_the_recovered_high_qc` |
+| Config/resources: bounded future-view buffers | `pacemaker/timeouts::a_sender_flooding_future_views_holds_one_buffer_slot`, `current_view_timeouts_survive_a_senders_future_timeout` |
+| Halting (pacemaker part) | `pacemaker/timeouts::halt_cancels_timers_and_ignores_every_later_input` |
+| Determinism | `pacemaker/determinism::generated_inputs_are_deterministic_and_keep_the_invariants`: 512 generated sequences of certificates, timeouts, live and stale expiries, and halts, run twice with identical actions. Checked after every input: views rise by evidence + 1, no timer outlives its view or is reused, at most one proposal and one signed timeout per view, proposals only by the leader with the right entry TC, `NewView` only to another leader, nothing after a stop. A coverage count fails the test if no case reaches a proposal with and without an entry TC, an assembled TC, a retransmission, and a stop |
 
 ## Simulator contract
 

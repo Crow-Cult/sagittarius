@@ -50,7 +50,8 @@ RPC/indexing, snapshots for untrusted fast sync, and production deployment.
 ## Modules and dependency direction
 
 Names below are logical modules. Each becomes a Rust workspace crate named
-`sagittarius-<name>` when its milestone starts; `types` and `crypto` exist.
+`sagittarius-<name>` when its milestone starts; `types`, `crypto`, `config`, and
+`pacemaker` exist.
 
 | Module | Responsibility | Interface dependencies |
 | --- | --- | --- |

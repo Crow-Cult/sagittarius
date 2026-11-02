@@ -1,8 +1,9 @@
 # Decisions and open questions
 
-Status: updated 2026-10-31. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-31 were selected by the user;
-D-01 to D-07 are working scope directions.
+Status: updated 2026-11-02. User direction establishes consensus first and an
+on-chain order-book core later. Decisions D-08 to D-35 were selected by the user
+(D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02); D-01 to D-07 are
+working scope directions.
 
 ## Working scope decisions
 
@@ -44,6 +45,10 @@ D-01 to D-07 are working scope directions.
 | D-29 | Sync has two requests: ancestors of a block ID, and committed blocks by height range; responses are bounded and carry a certificate for the last block | Covers missing parents (M2) and catch-up (M4) with one message pair. Encodings in [protocol](protocol.md#sync-and-the-message-envelope). |
 | D-30 | CI runs on GitHub Actions with the toolchain pinned to 1.89.0 | fmt, clippy with warnings denied, tests, `cargo-deny`, the core-crate I/O dependency check, the golden-vector cross-check, and TLC. Requiring CI on `main` is a branch-protection setting. |
 | D-31 | Default limits: 64 KiB per transaction; 10,000 transactions and 4 MiB of payload per block; 64 blocks per sync response | Genesis-bound and overridable per chain up to protocol maxima (64 MiB payload, 1,048,576 transactions, 1,024 sync blocks). |
+| D-32 | The pacemaker is its own crate depending only on `types`. It takes `Verified*` evidence, returns `Action`s, gets `leader(view)` through an injected `LeaderSchedule`, and allocates every `TimerId`; each armed timer gets a fresh ID, which is the timer generation. Exhausting `u64` IDs stops the pacemaker rather than reusing one | The architecture's dependency rule holds (crypto stays out). Consensus must route all timer expiries to the pacemaker. |
+| D-33 | The leader wait (P1a "if that time has passed") is tracked without a clock: at entry by TC the leader arms one timer per distinct value of `wait(j)` for `j <= k`; the largest that has fired is its elapsed time | Exact deadlines with no time input to the reducer. At most 9 timers with default timing, about 110 for the widest valid range. |
+| D-34 | After signing its own timeout, a node rebroadcasts the same signed timeout every `d_k` of the current view until it leaves the view | Bounded traffic that grows with backoff; recovers timeouts lost before GST. No new signature per retransmission. |
+| D-35 | The timeout buffer keeps every current-view timeout plus each sender's single highest future-view timeout. The node's own signed timeout is looped back as input. A TC is assembled from verified timeouts by `CertVerifier::assemble_tc` without re-verifying signatures | Memory is at most two entries per validator. Honest views only rise, so no honest timeout that still matters is dropped. |
 
 ## Unresolved choices
 

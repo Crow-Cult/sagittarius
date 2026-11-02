@@ -257,6 +257,9 @@ pub enum CertError {
         expected: BlockId,
         found: BlockId,
     },
+    /// Statements being assembled into one certificate differ in context,
+    /// epoch, or view.
+    MixedStatements,
 }
 
 impl fmt::Display for CertError {
@@ -280,6 +283,7 @@ impl fmt::Display for CertError {
             Self::WrongBlock { expected, found } => {
                 write!(f, "certificate for block {found}, expected {expected}")
             }
+            Self::MixedStatements => write!(f, "statements differ in context, epoch, or view"),
         }
     }
 }
@@ -404,6 +408,7 @@ impl VerifiedVote {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedTimeout {
     timeout: Timeout,
+    context: ProtocolContext,
     index: usize,
 }
 
@@ -412,6 +417,19 @@ impl VerifiedTimeout {
         &self.timeout
     }
 
+    pub fn context(&self) -> &ProtocolContext {
+        &self.context
+    }
+
+    pub fn epoch(&self) -> EpochNumber {
+        self.timeout.epoch
+    }
+
+    pub fn view(&self) -> Round {
+        self.timeout.view
+    }
+
+    /// The sender's canonical index, its bit in a signer bitmap.
     pub fn index(&self) -> usize {
         self.index
     }
@@ -544,7 +562,59 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         self.check_signature(index, &statement, &timeout.signature)?;
         Ok(VerifiedTimeout {
             timeout: *timeout,
+            context: self.context,
             index,
+        })
+    }
+
+    /// Forms a timeout certificate from individually verified timeouts (O2).
+    ///
+    /// Signatures are not checked again: each [`VerifiedTimeout`] was checked
+    /// when it was constructed. The context and epoch, which together fix the
+    /// validator set, must match this verifier's, all timeouts must be for one
+    /// view, senders must be distinct, and their power must reach quorum.
+    /// Signatures are placed in ascending index order regardless of input order.
+    pub fn assemble_tc(&self, timeouts: &[VerifiedTimeout]) -> Result<VerifiedTc, CertError> {
+        let Some(first) = timeouts.first() else {
+            return Err(CertError::BelowQuorum {
+                power: 0,
+                quorum: self.set.quorum(),
+            });
+        };
+        let view = first.view();
+        self.check_slot(first.epoch(), view)?;
+        if timeouts
+            .iter()
+            .any(|t| t.context != self.context || t.epoch() != first.epoch() || t.view() != view)
+        {
+            return Err(CertError::MixedStatements);
+        }
+        let signers = SignerBitmap::from_indices(timeouts.iter().map(|t| t.index), self.set.len())
+            .map_err(CertError::Signers)?;
+        let validators = self.set.validators();
+        let power: u128 = signers
+            .iter()
+            .map(|i| u128::from(validators[i].voting_power().get()))
+            .sum();
+        if power < self.set.quorum() {
+            return Err(CertError::BelowQuorum {
+                power,
+                quorum: self.set.quorum(),
+            });
+        }
+        let mut ordered: Vec<&VerifiedTimeout> = timeouts.iter().collect();
+        ordered.sort_by_key(|t| t.index);
+        Ok(VerifiedTc {
+            tc: TimeoutCertificate {
+                epoch: first.epoch(),
+                view,
+                signers,
+                proof: CertificateProof::Individual(
+                    ordered.iter().map(|t| t.timeout.signature).collect(),
+                ),
+            },
+            context: self.context,
+            power,
         })
     }
 
@@ -838,6 +908,100 @@ mod tests {
         assert_eq!(
             verifier.verify_tc(&forged),
             Err(CertError::BadSignature { index: 1 })
+        );
+    }
+
+    fn signed_timeout(
+        signers: &[FakeSigner],
+        set: &ValidatorSet,
+        index: usize,
+        view: u64,
+    ) -> Timeout {
+        Timeout {
+            epoch: EpochNumber::ZERO,
+            view: Round::new(view),
+            sender: set.validators()[index].id(),
+            signature: TimeoutStatement {
+                context: context(1),
+                epoch: EpochNumber::ZERO,
+                view: Round::new(view),
+            }
+            .sign_with(&signers[index]),
+        }
+    }
+
+    #[test]
+    fn assembled_timeout_certificate_matches_the_signed_one() {
+        let (set, signers) = fake_set(&[1, 2, 3, 4]);
+        let verifier = CertVerifier::new(context(1), &set, genesis(), &FakeScheme);
+        let timeout_at = |index, view| {
+            verifier
+                .verify_timeout(&signed_timeout(&signers, &set, index, view))
+                .unwrap()
+        };
+        // Input order does not matter; the result is the canonical certificate.
+        let senders = [3, 0, 2];
+        let timeouts: Vec<_> = senders.iter().map(|&i| timeout_at(i, 7)).collect();
+        let assembled = verifier.assemble_tc(&timeouts).unwrap();
+        let expected = verifier.verify_tc(&tc(&signers, &[0, 2, 3], 7)).unwrap();
+        assert_eq!(assembled, expected);
+
+        let power_of = |indices: &[usize]| -> u128 {
+            indices
+                .iter()
+                .map(|&i| u128::from(set.validators()[i].voting_power().get()))
+                .sum()
+        };
+        let quorum = set.quorum();
+        let mut below: Vec<usize> = (0..set.len()).collect();
+        below.sort_by_key(|&i| set.validators()[i].voting_power());
+        while power_of(&below) >= quorum {
+            below.pop();
+        }
+        let below_timeouts: Vec<_> = below.iter().map(|&i| timeout_at(i, 7)).collect();
+        assert_eq!(
+            verifier.assemble_tc(&below_timeouts),
+            Err(CertError::BelowQuorum {
+                power: power_of(&below),
+                quorum
+            })
+        );
+        assert_eq!(
+            verifier.assemble_tc(&[]),
+            Err(CertError::BelowQuorum { power: 0, quorum })
+        );
+
+        let all: Vec<usize> = (0..set.len()).collect();
+        let mut mixed: Vec<_> = all.iter().map(|&i| timeout_at(i, 7)).collect();
+        mixed[1] = timeout_at(1, 8);
+        assert_eq!(
+            verifier.assemble_tc(&mixed),
+            Err(CertError::MixedStatements)
+        );
+
+        let mut duplicated: Vec<_> = all.iter().map(|&i| timeout_at(i, 7)).collect();
+        duplicated.push(timeout_at(0, 7));
+        assert!(matches!(
+            verifier.assemble_tc(&duplicated),
+            Err(CertError::Signers(_))
+        ));
+
+        // A timeout verified under another chain cannot join this certificate.
+        let other = CertVerifier::new(context(2), &set, genesis(), &FakeScheme);
+        let foreign = other.verify_timeout(&Timeout {
+            signature: TimeoutStatement {
+                context: context(2),
+                epoch: EpochNumber::ZERO,
+                view: Round::new(7),
+            }
+            .sign_with(&signers[0]),
+            ..signed_timeout(&signers, &set, 0, 7)
+        });
+        let mut cross_chain: Vec<_> = all.iter().skip(1).map(|&i| timeout_at(i, 7)).collect();
+        cross_chain.push(foreign.unwrap());
+        assert_eq!(
+            verifier.assemble_tc(&cross_chain),
+            Err(CertError::MixedStatements)
         );
     }
 

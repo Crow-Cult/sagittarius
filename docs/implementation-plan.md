@@ -4,8 +4,9 @@ Status: M0 and M1 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
-gate evidence is the [M1 coverage map](verification.md#m1-coverage). Everything
-from M2 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+gate evidence is the [M1 coverage map](verification.md#m1-coverage). M2 is in
+progress: the logical pacemaker (E2.1) is implemented in `sagittarius-pacemaker`
+([M2 coverage](verification.md#m2-coverage)); the rest of M2 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 

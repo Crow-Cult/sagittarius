@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-10-31. M0 and M1 are complete; M2 is next. This document
+Status: updated 2026-10-31. M0 and M1 are complete; M2 is in progress (E2.1 done). This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -26,7 +26,7 @@ decisions log.
 | --- | --- | --- | --- |
 | M0 | Protocol contract frozen | Done | Reviewed protocol, transition table, signed bytes, TLC safety check |
 | M1 | Domain types and contracts | Done | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
-| M2 | Deterministic consensus reducer and safety journal | Not started | Deterministic traces, healthy commits, crash-safe signing |
+| M2 | Deterministic consensus reducer and safety journal | In progress | Deterministic traces, healthy commits, crash-safe signing |
 | M3 | Adversarial simulator: **consensus MVP** | Not started | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Not started | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
@@ -58,7 +58,7 @@ In order, the work that unblocks the most:
 1. Make the CI workflow a required check on the main branch (repository setting;
    closes E1.1).
 2. E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.
-3. E2.1 pacemaker view timer and view entry.
+3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
 4. E2.3 block tree, then E2.4 reducer transitions and E2.5 protocol traces.
 5. In parallel: E3.1 virtual scheduler and E3.4 toy executor, which need only M1.
 
@@ -220,24 +220,33 @@ Crates: `sagittarius-types` (traits), `sagittarius-testkit` (test support).
 
 ## M2 — Deterministic consensus and safety journal
 
-### E2.1 Pacemaker (part of CORE-01)
+### E2.1 Pacemaker (part of CORE-01) — done
 
-Crate: `sagittarius-pacemaker` (new).
+Crate: `sagittarius-pacemaker`. Depends on `sagittarius-types` only; the
+leader schedule is injected through `LeaderSchedule` (D-32). Tests are listed
+in the [M2 coverage map](verification.md#m2-coverage).
 
-- **E2.1.1 View timer**
-  - [ ] `d_0 = base`, `d_{j+1} = min(d_j * 3/2, cap)` in integer arithmetic; `k = current_view - high_qc.view - 1`.
-  - [ ] Huge `k` saturates at the cap without looping or overflow.
-- **E2.1.2 View entry (E1)**
-  - [ ] Enter on `Qc(v-1)` or `Tc(v-1)` evidence only; views are monotonic.
-  - [ ] Timer generations so a stale expiry after cancellation is ignored.
-- **E2.1.3 Leader wait (P1, P1a, P1b)**
-  - [ ] Wait `max(2Δ, d_k / 3)` after entry by TC; propose at once on a previous-view QC.
-  - [ ] Recompute the deadline when `high_qc` rises; propose at once if it has passed.
-- **E2.1.4 Timeouts (O1, O2, T2)**
-  - [ ] Own timeout on expiry; join at weak-quorum power; form TC at quorum power.
-  - [ ] Retransmission timer.
+- **E2.1.1 View timer** — done (`timer.rs`)
+  - [x] `d_0 = base`, `d_{j+1} = min(d_j * 3/2, cap)` in integer arithmetic; `k = current_view - high_qc.view - 1`.
+  - [x] Huge `k` saturates at the cap without looping or overflow.
+- **E2.1.2 View entry (E1)** — done
+  - [x] Enter on `Qc(v-1)` or `Tc(v-1)` evidence only; views are monotonic.
+  - [x] Timer generations so a stale expiry after cancellation is ignored: every
+        armed timer gets a fresh `TimerId`; exhausting them stops the pacemaker (D-32).
+- **E2.1.3 Leader wait (P1, P1a, P1b)** — done
+  - [x] Wait `max(2Δ, d_k / 3)` after entry by TC; propose at once on a previous-view QC.
+  - [x] Recompute the deadline when `high_qc` rises; propose at once if it has passed.
+        Elapsed time comes from a ladder of timers, not a clock (D-33).
+- **E2.1.4 Timeouts (O1, O2, T2)** — done
+  - [x] Own timeout on expiry; join at weak-quorum power; form TC at quorum power
+        (`CertVerifier::assemble_tc` in `sagittarius-types`).
+  - [x] Retransmission timer at the view timer interval (D-34).
+  - [x] Timeout buffer bounded to two entries per validator (D-35).
 
-Done when: the "Rounds/timers" and "HotStuff-2 view change" rows of the verification matrix pass.
+Done when: the "Rounds/timers" and "HotStuff-2 view change" rows of the
+verification matrix pass. Met for the pacemaker's share of both rows; the lock
+half of the withheld-QC case is E2.2, and the reducer wiring (feeding
+certificates, own timeouts, and `NewView` into the pacemaker) is E2.4.
 
 ### E2.2 Safety rules and journal (SAFE-01)
 
