@@ -2,17 +2,17 @@
 //! single node with a synchronous runtime.
 
 mod harness;
+mod solo;
 
-use harness::{Cluster, Leaders, NetConfig, Stage, Validator};
-use sagittarius_consensus::{ConsensusState, Effect, Engine, Input, TreeLimits};
-use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
-use sagittarius_safety::{Authorization, SafetyConfig, SafetyRules};
+use harness::{Cluster, Leaders, NetConfig, Stage};
+use sagittarius_consensus::{Effect, Input};
+use sagittarius_safety::Authorization;
 use sagittarius_testkit::TestNetwork;
-use sagittarius_testkit::mocks::MemoryJournal;
 use sagittarius_types::{
-    BlockId, ConsensusMsg, Digest, Height, Proposal, RequestId, Round, SafetyJournal, SyncKind,
-    SyncRequest, SyncResponse, ValidatedBlock,
+    BlockId, ConsensusMsg, Digest, Height, RequestId, Round, SyncKind, SyncRequest, SyncResponse,
+    ValidatedBlock,
 };
+use solo::{Solo, follower, votes};
 
 fn net_config(delay_ms: u64) -> NetConfig {
     NetConfig {
@@ -180,97 +180,6 @@ fn a_crash_at_every_signing_boundary_stays_safe_and_recovers() {
 }
 
 // ----- single node --------------------------------------------------------
-
-/// One node with a runtime that completes journal writes and signatures at
-/// once, collecting every effect in order.
-struct Solo<'a> {
-    net: &'a TestNetwork,
-    me: usize,
-    engine: Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>,
-    state: ConsensusState,
-    journal: MemoryJournal<Vec<u8>>,
-}
-
-impl<'a> Solo<'a> {
-    fn new(
-        net: &'a TestNetwork,
-        validator: &'a Validator<'a>,
-        leaders: &'a Leaders<'a>,
-        me: usize,
-    ) -> Self {
-        let config = SafetyConfig::new(*net.context(), net.set(), net.id(me)).unwrap();
-        let recovered = SafetyRules::recover(config, &net.cert_verifier(), &[]).unwrap();
-        let state = ConsensusState::new(
-            recovered,
-            net.genesis().genesis_id(),
-            net.genesis_parent(),
-            *net.genesis().timing(),
-            TreeLimits::for_protocol(net.genesis().limits()),
-        )
-        .unwrap();
-        let mut solo = Self {
-            net,
-            me,
-            engine: Engine::new(validator, leaders),
-            state,
-            journal: MemoryJournal::new(),
-        };
-        solo.input(Input::Start);
-        solo
-    }
-
-    fn input(&mut self, input: Input) -> Vec<Effect> {
-        let mut all = Vec::new();
-        let mut queue = vec![input];
-        while let Some(input) = queue.pop() {
-            for effect in self.engine.step(&mut self.state, input) {
-                match &effect {
-                    Effect::PersistSafety { intent, record } => {
-                        let sequence = self.journal.append(record.to_bytes()).unwrap();
-                        queue.insert(0, Input::SafetyPersisted(*intent, sequence));
-                    }
-                    Effect::SignAuthorized(durable) => {
-                        let signature = durable.sign_with(self.net.signer(self.me));
-                        queue.insert(0, Input::SignatureReady(durable.id(), signature));
-                    }
-                    _ => {}
-                }
-                all.push(effect);
-            }
-        }
-        all
-    }
-
-    fn deliver(&mut self, msg: ConsensusMsg) -> Vec<Effect> {
-        let from = self.net.id((self.me + 1) % self.net.len());
-        self.input(Input::Message { from, msg })
-    }
-
-    fn propose(&mut self, block: &ValidatedBlock) -> Vec<Effect> {
-        let proposal: Proposal = self.net.proposal(block.to_block(), None);
-        self.deliver(ConsensusMsg::Proposal(Box::new(proposal)))
-    }
-}
-
-fn votes(effects: &[Effect]) -> Vec<(Round, BlockId)> {
-    effects
-        .iter()
-        .filter_map(|e| match e {
-            Effect::PersistSafety { record, .. } => match record.authorization {
-                Authorization::Vote(s) => Some((s.view, s.block_id)),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
-/// A node that leads none of rounds 1..=4, so proposals come from others.
-fn follower(net: &TestNetwork) -> usize {
-    (0..net.len())
-        .find(|&i| (1..=5).all(|v| net.leader_index(Round::new(v)) != i))
-        .unwrap_or((net.leader_index(Round::new(1)) + 1) % net.len())
-}
 
 #[test]
 fn missing_ancestry_blocks_the_vote_until_fetched() {

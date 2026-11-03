@@ -1,10 +1,11 @@
 # Decisions and open questions
 
 Status: updated 2026-11-03. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-43 were selected by the user
+on-chain order-book core later. Decisions D-08 to D-47 were selected by the user
 (D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02; D-36 to D-39, the
-safety-journal choices from E2.2, and D-40 to D-43, the block-tree choices from
-E2.3, on 2026-11-03); D-01 to D-07 are working scope directions.
+safety-journal choices from E2.2, D-40 to D-43, the block-tree choices from
+E2.3, and D-44 to D-47, the reducer choices from E2.4, on 2026-11-03); D-01 to
+D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -58,14 +59,6 @@ E2.3, on 2026-11-03); D-01 to D-07 are working scope directions.
 | D-41 | Orphans: at most `2 × max_sync_blocks` blocks (128 by default) and 64 MiB. Fetches: at most 8 in flight, queued in the order blocks became wanted; a failed fetch goes to the back with a new `FetchId`. Fetched responses are processed newest first, so an ancestor response connects in one pass | Memory and outstanding requests are bounded; one ancestor response of `max_sync_blocks` always fits. Limits are local (`TreeLimits`), not consensus data. |
 | D-42 | A block is refused unless it descends from the committed tip (so a parent at or below the committed height must be the tip itself), and a certified block at or below the committed round is never fetched. Two QCs for one view keep the first and report H1 evidence; the conflicting block is not fetched | Forks of finalized history cost nothing to ignore. Whether a certified conflicting commit halts is decided by C1 in E2.4. |
 | D-43 | `prune(retain_from, keep)` keeps the committed chain from `min(retain_from, committed height, height of any kept committed block)` up to the tip, plus every descendant of the tip; everything else, and orphans and wants at or below the committed tip, is dropped. The oldest kept committed block becomes the root; `high_qc` is kept as a certificate | The locked and `high_qc` blocks survive when passed in `keep`; forks of committed history are freed. Serving older committed blocks is the block store's job (M4). |
-
-## Proposed during M2 (pending review)
-
-Implementation choices made in E2.4 that the protocol leaves open. None changes
-a safety rule; they fix the reducer's contract with the runtime.
-
-| ID | Proposal | Consequence |
-| --- | --- | --- |
 | D-44 | Messages enter as `Input::Message { from, msg }` with the decoded `ConsensusMsg`, and every signature and certificate is verified inside the reducer. `Broadcast` excludes the sender: the reducer applies its own proposal, vote (when it is the next leader), timeout, and TC directly. A fetch's `SyncRequest` uses the fetch ID as its request ID, so the response finds its fetch | The runtime stays thin (decode, route, persist, sign); verification is deterministic and replayed in traces. Sender authentication remains a transport job (M4). |
 | D-45 | The next leader collects votes only for views from the current one to `current + 2`, counts one vote per voter per view, and forms the QC once per view with `CertVerifier::assemble_qc` (no second verification) | Vote memory is bounded by three views of the validator set; a slightly lagging leader still forms the QC. |
 | D-46 | C1 runs on every block that becomes both stored and certified, so a commit waits for missing ancestors and fires when they arrive. Finality batches are persisted strictly in order (a later acknowledgment waits), `ApplyCommitted` follows only the batch's `FinalityPersisted`, and the tree is pruned after each batch, keeping `max_sync_blocks` committed blocks plus the locked and `high_qc` blocks. `FinalityRecord` holds the blocks and both certificates of the two-chain rule | Finality is never applied out of order or twice; a node keeps enough history to answer sync requests for one window. |

@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-03. M0 and M1 are complete; M2 is in progress (E2.1 to E2.4 done; E2.5 next). This document
+Status: updated 2026-11-03. M0, M1, and M2 are complete; M3 is next. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -26,7 +26,7 @@ decisions log.
 | --- | --- | --- | --- |
 | M0 | Protocol contract frozen | Done | Reviewed protocol, transition table, signed bytes, TLC safety check |
 | M1 | Domain types and contracts | Done | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
-| M2 | Deterministic consensus reducer and safety journal | In progress | Deterministic traces, healthy commits, crash-safe signing |
+| M2 | Deterministic consensus reducer and safety journal | Done | Deterministic traces, healthy commits, crash-safe signing |
 | M3 | Adversarial simulator: **consensus MVP** | Not started | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Not started | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
@@ -59,8 +59,10 @@ In order, the work that unblocks the most:
    closes E1.1).
 2. ~~E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.~~ Done.
 3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
-4. ~~E2.3 block tree~~ and ~~E2.4 reducer~~ (done), then E2.5 protocol traces.
-5. In parallel: E3.1 virtual scheduler and E3.4 toy executor, which need only M1.
+4. ~~E2.3 block tree, E2.4 reducer, and E2.5 protocol traces.~~ Done: M2 complete.
+5. E3.1 virtual scheduler and E3.2 network, journal, and store mocks: grow the deterministic
+   cluster in `crates/consensus/tests/harness` into the `sagittarius-sim` crate.
+6. E3.4 toy executor, which needs only M1, in parallel.
 
 ---
 
@@ -218,7 +220,7 @@ Crates: `sagittarius-types` (traits), `sagittarius-testkit` (test support).
 
 ---
 
-## M2 — Deterministic consensus and safety journal
+## M2 — Deterministic consensus and safety journal (done)
 
 ### E2.1 Pacemaker (part of CORE-01) — done
 
@@ -307,8 +309,7 @@ choices are D-40 to D-43.
 
 Crate: `sagittarius-consensus` (`Engine`, `ConsensusState`, `Input`, `Effect`).
 Depends on `types`, `safety`, and `pacemaker`. Tests are listed in the
-[M2 coverage map](verification.md#m2-coverage); design choices D-44 to D-47 are
-pending review.
+[M2 coverage map](verification.md#m2-coverage); design choices are D-44 to D-47.
 
 - **E2.4.1 Reducer skeleton** — done
   - [x] `Input` and `Effect` enums carrying the M1 correlation IDs (moved from E1.7).
@@ -331,17 +332,27 @@ pending review.
   - [x] `PersistFinality` then `ApplyCommitted`; duplicate finality ignored; batches apply strictly
         in order. `FinalityRecord` carries the blocks and both certificates of the commit rule.
 
-### E2.5 Protocol trace tests
+### E2.5 Protocol trace tests — done
 
-- [ ] For every lock-updating or committing transition, a positive multi-view trace and a near-miss negative trace taken from the protocol, not from the code's own predicate.
-- [ ] Replay the TLC counterexample from `nolock.cfg` as a reducer trace; V2 must refuse the vote that breaks the lock.
+Tests: `crates/consensus/tests/traces.rs`, listed in the [M2 coverage map](verification.md#m2-coverage).
+
+- [x] For every lock-updating or committing transition, a positive multi-view trace and a near-miss negative trace taken from the protocol, not from the code's own predicate.
+      V2 lock (across a view change; justify one below the lock refused, equal accepted; an observed
+      QC raises `high_qc` but not the lock), C1 (consecutive certificates commit ancestors in height
+      order; a child two views later does not; commits wait for missing ancestors), and H1 (a
+      conflicting commit halts, a certified fork that commits nothing does not; duplicate QCs with
+      other signers do not).
+- [x] Replay the TLC counterexample from `nolock.cfg` as a reducer trace; V2 must refuse the vote that breaks the lock.
+      TLC 1.7.4 reproduces the 8-step trace; three honest reducers replay it with every certificate
+      assembled from what they actually signed. Step 6 is refused and `QC_3` cannot form.
 - [x] Determinism: identical input sequences give identical effects
       (`consensus/reducer::identical_inputs_give_identical_effects`; also per crate).
 - [x] Duplicate and reordered inputs never double-vote or double-apply
       (`consensus/reducer::duplicated_and_reordered_delivery_never_double_votes_or_double_applies`,
       `duplicate_inputs_neither_vote_nor_apply_twice`).
 
-Done when: the M2 exit gate in the implementation plan passes.
+Done when: the M2 exit gate in the implementation plan passes. Met; evidence in the
+[M2 coverage map](verification.md#m2-coverage). CI on the pinned 1.89.0 toolchain is the final check.
 
 ---
 

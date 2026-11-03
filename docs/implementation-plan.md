@@ -1,14 +1,15 @@
 # Implementation plan
 
-Status: M0 and M1 complete. The [protocol](protocol.md) is specified and its
+Status: M0, M1, and M2 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
-gate evidence is the [M1 coverage map](verification.md#m1-coverage). M2 is in
-progress: the logical pacemaker (E2.1), the safety rules and journal (E2.2), the
-block tree (E2.3), and the consensus reducer (E2.4) are implemented in `sagittarius-pacemaker`,
-`sagittarius-safety`, and `sagittarius-consensus`
-([M2 coverage](verification.md#m2-coverage)); the rest of M2 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+gate evidence is the [M1 coverage map](verification.md#m1-coverage). M2 is
+complete: the logical pacemaker (E2.1), the safety rules and journal (E2.2), the
+block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
+(E2.5) are in `sagittarius-pacemaker`, `sagittarius-safety`, and
+`sagittarius-consensus`; the exit gate evidence is in the
+[M2 coverage map](verification.md#m2-exit-gate). M3 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -46,7 +47,7 @@ Exit gate: every invariant in the domain model maps to a passing test; malformed
 encoding and membership proofs are rejected; golden byte/hash/signature vectors
 are stable; consensus dependency checks exclude I/O implementations.
 
-## M2 — Deterministic consensus and safety journal
+## M2 — Deterministic consensus and safety journal (done)
 
 Depends on M1. Implement the selected protocol's reducer, block tree, leader
 schedule, logical pacemaker, safety intents, acknowledgment/signing handshake,

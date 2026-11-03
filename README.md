@@ -5,13 +5,14 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 and M1 complete; M2 (consensus reducer) in progress: pacemaker, safety rules, block tree, and reducer done; protocol trace tests next**. The stack is Rust.
+Status: **M0, M1, and M2 complete; M3 (adversarial simulator, the consensus MVP) next**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
 safety rules, the block tree, and the pure consensus reducer are implemented; a
-deterministic multi-node harness shows healthy commits and crash safety. The
-adversarial simulator (M3) is not yet. Hyperliquid is a
+deterministic multi-node harness shows healthy commits and crash safety, and
+the TLC `nolock.cfg` counterexample is replayed through real reducers and
+refused by the lock. The adversarial simulator (M3) is not yet. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 

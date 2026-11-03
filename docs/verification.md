@@ -1,10 +1,9 @@
 # Verification strategy
 
 This is a test specification. The domain types and contracts of M1 are
-implemented and tested (see [M1 coverage](#m1-coverage)), as are the M2
-pacemaker, safety rules, block tree, and consensus reducer (see
-[M2 coverage](#m2-coverage)); protocol trace tests (E2.5) and the adversarial
-simulator (M3) are next. Use Rust unit tests plus `proptest` for generated schedules and
+implemented and tested (see [M1 coverage](#m1-coverage)), as is all of M2:
+pacemaker, safety rules, block tree, consensus reducer, and protocol trace tests
+(see [M2 coverage](#m2-coverage)). The adversarial simulator (M3) is next. Use Rust unit tests plus `proptest` for generated schedules and
 values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
@@ -87,7 +86,7 @@ are checked free of I/O dependencies by `scripts/check_core_deps.py`, whose
 
 ## M2 coverage
 
-Tests for the M2 work completed so far. Names are `crate::module::test` for
+Tests for M2, ending with the [exit gate](#m2-exit-gate). Names are `crate::module::test` for
 unit tests and `crate/file::test` for integration tests in `crates/<crate>/tests/`.
 `pacemaker` is `sagittarius-pacemaker`; its integration tests use real keys
 from the test kit and a virtual clock that carries out the timer actions.
@@ -191,6 +190,40 @@ test: C1 without the consecutive-view guard, C1 re-finalizing committed blocks,
 accepting finality acknowledgments out of order, no halt on conflicting QCs,
 proposals that never carry the entry TC, and `high_qc` never reaching the
 pacemaker.
+
+### Protocol traces (E2.5)
+
+`consensus/traces` drives single reducers (`tests/solo`) through multi-view
+traces whose expected outcomes come from `docs/protocol.md`. Fixture
+certificates are signed only by validators other than the node under test.
+
+| Transition | Positive trace | Near-miss negative |
+| --- | --- | --- |
+| V2 lock (TLC `nolock.cfg`) | `the_tlc_no_lock_counterexample_is_refused_by_the_lock`: TLC 1.7.4 reproduces the 8-step counterexample (4 equal validators, z1 Byzantine). Three honest reducers replay it in an order their entry rules allow; `QC_1`, `QC_2`, and `TC_2` are assembled from the votes and timeouts they actually signed plus z1. B1 commits; h2 and h3, in view 3 with `last_voted_view` 2 and B3 stored, refuse B3 (justify 0 below lock 1); `QC_3` then cannot form (power 2 of 3), and no honest node finalizes B3 | `the_tlc_trace_near_miss_an_unlocked_validator_votes_for_the_fork`: a validator that voted B1 but only observed `QC_2` votes B3, while its locked twin refuses it |
+| V2 lock update | `the_lock_follows_each_voted_justify_across_a_view_change`: locks 0, 1, 2, then 3 after a failed view and entry by TC | Same test: justify one view below the lock refused; equal to the lock accepted, lock unchanged |
+| Lock vs. `high_qc` (derivation 2) | `an_observed_certificate_raises_high_qc_but_not_the_lock`: an observer with `high_qc` 2 and lock 0 votes a proposal justified by `QC_1` | Same test: a validator locked on `QC_2` refuses it |
+| C1 commit | `commits_follow_consecutive_certificates_and_include_ancestors_in_height_order`: B1 commits through B2's certificate; after a failed view, `QC_5` with B5's justify `QC_4` commits B2 and B4 in one batch, in height order, then applies them in order | `a_certified_child_two_views_later_does_not_commit` (`QC_4`, `QC_6`); E2.4's `a_certified_child_in_a_nonconsecutive_view_does_not_commit_its_parent` |
+| C1 waiting on ancestors | `a_commit_waits_for_missing_ancestors_and_fires_when_they_arrive`: a node that sees only `QC_5` fetches the chain and then commits | Same test: a response missing B1 commits nothing and keeps B1 wanted |
+| H1 conflicting commit | `a_commit_that_would_replace_finalized_history_halts_the_node`: forks X and Y stored before B1 commits; `QC_4(Y)` would commit X: halt, with evidence naming B1 and X | Same test: `QC_3(X)` alone certifies the fork but commits nothing, so no halt |
+| H1 conflicting QCs | `only_certificates_for_different_blocks_in_one_view_halt` | Same test: the same block certified twice by different signer sets does not halt |
+
+Negative controls: each breakage fails the trace that targets it. No lock rule
+in `safety` and a lock that never updates both fail the TLC replay and the
+three lock traces; C1 without the consecutive-view guard fails both C1
+negatives; C1 committing only the tip fails the height-order and waiting
+traces; no halt on a conflicting commit and halting on duplicate QCs with other
+signers each fail their H1 trace.
+
+### M2 exit gate
+
+| Exit criterion (implementation plan) | Evidence |
+| --- | --- |
+| Identical traces give identical effects | `consensus/reducer::identical_inputs_give_identical_effects`; `pacemaker/determinism`; `consensus/generated` |
+| Healthy fixtures commit | `consensus/reducer::a_healthy_network_commits_one_chain_without_view_changes` |
+| Duplicate/reordered events cannot double-vote or double-apply | `consensus/reducer::duplicated_and_reordered_delivery_never_double_votes_or_double_applies`, `duplicate_inputs_neither_vote_nor_apply_twice`, `finality_acknowledged_out_of_order_waits_for_the_earlier_batch`; `safety/crash_model` |
+| Missing ancestry blocks acceptance | `consensus/reducer::missing_ancestry_blocks_the_vote_until_fetched`; `consensus/traces::a_commit_waits_for_missing_ancestors_and_fires_when_they_arrive`; `consensus/tree` |
+| Modeled crashes at every signing boundary preserve safety | `consensus/reducer::a_crash_at_every_signing_boundary_stays_safe_and_recovers`; `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict`, `every_boundary_of_a_proposal_survives_a_crash_without_equivocation`; `safety/crash_model` |
+| Protocol traces (E2.5) | `consensus/traces`, including the TLC `nolock.cfg` replay |
 
 ## Simulator contract
 
