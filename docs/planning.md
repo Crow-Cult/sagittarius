@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-10-31. M0 and M1 are complete; M2 is in progress (E2.1 done). This document
+Status: updated 2026-11-02. M0 and M1 are complete; M2 is in progress (E2.1 and E2.2 done). This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -57,7 +57,7 @@ In order, the work that unblocks the most:
 
 1. Make the CI workflow a required check on the main branch (repository setting;
    closes E1.1).
-2. E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.
+2. ~~E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.~~ Done.
 3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
 4. E2.3 block tree, then E2.4 reducer transitions and E2.5 protocol traces.
 5. In parallel: E3.1 virtual scheduler and E3.4 toy executor, which need only M1.
@@ -248,28 +248,40 @@ verification matrix pass. Met for the pacemaker's share of both rows; the lock
 half of the withheld-QC case is E2.2, and the reducer wiring (feeding
 certificates, own timeouts, and `NewView` into the pacemaker) is E2.4.
 
-### E2.2 Safety rules and journal (SAFE-01)
+### E2.2 Safety rules and journal (SAFE-01) — done
 
-Crate: `sagittarius-safety` (new).
+Crate: `sagittarius-safety`. Depends on `sagittarius-types` only. Tests are
+listed in the [M2 coverage map](verification.md#m2-coverage); design choices
+D-36 to D-39 are pending review.
 
-- **E2.2.1 Vote authorization (V2)**
-  - [ ] Rule: not halted, current view, `v > last_voted_view`, `justify.view >= locked_qc.view`.
-  - [ ] Update: `last_voted_view := v`, `locked_qc := justify`, never moving the lock backwards.
-- **E2.2.2 Proposal and timeout authorization (P2, O1)**
-  - [ ] `last_proposed_view` and timeout updates as intents.
-- **E2.2.3 Durable intents**
-  - [ ] Reserve exact signable bytes and the next safety state in a pending intent.
-  - [ ] Sign only after the matching journal acknowledgment; release only after the matching signature.
-  - [ ] An in-memory reservation blocks concurrent authorization while persistence is pending.
-- **E2.2.4 Recovery and halting (H1)**
-  - [ ] Recovery restores the exact pending intent; a retry never signs a different block.
-  - [ ] Halt flag and evidence persisted atomically; survives restart.
-- **E2.2.5 Crash model**
-  - [ ] Crashable in-memory journal separating volatile from acknowledged records
-        (start from `sagittarius_testkit::mocks::MemoryJournal`).
-  - [ ] Crash at each signing boundary: before persist, after persist, after sign, before send.
+- **E2.2.1 Vote authorization (V2)** — done
+  - [x] Rule: not halted, current view, `v > last_voted_view`, `justify.view >= locked_qc.view`.
+  - [x] Update: `last_voted_view := v`, `locked_qc := justify`, never moving the lock backwards.
+  - [x] A justify and lock in the same view for different blocks return H1 evidence instead of a vote.
+- **E2.2.2 Proposal and timeout authorization (P2, O1)** — done
+  - [x] `last_proposed_view` and timeout updates as intents; only the round's proposer signs.
+- **E2.2.3 Durable intents** — done
+  - [x] Reserve exact signable bytes and the next safety state in a pending intent.
+  - [x] Sign only after the matching journal acknowledgment; release only after the matching
+        signature, which is verified against the node's key and the durable statement (D-39).
+  - [x] An in-memory reservation blocks concurrent authorization while persistence is pending;
+        non-conflicting intents stack, at most `MAX_PENDING` = 8 in flight (D-37).
+  - [x] Out-of-order or non-increasing acknowledgments and any write failure stop signing until restart.
+- **E2.2.4 Recovery and halting (H1)** — done
+  - [x] Recovery restores the exact pending intent; a retry never signs a different block (D-38).
+  - [x] Halt flag and evidence persisted atomically; survives restart.
+  - [x] Records are versioned snapshots with a canonical encoding; recovery re-verifies every
+        certificate and rejects lost or rewritten records (D-36).
+- **E2.2.5 Crash model** — done
+  - [x] `MemoryJournal` needed no change: `BeforeWrite`, `AfterWrite`, and `restart()` already
+        separate volatile from acknowledged records. Tests store records as encoded bytes.
+  - [x] Crash at each signing boundary: before persist, write lost, written but not acknowledged,
+        acknowledged but not signed, signed but not delivered, released but not sent, sent.
 
-Done when: crash and retry tests at every boundary show no conflicting signature, and concurrent inputs cannot authorize two votes.
+Done when: crash and retry tests at every boundary show no conflicting signature, and concurrent
+inputs cannot authorize two votes. Met: `safety/recovery` (every boundary, votes and proposals)
+and `safety/crash_model` (generated runs with crashes, faults, and reordering). Negative controls:
+ten deliberate rule breakages in `rules.rs` each fail the suite.
 
 ### E2.3 Block tree
 

@@ -5,6 +5,7 @@ members = [
     "crates/crypto",
     "crates/config",
     "crates/pacemaker",
+    "crates/safety",
     "crates/testkit",
 ]
 
@@ -20,6 +21,7 @@ sagittarius-types = { path = "crates/types" }
 sagittarius-crypto = { path = "crates/crypto" }
 sagittarius-config = { path = "crates/config" }
 sagittarius-pacemaker = { path = "crates/pacemaker" }
+sagittarius-safety = { path = "crates/safety" }
 sagittarius-testkit = { path = "crates/testkit" }
 
 blake3 = "1.8"

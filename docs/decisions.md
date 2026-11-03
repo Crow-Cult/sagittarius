@@ -50,6 +50,18 @@ working scope directions.
 | D-34 | After signing its own timeout, a node rebroadcasts the same signed timeout every `d_k` of the current view until it leaves the view | Bounded traffic that grows with backoff; recovers timeouts lost before GST. No new signature per retransmission. |
 | D-35 | The timeout buffer keeps every current-view timeout plus each sender's single highest future-view timeout. The node's own signed timeout is looped back as input. A TC is assembled from verified timeouts by `CertVerifier::assemble_tc` without re-verifying signatures | Memory is at most two entries per validator. Honest views only rise, so no honest timeout that still matters is dropped. |
 
+## Proposed during M2 (pending review)
+
+Implementation choices made in E2.2 that the protocol leaves open. Each keeps
+the safety rules intact; they decide how the rules are made crash-safe.
+
+| ID | Proposal | Consequence |
+| --- | --- | --- |
+| D-36 | Each safety journal record is a full snapshot (`last_voted_view`, `last_proposed_view`, `locked_qc`, halt evidence) plus the exact statement it authorizes, in a versioned canonical encoding. Recovery takes the last record, verifies every certificate again, and rejects decreasing sequences, regressions, foreign statements, and statements not covered by their own record | Recovery does not depend on which appends survived; a lost or rewritten acknowledged record is detected, not trusted. Records carry a full QC (up to about 8 KB with 128 validators). |
+| D-37 | Authorization checks a *reserved* state that includes every intent in flight, so non-conflicting intents (proposal, vote, timeout) stack while conflicting ones are refused at once; at most 8 are in flight, and a halt is always accepted. Acknowledgments must arrive in issue order with increasing sequences; anything else, or any write failure, stops signing until restart | Concurrent events cannot authorize two votes, and the reducer need not serialize its requests. A slow journal surfaces as `Busy`. |
+| D-38 | On recovery the last durable statement is offered again for signing (`resume`); intent IDs continue from the last durable sequence | A crash between persisting and sending loses no vote, and the retry signs the same bytes. Earlier stacked statements are not re-offered: losing them costs liveness only. |
+| D-39 | A signature is released only if it verifies under the node's key for the durable statement. A halt withholds every signature still in flight. `HaltEvidence` can be built only from a real conflict (two QCs of one view for different blocks, or a commit at a height already finalized with another block), and a vote whose justify conflicts with the lock in the same view returns that evidence | A faulty or misrouted signer cannot get a wrong signature sent. Evidence is never a duplicate delivery. |
+
 ## Unresolved choices
 
 | Decision | Current position | Deadline |

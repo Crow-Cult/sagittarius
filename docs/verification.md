@@ -1,8 +1,9 @@
 # Verification strategy
 
 This is a test specification. The domain types and contracts of M1 are
-implemented and tested (see [M1 coverage](#m1-coverage)), as is the M2
-pacemaker (see [M2 coverage](#m2-coverage)); the consensus reducer is not yet. Use Rust unit tests plus `proptest` for generated schedules and
+implemented and tested (see [M1 coverage](#m1-coverage)), as are the M2
+pacemaker and safety rules (see [M2 coverage](#m2-coverage)); the consensus
+reducer is not yet. Use Rust unit tests plus `proptest` for generated schedules and
 values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
@@ -71,8 +72,8 @@ the Rust test must reproduce all 42 entries byte for byte.
 | ConsensusState, SafetyState, PacemakerState, CommitDecision | M2 |
 | BlockStore / Ledger | Contract and mock: `testkit/mocks::store_finalizes_atomically_and_prunes_forks`, `store_rejects_orphans_and_qcs_for_unknown_blocks`. Durable store is M4 |
 | ExecutionResult | Contract and mock: `testkit/mocks::executor_applies_in_order_and_replays_idempotently`. Toy executor is E3.4 |
-| Safety journal | Contract and mock: `testkit/mocks::journal_keeps_exactly_the_durable_records_across_restart`. Intents are M2 |
-| EquivocationEvidence | M2 (H1) |
+| Safety journal | Contract and mock: `testkit/mocks::journal_keeps_exactly_the_durable_records_across_restart`. Intents: [M2 coverage](#safety-rules-and-journal-e22) |
+| EquivocationEvidence | `HaltEvidence` in M2 (H1); see [M2 coverage](#safety-rules-and-journal-e22) |
 | ConsensusMsg | `types::message::envelope_round_trips_every_variant_and_rejects_unknown_tags`, `decoding_arbitrary_bytes_never_panics`, `sync_limits_are_enforced_while_decoding`; vectors `msg_*`. Sender authentication is M4 |
 | Protocol config | `config::genesis::default_config_validates_and_round_trips`, `builder_order_does_not_change_the_chain`, `every_field_changes_the_chain_id_and_genesis_block`, `rejects_each_class_of_invalid_genesis`, `decoding_rejects_oversized_validator_lists`; `types::params::limits_reject_zero_excess_and_inconsistency`, `timing_boundaries` |
 | Local config | `config::local::log_levels_parse_case_insensitively`; `LocalSettings` is not an input to any hash |
@@ -113,6 +114,28 @@ from the test kit and a virtual clock that carries out the timer actions.
 | Config/resources: bounded future-view buffers | `pacemaker/timeouts::a_sender_flooding_future_views_holds_one_buffer_slot`, `current_view_timeouts_survive_a_senders_future_timeout` |
 | Halting (pacemaker part) | `pacemaker/timeouts::halt_cancels_timers_and_ignores_every_later_input` |
 | Determinism | `pacemaker/determinism::generated_inputs_are_deterministic_and_keep_the_invariants`: 512 generated sequences of certificates, timeouts, live and stale expiries, and halts, run twice with identical actions. Checked after every input: views rise by evidence + 1, no timer outlives its view or is reused, at most one proposal and one signed timeout per view, proposals only by the leader with the right entry TC, `NewView` only to another leader, nothing after a stop. A coverage count fails the test if no case reaches a proposal with and without an entry TC, an assembled TC, a retransmission, and a stop |
+
+### Safety rules and journal (E2.2)
+
+`safety` is `sagittarius-safety`. Its integration tests run one validator's
+signing path with real keys, a `MemoryJournal` holding encoded records, and a
+ledger of every signature ever produced, across crashes.
+
+| Matrix cell | Tests |
+| --- | --- |
+| Safety: same-slot conflicting votes | `safety/vote_rule::one_vote_per_view_even_before_the_first_is_durable`; `safety/crash_model` |
+| Safety: invalid lock override | `safety/vote_rule::lock_refuses_the_no_lock_counterexample` (the TLC `nolock.cfg` trace, with the equal-rank near miss), `lock_rises_with_higher_justify_and_never_falls`, `votes_follow_the_chain_and_lock_on_each_justify` |
+| Safety: cross-fork ancestry | `safety/vote_rule::lock_refuses_the_no_lock_counterexample` (genesis-justified fork); `safety/crash_model` (blocks of three justify ranks per view) |
+| Safety: pending write race | `safety/vote_rule::one_vote_per_view_even_before_the_first_is_durable`; `safety/intents::reservation_blocks_conflicts_but_lets_other_intents_stack`, `in_flight_intents_are_bounded`; `safety/crash_model` |
+| Safety: failure before/after persistence and signing | `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict`, `every_boundary_of_a_proposal_survives_a_crash_without_equivocation`, `a_crash_between_stacked_intents_keeps_every_durable_update`; `safety/intents::a_journal_failure_stops_all_signing_until_restart`; `safety/crash_model` |
+| Safety: duplicate acknowledgments | `safety/intents::a_signature_is_released_only_after_the_matching_acknowledgment`, `an_out_of_order_acknowledgment_stops_signing`, `a_journal_sequence_that_does_not_increase_stops_signing`, `signatures_that_do_not_match_the_durable_statement_are_rejected`; stale completions in `safety/crash_model` |
+| Safety: recovery with exact intent | `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict` (resumed bytes and signature equal the original), `recovery_rejects_journals_that_lost_or_rewrote_acknowledged_records`, `records_round_trip_through_their_encoding`, `empty_journal_recovers_the_genesis_state` |
+| Halting | `safety/recovery::halt_and_its_evidence_survive_restart`, `a_halt_that_never_became_durable_is_not_recovered`; `safety/intents::halt_withholds_signatures_already_in_flight`; `safety/vote_rule::a_certificate_conflicting_with_the_lock_yields_halt_evidence`. Sync answering while halted is E2.4 |
+| Evidence | `safety/vote_rule::evidence_requires_a_real_conflict` (same block, different views, same commit); `safety/recovery::recovery_rejects_journals_that_lost_or_rewrote_acknowledged_records` (tampered certificates). Forged-signature rejection is `CertVerifier` (M1) |
+| View change: withheld QC raises `high_qc` but not the lock | The lock moves only in `authorize_vote` (`safety/vote_rule::votes_follow_the_chain_and_lock_on_each_justify`); no API raises it from an observed certificate |
+| Timeouts (O1) | `safety/vote_rule::timeout_raises_last_voted_view_and_blocks_a_vote_in_that_view` |
+| Proposals (P2) | `safety/vote_rule::one_proposal_per_round_and_only_by_its_proposer` |
+| Generated crash model | `safety/crash_model::crashes_and_reordering_never_produce_conflicting_signatures`: 256 runs of up to 60 operations (authorizations over competing blocks, journal writes with both faults, signing, delivery, stale completions, halts, crashes). Checked: no conflicting votes or proposals in the all-time ledger, every signature preceded by a durable record of its exact statement, acknowledged state never decreases across crashes, journal order keeps one vote per view and none after a timeout. A coverage count fails the test if no run reaches a crash with resume, a release, and refusals for an existing vote, the lock, a failure, and a halt |
 
 ## Simulator contract
 
