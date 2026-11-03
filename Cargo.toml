@@ -4,6 +4,7 @@ members = [
     "crates/types",
     "crates/crypto",
     "crates/config",
+    "crates/consensus",
     "crates/pacemaker",
     "crates/safety",
     "crates/testkit",
@@ -20,6 +21,7 @@ publish = false
 sagittarius-types = { path = "crates/types" }
 sagittarius-crypto = { path = "crates/crypto" }
 sagittarius-config = { path = "crates/config" }
+sagittarius-consensus = { path = "crates/consensus" }
 sagittarius-pacemaker = { path = "crates/pacemaker" }
 sagittarius-safety = { path = "crates/safety" }
 sagittarius-testkit = { path = "crates/testkit" }

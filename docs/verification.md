@@ -2,8 +2,9 @@
 
 This is a test specification. The domain types and contracts of M1 are
 implemented and tested (see [M1 coverage](#m1-coverage)), as are the M2
-pacemaker and safety rules (see [M2 coverage](#m2-coverage)); the consensus
-reducer is not yet. Use Rust unit tests plus `proptest` for generated schedules and
+pacemaker, safety rules, block tree, and consensus reducer (see
+[M2 coverage](#m2-coverage)); protocol trace tests (E2.5) and the adversarial
+simulator (M3) are next. Use Rust unit tests plus `proptest` for generated schedules and
 values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
@@ -136,6 +137,60 @@ ledger of every signature ever produced, across crashes.
 | Timeouts (O1) | `safety/vote_rule::timeout_raises_last_voted_view_and_blocks_a_vote_in_that_view` |
 | Proposals (P2) | `safety/vote_rule::one_proposal_per_round_and_only_by_its_proposer` |
 | Generated crash model | `safety/crash_model::crashes_and_reordering_never_produce_conflicting_signatures`: 256 runs of up to 60 operations (authorizations over competing blocks, journal writes with both faults, signing, delivery, stale completions, halts, crashes). Checked: no conflicting votes or proposals in the all-time ledger, every signature preceded by a durable record of its exact statement, acknowledged state never decreases across crashes, journal order keeps one vote per view and none after a timeout. A coverage count fails the test if no run reaches a crash with resume, a release, and refusals for an existing vote, the lock, a failure, and a halt |
+
+### Block tree (E2.3)
+
+`consensus` is `sagittarius-consensus`; its tests use real keys and signed
+proposals from the test kit.
+
+| Matrix cell | Tests |
+| --- | --- |
+| Blocks/proposals: wrong parent, height, QC, leader, signature, payload hash | `consensus/tree::invalid_proposals_change_nothing` (wrong leader, payload not matching its hash, re-signed header); per-rule block checks are M1 (`types::block::rejects_each_validity_rule`); `types::message::proposal_signature_checks_without_the_parent` |
+| Blocks/proposals: missing ancestors | `consensus/tree::a_missing_parent_is_fetched_and_the_orphan_connects`, `a_response_in_any_order_connects` |
+| Sync/storage: untrusted response injection | `consensus/tree::fetched_blocks_are_accepted_only_when_wanted` |
+| Sync/storage: orphan flood; fetch bounds | `consensus/tree::the_orphan_pool_is_bounded_in_blocks_and_bytes`, `one_unrequested_block_per_round`, `fetches_are_bounded_queued_and_retried`, `an_orphan_must_carry_a_justify_that_certifies_its_parent`, `an_orphan_justify_for_another_block_cannot_point_a_fetch_elsewhere`, `certificate_proof_tampering_cannot_smuggle_a_fetch` |
+| Sync/storage: pruning preserves lock/proof dependencies | `consensus/tree::pruning_keeps_the_committed_chain_its_descendants_and_kept_blocks` |
+| Commit: conflicting branches; prefix-only extension | `consensus/tree::blocks_that_cannot_extend_the_committed_tip_are_refused` (also `commit_path` and `mark_committed`); the C1 rule itself is E2.4 |
+| Halting: identical duplicate QCs do not halt; conflicting QCs give evidence | `consensus/tree::identical_certificates_do_not_conflict_and_different_blocks_do` |
+| T1: `high_qc` only advances to a strictly higher view | `consensus/tree::high_qc_rises_only_to_a_strictly_higher_view`, `proposals_on_known_parents_are_validated_stored_and_reported` |
+| Config/resources: bounded orphan buffers | `consensus/tree::the_orphan_pool_is_bounded_in_blocks_and_bytes`; `consensus/generated` |
+| Generated sequences | `consensus/generated::generated_inputs_are_deterministic_and_keep_the_tree_sound`: 32 fixed-seed runs of up to 32 inputs (chain growth, proposals of chain blocks, forks, and same-round rivals, fetched responses, QCs, failed fetches, commits, prunes) under tight limits, each run twice with identical trees and events. Checked after every call: every stored block's parent is stored or the root, above the root; nothing is both stored and orphaned; pool, bytes, and fetches stay within limits; the root is an ancestor of the committed tip; `high_qc` never falls; parents are reported before children and every inserted block extends the committed tip; reported proposals are stored; fetches target missing blocks with fresh IDs. Coverage counts fail the test unless insertions, connected orphan chains, fetches, conflicts, rejections, prunes, and committed-tip refusals all occur |
+
+Negative controls: each of these breakages in `tree.rs` fails at least one
+test: accepting unrequested fetched blocks, skipping the committed-tip check,
+not binding an orphan's justify to its parent, ignoring conflicting QCs,
+unbounded fetches, no per-round cap, no orphan cap, pruning that keeps forks,
+and replacing `high_qc` at an equal view. The generated suite alone catches the
+missing committed-tip check and unbounded fetches.
+
+### Consensus reducer (E2.4)
+
+`consensus/reducer` drives the reducer two ways: a deterministic in-memory
+cluster (`tests/harness`) with virtual time, a network that can duplicate and
+reorder, encoded safety journals, real Ed25519 signers, finality storage, and
+crash/restart, in which every runtime step (journal write, acknowledgment,
+signing, signature delivery, outbox) takes its own millisecond; and a single
+node with a synchronous runtime for directed traces. The harness asserts on
+every applied block that it extends the node's ledger by exactly one.
+
+| M2 exit gate / matrix cell | Tests |
+| --- | --- |
+| Healthy fixtures commit | `a_healthy_network_commits_one_chain_without_view_changes` (equal and unequal weights: 10 blocks, no timeouts, commit lag at most 3 views, one block per view) |
+| Progress with a faulty validator | `a_silent_validator_costs_view_changes_but_not_progress` |
+| Identical traces give identical effects | `identical_inputs_give_identical_effects` (stake-weighted, a silent validator, duplication and jitter; every node's effects and signatures compared) |
+| Duplicate/reordered events cannot double-vote or double-apply | `duplicated_and_reordered_delivery_never_double_votes_or_double_applies` (three seeds), `duplicate_inputs_neither_vote_nor_apply_twice`, `finality_acknowledged_out_of_order_waits_for_the_earlier_batch` |
+| Missing ancestry blocks acceptance | `missing_ancestry_blocks_the_vote_until_fetched` (no vote until the fetched ancestors connect; C1 then commits) |
+| Modeled crashes at every signing boundary preserve safety | `a_crash_at_every_signing_boundary_stays_safe_and_recovers`: node 1 crashes at each millisecond of one vote's signing path, and the test asserts the sweep hit all five stages (before persist, persisted not acknowledged, acknowledged not signed, signed not delivered, released not sent); after restart every node reaches height 12 with one committed prefix and no validator ever signed two votes in a view or two proposals in a round, across incarnations. Safety-rule level: `safety/recovery`, `safety/crash_model` |
+| Commit: certified child in a nonconsecutive view does not commit | `a_certified_child_in_a_nonconsecutive_view_does_not_commit_its_parent` |
+| Halting | `conflicting_certificates_halt_the_node_but_sync_is_still_answered` (halt record persisted, no votes or timeouts afterwards, sync still served) |
+| Sync serving | `sync_requests_are_answered_from_the_tree` (ancestors newest first with the last block's certificate; committed range ascending) |
+| Q1 | `assembled_quorum_certificate_matches_the_signed_one` in `types::cert`; quorum formation is exercised by every cluster run |
+
+Negative controls: each of these breakages in `reducer.rs` fails at least one
+test: C1 without the consecutive-view guard, C1 re-finalizing committed blocks,
+accepting finality acknowledgments out of order, no halt on conflicting QCs,
+proposals that never carry the entry TC, and `high_qc` never reaching the
+pacemaker.
 
 ## Simulator contract
 

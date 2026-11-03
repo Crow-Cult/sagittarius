@@ -5,8 +5,9 @@ safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
 gate evidence is the [M1 coverage map](verification.md#m1-coverage). M2 is in
-progress: the logical pacemaker (E2.1) and the safety rules and journal (E2.2) are
-implemented in `sagittarius-pacemaker` and `sagittarius-safety`
+progress: the logical pacemaker (E2.1), the safety rules and journal (E2.2), the
+block tree (E2.3), and the consensus reducer (E2.4) are implemented in `sagittarius-pacemaker`,
+`sagittarius-safety`, and `sagittarius-consensus`
 ([M2 coverage](verification.md#m2-coverage)); the rest of M2 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.

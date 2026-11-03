@@ -114,6 +114,34 @@ impl fmt::Display for ProposalError {
 
 impl std::error::Error for ProposalError {}
 
+/// A proposal whose header is signed by the expected leader. Nothing else is
+/// checked; the parent may still be unknown. Constructed only by
+/// [`BlockValidator::verify_proposal_signature`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedProposal {
+    proposal: Proposal,
+    block_id: BlockId,
+    leader: ValidatorId,
+}
+
+impl SignedProposal {
+    pub fn proposal(&self) -> &Proposal {
+        &self.proposal
+    }
+
+    pub fn block_id(&self) -> BlockId {
+        self.block_id
+    }
+
+    pub fn leader(&self) -> ValidatorId {
+        self.leader
+    }
+
+    pub fn into_proposal(self) -> Proposal {
+        self.proposal
+    }
+}
+
 /// A proposal from the expected leader, correctly signed, carrying a valid
 /// block and exactly the entry evidence its round requires.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,19 +178,16 @@ impl ValidatedProposal {
 }
 
 impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
-    /// `expected_leader` is `leader(round)`, computed by the caller.
-    pub fn validate_proposal(
+    /// Checks only that `leader(round)` signed this header, which needs no
+    /// parent. Lets a node buffer a proposal whose parent it has not seen yet
+    /// without buffering unsigned data; [`Self::validate_signed_proposal`]
+    /// runs the remaining checks once the parent is known.
+    pub fn verify_proposal_signature(
         &self,
         proposal: Proposal,
-        parent: &ParentRef,
         expected_leader: ValidatorId,
-    ) -> Result<ValidatedProposal, ProposalError> {
-        let Proposal {
-            block,
-            entry_tc,
-            signature,
-        } = proposal;
-        let header = &block.header;
+    ) -> Result<SignedProposal, ProposalError> {
+        let header = &proposal.block.header;
         if header.proposer != expected_leader {
             return Err(ProposalError::WrongLeader {
                 expected: expected_leader,
@@ -173,13 +198,44 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
         let index = set.index_of(&header.proposer).ok_or(ProposalError::Block(
             BlockError::UnknownProposer(header.proposer),
         ))?;
-        statement(header, self.hasher(), self.certs().context())
+        let statement = statement(header, self.hasher(), self.certs().context());
+        statement
             .verify_with(
                 self.certs().verifier(),
                 set.validators()[index].public_key(),
-                &signature,
+                &proposal.signature,
             )
             .map_err(|_| ProposalError::BadSignature)?;
+        Ok(SignedProposal {
+            proposal,
+            block_id: statement.block_id,
+            leader: expected_leader,
+        })
+    }
+
+    /// `expected_leader` is `leader(round)`, computed by the caller.
+    pub fn validate_proposal(
+        &self,
+        proposal: Proposal,
+        parent: &ParentRef,
+        expected_leader: ValidatorId,
+    ) -> Result<ValidatedProposal, ProposalError> {
+        let signed = self.verify_proposal_signature(proposal, expected_leader)?;
+        self.validate_signed_proposal(signed, parent)
+    }
+
+    /// Completes [`Self::validate_proposal`] for a proposal whose signature
+    /// was already checked: the block against `parent`, and the entry evidence.
+    pub fn validate_signed_proposal(
+        &self,
+        signed: SignedProposal,
+        parent: &ParentRef,
+    ) -> Result<ValidatedProposal, ProposalError> {
+        let Proposal {
+            block,
+            entry_tc,
+            signature,
+        } = signed.proposal;
 
         let block = self
             .validate_block(block, parent)
@@ -638,6 +694,38 @@ mod tests {
         tampered.block.header.round = Round::new(2);
         assert_eq!(
             v.validate_proposal(tampered, &net.genesis, net.leader()),
+            Err(ProposalError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn proposal_signature_checks_without_the_parent() {
+        let net = Net::new();
+        let v = net.validator();
+        let proposal = net.propose(net.block(1), None);
+        let id = v
+            .validate_proposal(proposal.clone(), &net.genesis, net.leader())
+            .unwrap()
+            .block()
+            .id();
+        let signed = v
+            .verify_proposal_signature(proposal.clone(), net.leader())
+            .unwrap();
+        assert_eq!(signed.block_id(), id);
+        assert_eq!(
+            v.validate_signed_proposal(signed, &net.genesis)
+                .map(|p| p.block().id()),
+            Ok(id)
+        );
+        let other = net.set.validators()[1].id();
+        assert!(matches!(
+            v.verify_proposal_signature(proposal.clone(), other),
+            Err(ProposalError::WrongLeader { .. })
+        ));
+        let mut tampered = proposal;
+        tampered.block.header.height = Height::new(7);
+        assert_eq!(
+            v.verify_proposal_signature(tampered, net.leader()),
             Err(ProposalError::BadSignature)
         );
     }

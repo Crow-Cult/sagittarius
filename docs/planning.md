@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-02. M0 and M1 are complete; M2 is in progress (E2.1 and E2.2 done). This document
+Status: updated 2026-11-03. M0 and M1 are complete; M2 is in progress (E2.1 to E2.4 done; E2.5 next). This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -59,7 +59,7 @@ In order, the work that unblocks the most:
    closes E1.1).
 2. ~~E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.~~ Done.
 3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
-4. E2.3 block tree, then E2.4 reducer transitions and E2.5 protocol traces.
+4. ~~E2.3 block tree~~ and ~~E2.4 reducer~~ (done), then E2.5 protocol traces.
 5. In parallel: E3.1 virtual scheduler and E3.4 toy executor, which need only M1.
 
 ---
@@ -252,7 +252,7 @@ certificates, own timeouts, and `NewView` into the pacemaker) is E2.4.
 
 Crate: `sagittarius-safety`. Depends on `sagittarius-types` only. Tests are
 listed in the [M2 coverage map](verification.md#m2-coverage); design choices
-D-36 to D-39 are pending review.
+are D-36 to D-39.
 
 - **E2.2.1 Vote authorization (V2)** — done
   - [x] Rule: not halted, current view, `v > last_voted_view`, `justify.view >= locked_qc.view`.
@@ -283,37 +283,63 @@ inputs cannot authorize two votes. Met: `safety/recovery` (every boundary, votes
 and `safety/crash_model` (generated runs with crashes, faults, and reordering). Negative controls:
 ten deliberate rule breakages in `rules.rs` each fail the suite.
 
-### E2.3 Block tree
+### E2.3 Block tree — done
 
-Crate: `sagittarius-consensus` (new).
+Crate: `sagittarius-consensus` (`BlockTree`). Depends on `types` and `safety`.
+Tests are listed in the [M2 coverage map](verification.md#m2-coverage); design
+choices are D-40 to D-43.
 
-- [ ] Insert validated blocks; ancestry queries; conflict detection against the committed tip.
-- [ ] Buffer blocks with missing ancestors and emit bounded fetch effects.
-- [ ] QC index and `high_qc` tracking (T1).
-- [ ] Pruning that keeps lock and sync dependencies.
+- [x] Insert validated blocks; ancestry queries; conflict detection against the committed tip.
+      Blocks enter only as leader-signed proposals or as wanted fetches (D-40); a block that
+      cannot extend the committed tip is refused and never fetched (D-42).
+- [x] Buffer blocks with missing ancestors and emit bounded fetch effects: orphans need a
+      `justify` that certifies their parent; pool, fetches in flight, and blocks per round are
+      bounded; failed fetches requeue (D-41).
+- [x] QC index and `high_qc` tracking (T1); two QCs for one view and different blocks return
+      H1 evidence, identical ones do not.
+- [x] Pruning that keeps lock and sync dependencies: the committed chain from the retention
+      height (lowered to any kept block) and every descendant of the tip (D-43).
+- [x] `types`: `SignedProposal` and `BlockValidator::verify_proposal_signature` /
+      `validate_signed_proposal`, so a proposal's signature is checked before its parent is
+      known, once.
 
-### E2.4 Consensus reducer (CORE-01)
+### E2.4 Consensus reducer (CORE-01) — done
 
-Crate: `sagittarius-consensus`.
+Crate: `sagittarius-consensus` (`Engine`, `ConsensusState`, `Input`, `Effect`).
+Depends on `types`, `safety`, and `pacemaker`. Tests are listed in the
+[M2 coverage map](verification.md#m2-coverage); design choices D-44 to D-47 are
+pending review.
 
-- **E2.4.1 Reducer skeleton**
-  - [ ] `Input` and `Effect` enums carrying the M1 correlation IDs (moved from E1.7).
-  - [ ] `transition(state, input) -> (state, effects)` with no I/O, clock, or randomness.
-  - [ ] Stable effect order.
-- **E2.4.2 Transitions**
-  - [ ] Proposal handling V1, vote collection Q1, NewView N1.
-  - [ ] Proposal construction P2: payload request, parent = `high_qc` block, entry TC when needed.
-  - [ ] Commit check C1: two-chain rule, finality in height order, waiting on missing ancestors.
-  - [ ] Halt H1 on conflicting QCs or a non-extending commit.
-- **E2.4.3 Finality output**
-  - [ ] `PersistFinality` then `ApplyCommitted`; duplicate finality ignored.
+- **E2.4.1 Reducer skeleton** — done
+  - [x] `Input` and `Effect` enums carrying the M1 correlation IDs (moved from E1.7).
+        Messages arrive decoded with their sender and are verified in the reducer (D-44).
+  - [x] `transition(state, input) -> (state, effects)` with no I/O, clock, or randomness
+        (`Engine::transition`, and `Engine::step` in place).
+  - [x] Stable effect order: each input runs to completion; effects are emitted in the
+        transition table's order.
+- **E2.4.2 Transitions** — done
+  - [x] Proposal handling V1, vote collection Q1, NewView N1. The next leader collects votes
+        for a window of views and forms the QC with `CertVerifier::assemble_qc` (D-45).
+  - [x] Proposal construction P2: payload request, parent = `high_qc` block, entry TC when needed;
+        waits for the `high_qc` block if it is still being fetched.
+  - [x] Commit check C1: two-chain rule, finality in height order, waiting on missing ancestors.
+        C1 runs on every block that becomes both stored and certified (D-46).
+  - [x] Halt H1 on conflicting QCs or a non-extending commit; sync requests are still answered.
+  - [x] Restart from the safety journal and the finality tip; a resumed vote or timeout is
+        released, a resumed proposal is dropped (D-47).
+- **E2.4.3 Finality output** — done
+  - [x] `PersistFinality` then `ApplyCommitted`; duplicate finality ignored; batches apply strictly
+        in order. `FinalityRecord` carries the blocks and both certificates of the commit rule.
 
 ### E2.5 Protocol trace tests
 
 - [ ] For every lock-updating or committing transition, a positive multi-view trace and a near-miss negative trace taken from the protocol, not from the code's own predicate.
 - [ ] Replay the TLC counterexample from `nolock.cfg` as a reducer trace; V2 must refuse the vote that breaks the lock.
-- [ ] Determinism: identical input sequences give identical effects.
-- [ ] Duplicate and reordered inputs never double-vote or double-apply.
+- [x] Determinism: identical input sequences give identical effects
+      (`consensus/reducer::identical_inputs_give_identical_effects`; also per crate).
+- [x] Duplicate and reordered inputs never double-vote or double-apply
+      (`consensus/reducer::duplicated_and_reordered_delivery_never_double_votes_or_double_applies`,
+      `duplicate_inputs_neither_vote_nor_apply_twice`).
 
 Done when: the M2 exit gate in the implementation plan passes.
 

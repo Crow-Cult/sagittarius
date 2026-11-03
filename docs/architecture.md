@@ -51,7 +51,7 @@ RPC/indexing, snapshots for untrusted fast sync, and production deployment.
 
 Names below are logical modules. Each becomes a Rust workspace crate named
 `sagittarius-<name>` when its milestone starts; `types`, `crypto`, `config`,
-`pacemaker`, and `safety` exist.
+`pacemaker`, `safety`, and `consensus` exist.
 
 | Module | Responsibility | Interface dependencies |
 | --- | --- | --- |

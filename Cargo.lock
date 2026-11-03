@@ -521,6 +521,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sagittarius-consensus"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sagittarius-crypto",
+ "sagittarius-pacemaker",
+ "sagittarius-safety",
+ "sagittarius-testkit",
+ "sagittarius-types",
+]
+
+[[package]]
 name = "sagittarius-crypto"
 version = "0.1.0"
 dependencies = [

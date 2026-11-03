@@ -391,12 +391,25 @@ impl VerifiedParent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedVote {
     vote: Vote,
+    context: ProtocolContext,
     index: usize,
 }
 
 impl VerifiedVote {
     pub fn vote(&self) -> &Vote {
         &self.vote
+    }
+
+    pub fn context(&self) -> &ProtocolContext {
+        &self.context
+    }
+
+    pub fn view(&self) -> Round {
+        self.vote.view
+    }
+
+    pub fn block_id(&self) -> BlockId {
+        self.vote.block_id
     }
 
     /// The voter's canonical index, its bit in a signer bitmap.
@@ -548,7 +561,11 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
             block_id: vote.block_id,
         };
         self.check_signature(index, &statement, &vote.signature)?;
-        Ok(VerifiedVote { vote: *vote, index })
+        Ok(VerifiedVote {
+            vote: *vote,
+            context: self.context,
+            index,
+        })
     }
 
     pub fn verify_timeout(&self, timeout: &Timeout) -> Result<VerifiedTimeout, CertError> {
@@ -565,6 +582,60 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
             context: self.context,
             index,
         })
+    }
+
+    /// Forms a quorum certificate from individually verified votes (Q1), with
+    /// the same rules as [`Self::assemble_tc`]: one context, epoch, view, and
+    /// block; distinct voters; quorum power; signatures in index order.
+    pub fn assemble_qc(&self, votes: &[VerifiedVote]) -> Result<VerifiedQc, CertError> {
+        let Some(first) = votes.first() else {
+            return Err(CertError::BelowQuorum {
+                power: 0,
+                quorum: self.set.quorum(),
+            });
+        };
+        let (epoch, view, block_id) = (first.vote.epoch, first.view(), first.block_id());
+        self.check_slot(epoch, view)?;
+        if votes.iter().any(|v| {
+            v.context != self.context
+                || v.vote.epoch != epoch
+                || v.view() != view
+                || v.block_id() != block_id
+        }) {
+            return Err(CertError::MixedStatements);
+        }
+        let signers = SignerBitmap::from_indices(votes.iter().map(|v| v.index), self.set.len())
+            .map_err(CertError::Signers)?;
+        let power = self.power_of(signers);
+        if power < self.set.quorum() {
+            return Err(CertError::BelowQuorum {
+                power,
+                quorum: self.set.quorum(),
+            });
+        }
+        let mut ordered: Vec<&VerifiedVote> = votes.iter().collect();
+        ordered.sort_by_key(|v| v.index);
+        Ok(VerifiedQc {
+            qc: QuorumCertificate {
+                epoch,
+                view,
+                block_id,
+                signers,
+                proof: CertificateProof::Individual(
+                    ordered.iter().map(|v| v.vote.signature).collect(),
+                ),
+            },
+            context: self.context,
+            power,
+        })
+    }
+
+    fn power_of(&self, signers: SignerBitmap) -> u128 {
+        let validators = self.set.validators();
+        signers
+            .iter()
+            .map(|i| u128::from(validators[i].voting_power().get()))
+            .sum()
     }
 
     /// Forms a timeout certificate from individually verified timeouts (O2).
@@ -1003,6 +1074,64 @@ mod tests {
             verifier.assemble_tc(&cross_chain),
             Err(CertError::MixedStatements)
         );
+    }
+
+    #[test]
+    fn assembled_quorum_certificate_matches_the_signed_one() {
+        let (set, signers) = fake_set(&[1, 2, 3, 4]);
+        let verifier = CertVerifier::new(context(1), &set, genesis(), &FakeScheme);
+        let vote_at = |index: usize, view: u64, block_id: BlockId| {
+            let statement = VoteStatement {
+                context: context(1),
+                epoch: EpochNumber::ZERO,
+                view: Round::new(view),
+                block_id,
+            };
+            verifier
+                .verify_vote(&Vote {
+                    epoch: EpochNumber::ZERO,
+                    view: Round::new(view),
+                    block_id,
+                    voter: set.validators()[index].id(),
+                    signature: statement.sign_with(&signers[index]),
+                })
+                .unwrap()
+        };
+        let votes: Vec<_> = [3, 0, 2].iter().map(|&i| vote_at(i, 4, block(1))).collect();
+        let expected = verifier
+            .verify_qc(&qc(&signers, &[0, 2, 3], 4, block(1)))
+            .unwrap();
+        assert_eq!(verifier.assemble_qc(&votes), Ok(expected));
+
+        let mut other_block = votes.clone();
+        other_block[1] = vote_at(0, 4, block(2));
+        assert_eq!(
+            verifier.assemble_qc(&other_block),
+            Err(CertError::MixedStatements)
+        );
+        let mut other_view = votes.clone();
+        other_view[1] = vote_at(0, 5, block(1));
+        assert_eq!(
+            verifier.assemble_qc(&other_view),
+            Err(CertError::MixedStatements)
+        );
+        let mut duplicated = votes.clone();
+        duplicated.push(vote_at(3, 4, block(1)));
+        assert!(matches!(
+            verifier.assemble_qc(&duplicated),
+            Err(CertError::Signers(_))
+        ));
+        let light: Vec<_> = set
+            .validators()
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.voting_power().get() <= 2)
+            .map(|(i, _)| vote_at(i, 4, block(1)))
+            .collect();
+        assert!(matches!(
+            verifier.assemble_qc(&light),
+            Err(CertError::BelowQuorum { power: 3, .. })
+        ));
     }
 
     #[test]

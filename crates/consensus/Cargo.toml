@@ -1,0 +1,21 @@
+[package]
+name = "sagittarius-consensus"
+description = "Consensus core for Sagittarius: block tree, certificate index, and (later) the pure consensus reducer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+sagittarius-safety.workspace = true
+sagittarius-pacemaker.workspace = true
+
+[dev-dependencies]
+sagittarius-crypto.workspace = true
+sagittarius-testkit.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -5,11 +5,13 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 and M1 complete; M2 (consensus reducer) in progress: pacemaker and safety rules done**. The stack is Rust.
+Status: **M0 and M1 complete; M2 (consensus reducer) in progress: pacemaker, safety rules, block tree, and reducer done; protocol trace tests next**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
-validation, genesis, wire messages, the logical pacemaker, and the crash-safe
-safety rules are implemented; the block tree and consensus reducer are not yet. Hyperliquid is a
+validation, genesis, wire messages, the logical pacemaker, the crash-safe
+safety rules, the block tree, and the pure consensus reducer are implemented; a
+deterministic multi-node harness shows healthy commits and crash safety. The
+adversarial simulator (M3) is not yet. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 
@@ -32,6 +34,7 @@ compatibility or equivalent performance.
 | `sagittarius-crypto` | BLAKE3 domain-separated hashing, Ed25519 signing and strict verification, leader election |
 | `sagittarius-config` | Canonical genesis config, chain ID, genesis validation, local node settings |
 | `sagittarius-pacemaker` | Logical pacemaker: view entry on certificate evidence, view timer with backoff, HotStuff-2 leader wait, timeouts and timeout certificates. Depends on `types` only; no clock |
+| `sagittarius-consensus` | Block tree: validated blocks above a pruning root, ancestry and committed-tip conflict checks, certificate index and `high_qc`, H1 evidence for conflicting QCs, bounded orphan buffering and fetch requests, pruning. The pure reducer `Engine::transition(state, input) -> (state, effects)` wiring pacemaker, safety rules, and tree to the transition table: V1, V2, Q1, N1, P2, C1, H1, finality, sync serving, restart. Depends on `types`, `safety`, and `pacemaker` |
 | `sagittarius-safety` | Safety rules (vote, lock, proposal, timeout), durable signing intents (persist, then sign, then release), journal record format, recovery, and halting. Depends on `types` only |
 | `sagittarius-testkit` | Test-only: deterministic keys, weighted networks, fixtures, in-memory mocks, golden-vector tests |
 
@@ -44,5 +47,5 @@ spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour f
 ```
 
 CI (`.github/workflows/`) runs all of the above plus `cargo deny`; the full TLC
-set runs nightly. Further crates (`consensus`, `sim`, ...)
+set runs nightly. Further crates (`sim`, `execution`, ...)
 are added as their milestones start; see the [planning](docs/planning.md).

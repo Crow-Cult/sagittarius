@@ -38,8 +38,8 @@ pub use context::{PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
 pub use interfaces::{BlockStore, ExecutionResult, Executor, SafetyJournal};
 pub use message::{
-    ConsensusMsg, NewView, NewViewError, Proposal, ProposalError, SyncKind, SyncRequest,
-    SyncResponse, ValidatedProposal, VerifiedNewView,
+    ConsensusMsg, NewView, NewViewError, Proposal, ProposalError, SignedProposal, SyncKind,
+    SyncRequest, SyncResponse, ValidatedProposal, VerifiedNewView,
 };
 pub use params::{DecodeWith, LimitsError, ProtocolLimits, Timing, TimingError, decode_exact_with};
 pub use payload::{InlinePayload, Payload, PayloadError};
