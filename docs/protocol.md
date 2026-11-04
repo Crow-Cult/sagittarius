@@ -373,6 +373,7 @@ Block        = BlockHeader ‖ Payload
 
 ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 TimeoutMsg | 0x03 TimeoutCertificate
              | 0x04 NewView | 0x05 SyncRequest | 0x06 SyncResponse
+             | 0x07 Transactions (Payload; D-87: client transactions, not consensus data)
 ```
 
 An ancestors request asks for `block_id` and up to `max - 1` of its ancestors,

@@ -14,7 +14,7 @@ const MAX_TC_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 32;
 /// Per-kind caps on a frame body, from genesis limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
-    caps: [u64; 7],
+    caps: [u64; 8],
     limits: ProtocolLimits,
 }
 
@@ -36,6 +36,8 @@ impl FrameLimits {
             1 + 8 + 1 + 32 + 4,
             // SyncResponse (D-76).
             1 + limits.max_sync_response_bytes(),
+            // Transactions (D-87): a payload at its limits.
+            1 + 4 + 4 * u64::from(limits.max_block_txs) + u64::from(limits.max_payload_bytes),
         ];
         Self { caps, limits }
     }
@@ -191,6 +193,7 @@ mod tests {
                 blocks: chain.iter().map(ValidatedBlock::to_block).collect(),
                 tip_qc: Some(qc),
             }),
+            ConsensusMsg::Transactions(Payload::new(vec![vec![7; 300], vec![8; 20]])),
         ]
     }
 
@@ -233,6 +236,16 @@ mod tests {
         let mut d = Decoder::new(limits);
         d.push(&frame(10, &[9]));
         assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(9)));
+        // A transaction batch larger than a block payload is refused.
+        let mut d = Decoder::new(limits);
+        d.push(&frame(
+            u32::try_from(limits.cap(7).unwrap() + 1).unwrap(),
+            &[7],
+        ));
+        assert!(matches!(
+            d.next_frame(),
+            Err(FrameError::TooLarge { tag: 7, .. })
+        ));
         // A vote frame claiming 1 MiB is refused from its first five bytes.
         let mut d = Decoder::new(limits);
         d.push(&frame(1 << 20, &[1]));

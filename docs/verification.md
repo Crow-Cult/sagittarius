@@ -471,6 +471,44 @@ executor replay skipped (the start-up consistency check refuses the store);
 nothing served from storage (the late node never catches up). The node tests
 take about 15 s and passed 3 repeated runs.
 
+### Mempool and submission (E4.4)
+
+| Property | Tests |
+| --- | --- |
+| Admission checks encoding, signature, stale and too-far nonces, taken nonces, per-sender bounds; duplicates are known, not errors | `mempool/tests/mempool::admission_checks_encoding_signature_nonce_window_and_duplicates` |
+| Reaping is round-robin and contiguous; gaps wait; reaped transactions stay in flight until commit or 8 views | `reaping_is_round_robin_contiguous_and_holds_transactions_in_flight` |
+| Reaping respects count and byte limits and rotates the starting sender | `reaping_respects_its_limits_and_rotates_between_reaps` |
+| A full pool evicts the largest sender's highest nonce, never a sender's own lower nonce, never in-flight entries | `a_full_pool_evicts_the_largest_senders_highest_nonce` |
+| Transactions in a proposal are in flight, also when gossip delivers them later | `a_proposal_puts_held_transactions_in_flight` |
+| Under any operation sequence: bounds hold; reaps carry ascending contiguous nonces per sender; nothing is reaped twice while in flight | `invariants_hold_under_any_sequence` (proptest) |
+| The `Transactions` message round-trips, is capped like a payload, and matches the generator | `types/message::envelope_round_trips_every_variant_and_rejects_unknown_tags`, `network/frame` tests, `testkit/vectors` (`msg_transactions`) |
+| 40 transactions submitted over HTTP to one of four nodes are gossiped, committed, and executed exactly once on every node with `applied` receipts; pools drain; one chain | `node/tests/mempool::submitted_transactions_commit_once_on_every_node` |
+| The endpoint reports bad hex, bad signatures, too-far and stale nonces, duplicates, unknown IDs, and status; it listens on localhost by default | `the_endpoint_reports_rejections_duplicates_and_unknowns` |
+
+Negative controls, each caught: reaped transactions not held in flight
+(mempool tests); gossip disabled (no node admits from gossip); signature
+failures misreported. Without the memory of proposals seen before gossip
+arrives, the end-to-end test committed 2 to 12 duplicate transactions per run
+(executed as stale), which led to that rule. The end-to-end test passed 15
+repeated runs.
+
+### Node binary and operations (E4.5)
+
+| Property | Tests |
+| --- | --- |
+| Generated keys load; key files are never overwritten | `node/keys::generated_keys_load_and_are_never_overwritten` |
+| Key files readable by others, test seeds, and malformed files are refused | `node/keys::loose_permissions_test_seeds_and_junk_are_refused` |
+| `node.toml` parses with paths resolved against its directory; unknown fields and bad values are refused | `node/config::a_full_file_parses_and_resolves_paths`, `defaults_and_errors` |
+| `keygen`, `genesis`, and `tx` compose; the same validators give the same chain ID and file | `node/tests/cli::keygen_genesis_and_tx_compose` |
+| Bad usage exits with 2, runtime errors with 1 | `node/tests/cli::bad_usage_exits_with_two` |
+| `/metrics` is valid Prometheus text | `node/api::metrics_are_prometheus_text` |
+| Four validator processes finalize; 30 transactions commit with `applied` receipts on every node; a validator killed with SIGKILL restarts, replays its store, catches up, and reports every transaction; all four agree on finalized blocks; survivors exit 0 on SIGTERM; the restarted node logged two starts | CI: `scripts/devnet.py` (about 3 s after the build) |
+
+Negative controls, each caught: the commit index not rebuilt on replay (the
+restarted node never reports earlier transactions); key permissions unchecked
+(key tests). `redb` is pinned to 4.1 because later releases need Rust 1.90 and
+CI builds with 1.89 (D-08).
+
 ## Simulator contract
 
 ```text

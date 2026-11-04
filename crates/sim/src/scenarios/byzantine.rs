@@ -121,7 +121,11 @@ impl Kind {
             ConsensusMsg::Timeout(_) => Self::Timeouts,
             ConsensusMsg::TimeoutCertificate(_) => Self::Tcs,
             ConsensusMsg::NewView(_) => Self::NewViews,
-            ConsensusMsg::SyncRequest(_) | ConsensusMsg::SyncResponse(_) => Self::Sync,
+            // The simulator never gossips transactions (D-87); its clients
+            // submit to nodes directly (D-62).
+            ConsensusMsg::SyncRequest(_)
+            | ConsensusMsg::SyncResponse(_)
+            | ConsensusMsg::Transactions(_) => Self::Sync,
         }
     }
 

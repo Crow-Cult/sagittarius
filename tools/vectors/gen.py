@@ -245,6 +245,8 @@ def build():
             ("new_view", new_view),
             ("sync_request", sync_committed),
             ("sync_response", sync_response),
+            # D-87: transaction gossip reuses the payload encoding.
+            ("transactions", payload),
         ]
     ):
         emit(f"msg_{name}", u8(tag) + body)

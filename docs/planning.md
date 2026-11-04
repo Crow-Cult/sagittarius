@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-04. M0 to M3 are complete; M4 is in progress (E4.1 to E4.3 done). This document
+Status: updated 2026-11-04. M0 to M3 are complete; M4 is in progress (E4.1 to E4.5 done; the performance baseline E4.6 remains). This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -71,7 +71,12 @@ In order, the work that unblocks the most:
     D-81).~~ Done: `sagittarius-storage`.
 12. ~~E4.3 sync and recovery: the node runtime, shared range serving, fetch routing, restart
     (D-82 to D-85).~~ Done: `sagittarius-node`.
-13. E4.4 mempool and submission, replacing the runtime's empty payloads.
+13. ~~E4.4 mempool, gossip, and submission endpoint (D-86 to D-89).~~ Done: `sagittarius-mempool`
+    and the node's HTTP endpoint.
+14. ~~E4.5 node binary, configuration, keys, logs and metrics, and the devnet script (D-90 to
+    D-93).~~ Done: `sagittarius-node` binary and `scripts/devnet.py`.
+15. E4.6 performance baseline (D-20): define workload, hardware, and topology, set targets, then
+    measure.
 
 ---
 
@@ -456,7 +461,7 @@ Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deplo
 
 ## M4 — Durable multi-process devnet
 
-Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85).
+Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85; E4.4: D-86 to D-89; E4.5: D-90 to D-93).
 
 ### E4.1 Transport (done)
 
@@ -516,18 +521,31 @@ Crate: `sagittarius-node` (new; library now, binary in E4.5).
       store tip checked against its proof, executor replay through anchored ranges, reducer rooted
       at the store's tip. Nodes keep every finalized block.
 
-### E4.4 Mempool and submission
+### E4.4 Mempool and submission (done)
 
-Crate: `sagittarius-mempool` (new).
+Crate: `sagittarius-mempool` (new, core: no I/O, no clock; D-89).
 
-- [ ] Bounded admission, deduplication, per-sender nonce eligibility, eviction.
-- [ ] Transaction submission endpoint for the devnet.
+- [x] Bounded admission, deduplication, per-sender nonce eligibility, eviction (D-86): size and
+      signature checks, a 64-nonce window from the committed nonce, first seen wins per sender and
+      nonce; round-robin reaping of contiguous runs; in-flight holds for reaped transactions and
+      for those seen in proposals, expiring after 8 views; 10,000 transactions / 64 MiB / 64 per
+      sender, evicting the largest sender's highest nonce; commits clear lanes. The mempool is
+      volatile.
+- [x] Dissemination (D-87): client transactions are gossiped once to every validator in a new
+      `Transactions` message (tag 0x07, payload encoding and cap, golden vector).
+- [x] Transaction submission endpoint for the devnet (D-88): `axum` on localhost by default;
+      `POST /tx`, `GET /tx/{id}` with receipts from a bounded index, `GET /status`.
 
-### E4.5 Node binary and operations
+### E4.5 Node binary and operations (done)
 
-- [ ] `sagittarius-node` wiring reducer, adapters, and timers; key handling separate from simulation keys.
-- [ ] Structured logs and metrics (view, commits, timeouts, queue depth).
-- [ ] Local four-validator devnet script with a kill and restart.
+- [x] `sagittarius-node` wiring reducer, adapters, and timers; key handling separate from
+      simulation keys (D-90, D-91): `keygen`, `genesis`, `tx`, and `run --config node.toml`; the
+      genesis file is the canonical bytes in hex; key files are 0600 hex, refused if readable by
+      others or if they are test seeds; SIGTERM or Ctrl-C stops the node cleanly.
+- [x] Structured logs and metrics (view, commits, timeouts, queue depth) (D-92): `tracing` JSON or
+      text logs; Prometheus text at `GET /metrics`; `GET /block/{height}` for finalized block IDs.
+- [x] Local four-validator devnet script with a kill and restart (D-93): `scripts/devnet.py`,
+      run by CI.
 
 ### E4.6 Performance baseline (D-20)
 

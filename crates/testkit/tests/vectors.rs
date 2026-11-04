@@ -55,6 +55,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     let payload = Payload::new(vec![tx_bytes]);
     emit("payload", &payload.to_canonical_bytes());
     emit("payload_hash", payload.hash(&Blake3Hasher).as_bytes());
+    let gossip = payload.clone();
 
     let validator = net.block_validator();
     let genesis_parent = net.genesis_parent();
@@ -180,6 +181,8 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
             "msg_sync_response",
             ConsensusMsg::SyncResponse(sync_response),
         ),
+        // D-87: transaction gossip reuses the payload encoding.
+        ("msg_transactions", ConsensusMsg::Transactions(gossip)),
     ];
     for (name, message) in messages {
         let bytes = message.to_canonical_bytes();

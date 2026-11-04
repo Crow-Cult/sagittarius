@@ -36,6 +36,17 @@ jobs:
       # `faults` feature (tests turn it on through a dev-dependency).
       - run: cargo clippy -p sagittarius-storage --lib --locked -- -D warnings
 
+  devnet:
+    name: four-validator devnet with a killed node (D-93)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 scripts/devnet.py
+
   dependencies:
     name: dependency policy
     runs-on: ubuntu-latest

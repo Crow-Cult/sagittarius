@@ -8,7 +8,7 @@
 //! replaying finalized blocks through anchored ranges, root the reducer at
 //! the store's tip, start the transport, and feed `Start`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,6 +21,7 @@ use sagittarius_consensus::{
 };
 use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
 use sagittarius_execution::{BodyLimits, KvExecutor};
+use sagittarius_mempool::{Mempool, MempoolLimits, TxState};
 use sagittarius_network::{
     Config as NetConfig, FrameLimits, Identity, Inbound, Local, NoiseKeys, Transport,
 };
@@ -31,16 +32,19 @@ use sagittarius_storage::{BlockDb, DataDir, DbError, DirError, Journal, JournalE
 use sagittarius_types::{
     BlockId, BlockStore, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor, FetchId,
     Height, InlinePayload, ParentRef, Payload, RequestId, Round, SafetyJournal, SyncKind,
-    SyncRequest, TimerId, ValidatedBlock, ValidatorId,
+    SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId, account_id,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use crate::api::{self, ApiRequest, Lookup, Submitted};
 use crate::fetch::Fetches;
 
 /// Blocks replayed per anchored read at start-up.
 const REPLAY_CHUNK: u64 = 64;
+/// Committed transactions remembered for `GET /tx/{id}` (D-88).
+const COMMIT_INDEX: usize = 100_000;
 
 /// What a node needs to run. None of it is consensus data except the genesis.
 #[derive(Clone)]
@@ -57,6 +61,9 @@ pub struct NodeSpec {
     pub compact_at: u64,
     /// Redial backoff bounds (D-77).
     pub backoff: (Duration, Duration),
+    /// Where the submission endpoint listens (D-88); `None` disables it.
+    pub api: Option<SocketAddr>,
+    pub mempool: MempoolLimits,
 }
 
 impl fmt::Debug for NodeSpec {
@@ -86,6 +93,8 @@ impl NodeSpec {
             peers: BTreeMap::new(),
             compact_at: COMPACT_AT,
             backoff: (Duration::from_millis(50), Duration::from_secs(5)),
+            api: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            mempool: MempoolLimits::DEFAULT,
         }
     }
 }
@@ -158,12 +167,28 @@ pub struct Status {
     pub fetches_failed: u64,
     /// Sync answers refused: not from the peer asked, or too late (D-84).
     pub sync_dropped: u64,
+    pub mempool_txs: usize,
+    pub mempool_bytes: usize,
+    /// Transactions admitted from this node's clients, and from gossip.
+    pub txs_submitted: u64,
+    pub txs_gossiped_in: u64,
+    /// Transactions executed in finalized blocks since start.
+    pub txs_committed: u64,
+    /// Finality batches persisted since start.
+    pub commits: u64,
+    pub proposals_sent: u64,
+    pub timeouts_sent: u64,
+    pub peers_connected: usize,
+    /// Frames dropped on full peer queues (D-77).
+    pub queue_dropped: u64,
 }
 
 /// A running node.
 pub struct NodeHandle {
     pub id: ValidatorId,
     pub local_addr: SocketAddr,
+    /// The submission endpoint's address, if enabled (D-88).
+    pub api_addr: Option<SocketAddr>,
     status: watch::Receiver<Status>,
     stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), NodeError>>,
@@ -203,6 +228,12 @@ impl NodeHandle {
         found.ok_or_else(|| self.status())
     }
 
+    /// Returns once the node has stopped on its own (after an error); the
+    /// result is then available from [`Self::stop`].
+    pub async fn closed(&mut self) {
+        let _ = self.status.wait_for(|_| false).await;
+    }
+
     /// Stops the node cleanly.
     ///
     /// # Errors
@@ -234,9 +265,10 @@ pub async fn start(spec: NodeSpec) -> Result<NodeHandle, NodeError> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let task = tokio::spawn(run(spec, ready_tx, stop_rx, status_tx));
     match ready_rx.await {
-        Ok((id, local_addr)) => Ok(NodeHandle {
+        Ok((id, local_addr, api_addr)) => Ok(NodeHandle {
             id,
             local_addr,
+            api_addr,
             status: status_rx,
             stop: stop_tx,
             task,
@@ -262,7 +294,48 @@ type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, GenesisLeaders<'a>>;
 type Exec = KvExecutor<Blake3Hasher, Ed25519Verifier>;
 
 /// What start-up recovered (D-85).
+/// Recently committed transactions: height and receipt (D-88), bounded.
+#[derive(Default)]
+struct CommitIndex {
+    txs: BTreeMap<TxId, (u64, Vec<u8>)>,
+    order: VecDeque<TxId>,
+}
+
+impl CommitIndex {
+    /// Indexes `block`'s transactions with their receipts; returns their
+    /// senders.
+    fn add(
+        &mut self,
+        block: &ValidatedBlock,
+        result: &ExecutionResult,
+        genesis: &ValidatedGenesis,
+    ) -> BTreeSet<sagittarius_types::AccountId> {
+        let mut senders = BTreeSet::new();
+        for (entry, receipt) in block.payload().transactions().iter().zip(&result.receipts) {
+            let Ok(tx) = Transaction::decode_entry(entry, genesis.limits()) else {
+                continue;
+            };
+            let id = tx.id(&Blake3Hasher, genesis.context());
+            senders.insert(account_id(&Blake3Hasher, &tx.sender));
+            if self
+                .txs
+                .insert(id, (block.height().get(), receipt.clone()))
+                .is_none()
+            {
+                self.order.push_back(id);
+            }
+        }
+        while self.order.len() > COMMIT_INDEX {
+            if let Some(old) = self.order.pop_front() {
+                self.txs.remove(&old);
+            }
+        }
+        senders
+    }
+}
+
 struct Boot<'a> {
+    index: CommitIndex,
     dir: DataDir,
     journal: Journal<SafetyRecord>,
     store: BlockDb<'a, Blake3Hasher, Ed25519Verifier>,
@@ -298,6 +371,7 @@ fn boot<'a>(
         BodyLimits::DEFAULT,
     );
     let mut committed = ParentRef::genesis(genesis.genesis_id());
+    let mut index = CommitIndex::default();
     let mut last_result = None;
     let mut replayed = 0;
     let mut from = 1;
@@ -318,6 +392,7 @@ fn boot<'a>(
                 .apply_committed(&block)
                 .map_err(|e| NodeError::Execution(e.to_string()))?;
             committed = block.as_parent();
+            index.add(&block, &result, genesis);
             last_result = Some(result);
             replayed += 1;
         }
@@ -337,6 +412,7 @@ fn boot<'a>(
     )
     .map_err(|e| NodeError::Recovery(e.to_string()))?;
     Ok(Boot {
+        index,
         dir,
         journal,
         store,
@@ -347,9 +423,30 @@ fn boot<'a>(
     })
 }
 
+/// The authenticated transport for validator `me` (D-75, D-77).
+async fn start_transport(
+    spec: &NodeSpec,
+    genesis: &ValidatedGenesis,
+    me: ValidatorId,
+) -> Result<(Transport, mpsc::Receiver<Inbound>), NodeError> {
+    let local = Local {
+        context: *genesis.context(),
+        set: genesis.validator_set().clone(),
+        keys: spec.noise.clone(),
+        identity: Identity::sign(&*spec.signer, genesis.context(), &spec.noise.public),
+        limits: FrameLimits::new(*genesis.limits()),
+    };
+    let mut net = NetConfig::new(me, spec.listen);
+    net.peers.clone_from(&spec.peers);
+    (net.backoff_min, net.backoff_max) = spec.backoff;
+    Transport::start(local, net)
+        .await
+        .map_err(NodeError::Transport)
+}
+
 async fn run(
     spec: NodeSpec,
-    ready: oneshot::Sender<(ValidatorId, SocketAddr)>,
+    ready: oneshot::Sender<(ValidatorId, SocketAddr, Option<SocketAddr>)>,
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<Status>,
 ) -> Result<(), NodeError> {
@@ -367,19 +464,7 @@ async fn run(
     let engine = Engine::new(&validator, &leaders);
     let boot = boot(&spec, genesis, &verifier, me)?;
 
-    let local = Local {
-        context: *genesis.context(),
-        set: genesis.validator_set().clone(),
-        keys: spec.noise.clone(),
-        identity: Identity::sign(&*spec.signer, genesis.context(), &spec.noise.public),
-        limits: FrameLimits::new(*genesis.limits()),
-    };
-    let mut net = NetConfig::new(me, spec.listen);
-    net.peers.clone_from(&spec.peers);
-    (net.backoff_min, net.backoff_max) = spec.backoff;
-    let (transport, mut inbox) = Transport::start(local, net)
-        .await
-        .map_err(NodeError::Transport)?;
+    let (transport, mut inbox) = start_transport(&spec, genesis, me).await?;
     let local_addr = transport.local_addr();
     let empty = Payload::new(Vec::new())
         .validate(genesis.limits())
@@ -392,6 +477,22 @@ async fn run(
         .filter(|id| *id != me)
         .collect();
     peers.sort();
+    let (api_tx, mut api_rx) = mpsc::channel(256);
+    let api = match spec.api {
+        Some(addr) => Some(
+            api::serve(addr, api_tx, status.subscribe(), stop.clone())
+                .await
+                .map_err(NodeError::Transport)?,
+        ),
+        None => None,
+    };
+    let mempool = Mempool::new(
+        Blake3Hasher,
+        Ed25519Verifier,
+        *genesis.context(),
+        *genesis.limits(),
+        spec.mempool,
+    );
 
     let mut rt = Runtime {
         engine: &engine,
@@ -407,6 +508,10 @@ async fn run(
         timers: BTreeMap::new(),
         pending: VecDeque::from([Input::Start]),
         empty,
+        mempool,
+        outgoing: Vec::new(),
+        gossip_at: None,
+        committed: boot.index,
         status: Status {
             replayed: boot.replayed,
             state_root: boot.last_result.map(|r| r.state_root),
@@ -414,10 +519,26 @@ async fn run(
         },
         _dir: boot.dir,
     };
-    if ready.send((me, local_addr)).is_err() {
+    tracing::info!(
+        validator = %me,
+        listen = %local_addr,
+        api = %api.as_ref().map_or_else(|| "off".to_owned(), |(a, _)| a.to_string()),
+        finalized = rt.state.committed().height.get(),
+        replayed = rt.status.replayed,
+        last_voted = rt.state.safety().durable().last_voted_view().get(),
+        locked = rt.state.safety().durable().locked_qc().view().get(),
+        "recovered and started"
+    );
+    if ready
+        .send((me, local_addr, api.as_ref().map(|(a, _)| *a)))
+        .is_err()
+    {
         return Ok(());
     }
-    let result = rt.serve(&mut inbox, &mut stop, &status).await;
+    let result = rt.serve(&mut inbox, &mut api_rx, &mut stop, &status).await;
+    if let Some((_, task)) = api {
+        task.abort();
+    }
     rt.transport.shutdown().await;
     result
 }
@@ -436,8 +557,14 @@ struct Runtime<'a> {
     fetches: Fetches,
     timers: BTreeMap<TimerId, Instant>,
     pending: VecDeque<Input>,
-    /// The payload proposed until the mempool exists (E4.4).
+    /// The payload proposed when the mempool's batch does not validate.
     empty: InlinePayload,
+    mempool: Mempool<Blake3Hasher, Ed25519Verifier>,
+    /// Admitted from clients, not yet gossiped (D-87).
+    outgoing: Vec<Vec<u8>>,
+    gossip_at: Option<Instant>,
+    /// Recently committed transactions, also those replayed at start.
+    committed: CommitIndex,
     status: Status,
     /// Held for the node's lifetime: the lock on the data directory.
     _dir: DataDir,
@@ -447,6 +574,7 @@ impl Runtime<'_> {
     async fn serve(
         &mut self,
         inbox: &mut mpsc::Receiver<Inbound>,
+        api: &mut mpsc::Receiver<ApiRequest>,
         stop: &mut watch::Receiver<bool>,
         status: &watch::Sender<Status>,
     ) -> Result<(), NodeError> {
@@ -460,6 +588,7 @@ impl Runtime<'_> {
                     Some(inbound) => self.receive(inbound),
                     None => return Ok(()),
                 },
+                Some(request) = api.recv() => self.request(request),
                 () = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
                     self.fire(Instant::now());
                 }
@@ -485,21 +614,42 @@ impl Runtime<'_> {
         let s = &mut self.status;
         s.committed = committed.height;
         s.committed_id = Some(committed.id);
-        s.view = self.state.current_view();
         s.last_voted = safety.last_voted_view();
         s.locked_view = safety.locked_qc().view();
         s.applied = self.executor.applied_height();
         s.fetches_failed = self.fetches.failed;
         s.sync_dropped = self.fetches.dropped;
+        s.mempool_txs = self.mempool.len();
+        s.mempool_bytes = self.mempool.bytes();
+        let (mut connected, mut dropped) = (0, 0);
+        for peer in &self.peers {
+            if let Some(stats) = self.transport.stats(peer) {
+                connected += usize::from(stats.connected);
+                dropped += stats.dropped;
+            }
+        }
+        if connected != s.peers_connected {
+            tracing::info!(peers = connected, of = self.peers.len(), "peers connected");
+        }
+        s.peers_connected = connected;
+        s.queue_dropped = dropped;
+        let view = self.state.current_view();
+        if view != s.view {
+            tracing::debug!(view = view.get(), "entered view");
+        }
+        s.view = view;
         status.send_replace(s.clone());
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        let timer = self.timers.values().min().copied();
-        match (timer, self.fetches.next_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            self.timers.values().min().copied(),
+            self.fetches.next_deadline(),
+            self.gossip_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Timers and fetch deadlines due at `now`, in deadline then ID order.
@@ -516,14 +666,123 @@ impl Runtime<'_> {
             self.pending.push_back(Input::TimerExpired(timer));
         }
         for fetch in self.fetches.expire(now) {
+            tracing::debug!(fetch = fetch.get(), "fetch failed");
             self.pending.push_back(Input::FetchFailed(fetch));
         }
+        if self.gossip_at.is_some_and(|at| at <= now) {
+            self.gossip_at = None;
+            self.gossip();
+        }
+    }
+
+    /// D-87: sends transactions admitted from clients to every validator,
+    /// in batches within the payload limits.
+    fn gossip(&mut self) {
+        let limits = self.genesis.limits();
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut bytes = 0u64;
+        for tx in std::mem::take(&mut self.outgoing) {
+            let full = batch.len() as u64 >= u64::from(limits.max_block_txs)
+                || bytes + tx.len() as u64 > u64::from(limits.max_payload_bytes);
+            if full && !batch.is_empty() {
+                let send = std::mem::take(&mut batch);
+                let _ = self
+                    .transport
+                    .broadcast(&ConsensusMsg::Transactions(Payload::new(send)));
+                bytes = 0;
+            }
+            bytes += tx.len() as u64;
+            batch.push(tx);
+        }
+        if !batch.is_empty() {
+            let _ = self
+                .transport
+                .broadcast(&ConsensusMsg::Transactions(Payload::new(batch)));
+        }
+    }
+
+    /// Admits a transaction; one from a client is queued for gossip.
+    fn admit(&mut self, bytes: &[u8], from_client: bool) -> Submitted {
+        let executor = &self.executor;
+        let nonces = |a: &sagittarius_types::AccountId| executor.nonce(a);
+        match self.mempool.admit(bytes, &nonces) {
+            Ok(a) => {
+                if a.fresh {
+                    if from_client {
+                        self.status.txs_submitted += 1;
+                        self.outgoing.push(bytes.to_vec());
+                        if self.gossip_at.is_none() {
+                            self.gossip_at = Some(Instant::now() + self.delta() / 2);
+                        }
+                    } else {
+                        self.status.txs_gossiped_in += 1;
+                    }
+                }
+                Submitted::Admitted {
+                    id: a.id,
+                    fresh: a.fresh,
+                }
+            }
+            Err(e) => Submitted::Rejected {
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    fn request(&mut self, request: ApiRequest) {
+        match request {
+            ApiRequest::Submit { bytes, reply } => {
+                let _ = reply.send(self.admit(&bytes, true));
+            }
+            ApiRequest::Block { height, reply } => {
+                let _ = reply.send(self.store.finalized_at(Height::new(height)).ok().flatten());
+            }
+            ApiRequest::Lookup { id, reply } => {
+                let answer = if let Some((height, receipt)) = self.committed.txs.get(&id) {
+                    Lookup::Committed {
+                        height: *height,
+                        receipt: receipt.clone(),
+                    }
+                } else {
+                    match self.mempool.state(&id) {
+                        Some(TxState::Pending) => Lookup::Pending { in_flight: false },
+                        Some(TxState::InFlight(_)) => Lookup::Pending { in_flight: true },
+                        None => Lookup::Unknown,
+                    }
+                };
+                let _ = reply.send(answer);
+            }
+        }
+    }
+
+    /// After execution: index the block's transactions and their receipts,
+    /// and advance their senders' nonces in the mempool.
+    fn record_committed(&mut self, block: &ValidatedBlock, result: &ExecutionResult) {
+        let senders = self.committed.add(block, result, self.genesis);
+        self.status.txs_committed += block.payload().transactions().len() as u64;
+        let executor = &self.executor;
+        self.mempool
+            .committed(senders.into_iter().map(|a| (a, executor.nonce(&a))));
     }
 
     /// D-84: a sync answer reaches the reducer only from the peer asked.
     fn receive(&mut self, inbound: Inbound) {
         let from = inbound.from;
         let msg = inbound.msg;
+        match &msg {
+            // D-87: admitted by the same rules, never forwarded again.
+            ConsensusMsg::Transactions(payload) => {
+                for tx in &payload.transactions {
+                    self.admit(tx, false);
+                }
+                return;
+            }
+            ConsensusMsg::Proposal(p) => self.mempool.observe_proposal(
+                p.block.payload.transactions.iter().map(Vec::as_slice),
+                p.block.header.round,
+            ),
+            _ => {}
+        }
         if let ConsensusMsg::SyncResponse(r) = &msg
             && !self.fetches.answer(FetchId::new(r.request_id.get()), from)
         {
@@ -570,14 +829,63 @@ impl Runtime<'_> {
         self.store.finalize(commit, &ids, record.proof())
     }
 
+    /// Logs and counts what is broadcast, then sends it.
+    fn broadcast(&mut self, msg: &ConsensusMsg) {
+        match msg {
+            ConsensusMsg::Timeout(t) => {
+                self.status.timeouts_sent += 1;
+                tracing::info!(view = t.timeout.view.get(), "timed out");
+            }
+            ConsensusMsg::Proposal(p) => {
+                self.status.proposals_sent += 1;
+                tracing::debug!(
+                    round = p.block.header.round.get(),
+                    height = p.block.header.height.get(),
+                    txs = p.block.payload.transactions.len(),
+                    "proposed"
+                );
+            }
+            _ => {}
+        }
+        let _ = self.transport.broadcast(msg);
+    }
+
+    /// Persists a finality batch; a storage failure stops the node, which
+    /// never acknowledges finality that is not durable.
+    fn persist_finality(
+        &mut self,
+        commit: CommitId,
+        record: &FinalityRecord,
+    ) -> Result<(), NodeError> {
+        // A storage failure stops the node: it never acknowledges
+        // finality that is not durable.
+        if let Err(e) = self.write_finality(commit, record) {
+            tracing::error!(error = %e, "block store failed: stopping");
+            return Err(e.into());
+        }
+        self.status.commits += 1;
+        if let Some(tip) = record.blocks.last() {
+            tracing::info!(
+                height = tip.height().get(),
+                blocks = record.blocks.len(),
+                txs = record
+                    .blocks
+                    .iter()
+                    .map(|b| b.payload().transactions().len())
+                    .sum::<usize>(),
+                "finalized"
+            );
+        }
+        self.pending.push_back(Input::FinalityPersisted(commit));
+        Ok(())
+    }
+
     fn apply(&mut self, effect: Effect) -> Result<(), NodeError> {
         match effect {
             Effect::Send { to, msg } => {
                 let _ = self.transport.send(&to, &msg);
             }
-            Effect::Broadcast(msg) => {
-                let _ = self.transport.broadcast(&msg);
-            }
+            Effect::Broadcast(msg) => self.broadcast(&msg),
             Effect::FetchAncestors {
                 fetch,
                 block_id,
@@ -589,6 +897,7 @@ impl Runtime<'_> {
                 max,
             } => {
                 self.status.range_fetches += 1;
+                tracing::info!(from = from_height.get(), max, "fetching a committed range");
                 self.fetch(fetch, SyncKind::Committed { from_height, max });
             }
             Effect::ServeCommitted { to, request } => {
@@ -600,9 +909,20 @@ impl Runtime<'_> {
                     .transport
                     .send(&to, &ConsensusMsg::SyncResponse(response));
             }
-            Effect::RequestBatch { request, .. } => {
-                self.pending
-                    .push_back(Input::BatchReady(request, self.empty.clone()));
+            Effect::RequestBatch {
+                request,
+                max_txs,
+                max_bytes,
+            } => {
+                let txs = self.mempool.reap(
+                    usize::try_from(max_txs).unwrap_or(usize::MAX),
+                    usize::try_from(max_bytes).unwrap_or(usize::MAX),
+                    self.state.current_view(),
+                );
+                let payload = Payload::new(txs)
+                    .validate(self.genesis.limits())
+                    .unwrap_or_else(|_| self.empty.clone());
+                self.pending.push_back(Input::BatchReady(request, payload));
             }
             Effect::ArmTimer { timer, duration_ms } => {
                 self.timers
@@ -616,6 +936,7 @@ impl Runtime<'_> {
                     Input::SafetyPersisted(intent, sequence)
                 } else {
                     self.status.journal_failed = true;
+                    tracing::error!("safety journal write failed: signing stopped until restart");
                     Input::SafetyPersistFailed(intent)
                 };
                 self.pending.push_back(input);
@@ -625,12 +946,7 @@ impl Runtime<'_> {
                 self.pending
                     .push_back(Input::SignatureReady(durable.id(), signature));
             }
-            Effect::PersistFinality { commit, record } => {
-                // A storage failure stops the node: it never acknowledges
-                // finality that is not durable.
-                self.write_finality(commit, &record)?;
-                self.pending.push_back(Input::FinalityPersisted(commit));
-            }
+            Effect::PersistFinality { commit, record } => self.persist_finality(commit, &record)?,
             Effect::ApplyCommitted { commit, blocks } => {
                 let mut last = None;
                 for block in &blocks {
@@ -639,6 +955,7 @@ impl Runtime<'_> {
                         .apply_committed(block)
                         .map_err(|e| NodeError::Execution(e.to_string()))?;
                     self.status.state_root = Some(result.state_root);
+                    self.record_committed(block, &result);
                     last = Some(result);
                 }
                 if let Some(result) = last {
@@ -646,7 +963,10 @@ impl Runtime<'_> {
                         .push_back(Input::ExecutionApplied(commit, result));
                 }
             }
-            Effect::Halted(_) => self.status.halted = true,
+            Effect::Halted(evidence) => {
+                tracing::error!(?evidence, "halted on conflicting certificates (H1)");
+                self.status.halted = true;
+            }
         }
         Ok(())
     }

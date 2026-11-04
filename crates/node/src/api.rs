@@ -1,0 +1,402 @@
+//! The devnet submission endpoint (D-88): HTTP/1.1 with JSON, on `axum`.
+//!
+//! | Route | Request | Response |
+//! | --- | --- | --- |
+//! | `POST /tx` | `{"tx": "<hex of the canonical transaction>"}` | `200 {"id", "status": "admitted" \| "known"}`, or `400 {"error", "id"?}` |
+//! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "receipt"?}`, or `404 {"status": "unknown"}` |
+//! | `GET /status` | | `200 {...}`: the node's [`Status`] |
+//! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
+//! | `GET /metrics` | | Prometheus text exposition (D-92) |
+//!
+//! Handlers never touch the node's state: they send a request to the
+//! runtime's event loop and wait for its answer, so the mempool keeps one
+//! owner. The endpoint binds where the node is configured, localhost by
+//! default.
+
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use sagittarius_types::{BlockId, Digest, TxId};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::runtime::Status;
+
+/// What the runtime answers for a submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Submitted {
+    Admitted { id: TxId, fresh: bool },
+    Rejected { reason: String },
+}
+
+/// What the runtime knows about a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Pending { in_flight: bool },
+    Committed { height: u64, receipt: Vec<u8> },
+    Unknown,
+}
+
+pub(crate) enum ApiRequest {
+    Submit {
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Submitted>,
+    },
+    Lookup {
+        id: TxId,
+        reply: oneshot::Sender<Lookup>,
+    },
+    Block {
+        height: u64,
+        reply: oneshot::Sender<Option<BlockId>>,
+    },
+}
+
+#[derive(Clone)]
+struct Api {
+    requests: mpsc::Sender<ApiRequest>,
+    status: watch::Receiver<Status>,
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn error(code: StatusCode, message: &str) -> Response {
+    (code, Json(json!({ "error": message }))).into_response()
+}
+
+async fn submit(State(api): State<Api>, Json(body): Json<Value>) -> Response {
+    let Some(bytes) = body.get("tx").and_then(Value::as_str).and_then(unhex) else {
+        return error(StatusCode::BAD_REQUEST, "expected {\"tx\": \"<hex>\"}");
+    };
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Submit { bytes, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok(Submitted::Admitted { id, fresh }) => Json(json!({
+            "id": hex(id.as_bytes()),
+            "status": if fresh { "admitted" } else { "known" },
+        }))
+        .into_response(),
+        Ok(Submitted::Rejected { reason }) => error(StatusCode::BAD_REQUEST, &reason),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+async fn lookup(State(api): State<Api>, Path(id): Path<String>) -> Response {
+    let Some(raw) = unhex(&id).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "expected a 32-byte hex transaction ID",
+        );
+    };
+    let id = TxId::new(Digest::new(raw));
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Lookup { id, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    let id = hex(id.as_bytes());
+    match answer.await {
+        Ok(Lookup::Pending { in_flight }) => Json(json!({
+            "id": id,
+            "status": if in_flight { "in_flight" } else { "pending" },
+        }))
+        .into_response(),
+        Ok(Lookup::Committed { height, receipt }) => {
+            let kind = sagittarius_execution::Receipt::from_bytes(&receipt)
+                .map_or("undecodable", |r| r.kind());
+            Json(json!({
+                "id": id,
+                "status": "committed",
+                "height": height,
+                "receipt": { "kind": kind, "bytes": hex(&receipt) },
+            }))
+            .into_response()
+        }
+        Ok(Lookup::Unknown) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "id": id, "status": "unknown" })),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+async fn status(State(api): State<Api>) -> Response {
+    let s = api.status.borrow().clone();
+    Json(json!({
+        "started": s.started,
+        "view": s.view.get(),
+        "committed": s.committed.get(),
+        "committed_id": s.committed_id.map(|id| hex(id.as_bytes())),
+        "applied": s.applied.get(),
+        "state_root": s.state_root.map(|r| hex(r.as_bytes())),
+        "last_voted": s.last_voted.get(),
+        "locked_view": s.locked_view.get(),
+        "replayed": s.replayed,
+        "peers_connected": s.peers_connected,
+        "halted": s.halted,
+        "journal_failed": s.journal_failed,
+        "mempool": { "txs": s.mempool_txs, "bytes": s.mempool_bytes },
+        "txs_committed": s.txs_committed,
+    }))
+    .into_response()
+}
+
+async fn block(State(api): State<Api>, Path(height): Path<u64>) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Block { height, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok(Some(id)) => Json(json!({ "height": height, "id": hex(id.as_bytes()) })).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "height": height, "status": "not finalized" })),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+/// The node's status in Prometheus text exposition format (D-92).
+#[allow(clippy::too_many_lines)] // one table row per metric
+pub fn render_metrics(s: &Status) -> String {
+    let rows: [(&str, &str, &str, u64); 20] = [
+        ("view", "gauge", "Current view.", s.view.get()),
+        (
+            "finalized_height",
+            "gauge",
+            "Height of the finalized tip.",
+            s.committed.get(),
+        ),
+        (
+            "applied_height",
+            "gauge",
+            "Height executed.",
+            s.applied.get(),
+        ),
+        (
+            "last_voted_view",
+            "gauge",
+            "Durable last voted view.",
+            s.last_voted.get(),
+        ),
+        (
+            "locked_view",
+            "gauge",
+            "View of the durable locked QC.",
+            s.locked_view.get(),
+        ),
+        (
+            "commits_total",
+            "counter",
+            "Finality batches persisted.",
+            s.commits,
+        ),
+        (
+            "txs_committed_total",
+            "counter",
+            "Transactions executed in finalized blocks.",
+            s.txs_committed,
+        ),
+        (
+            "txs_submitted_total",
+            "counter",
+            "Transactions admitted from clients.",
+            s.txs_submitted,
+        ),
+        (
+            "txs_gossiped_in_total",
+            "counter",
+            "Transactions admitted from gossip.",
+            s.txs_gossiped_in,
+        ),
+        (
+            "mempool_txs",
+            "gauge",
+            "Transactions in the mempool.",
+            s.mempool_txs as u64,
+        ),
+        (
+            "mempool_bytes",
+            "gauge",
+            "Bytes in the mempool.",
+            s.mempool_bytes as u64,
+        ),
+        (
+            "proposals_sent_total",
+            "counter",
+            "Proposals broadcast.",
+            s.proposals_sent,
+        ),
+        (
+            "timeouts_sent_total",
+            "counter",
+            "Timeouts broadcast.",
+            s.timeouts_sent,
+        ),
+        (
+            "range_fetches_total",
+            "counter",
+            "Committed-range fetches sent.",
+            s.range_fetches,
+        ),
+        (
+            "ranges_served_total",
+            "counter",
+            "Committed ranges served.",
+            s.ranges_served,
+        ),
+        (
+            "fetches_failed_total",
+            "counter",
+            "Fetches that failed.",
+            s.fetches_failed,
+        ),
+        (
+            "sync_dropped_total",
+            "counter",
+            "Sync answers refused.",
+            s.sync_dropped,
+        ),
+        (
+            "peers_connected",
+            "gauge",
+            "Validators with an open session.",
+            s.peers_connected as u64,
+        ),
+        (
+            "peer_queue_dropped_total",
+            "counter",
+            "Frames dropped on full peer queues.",
+            s.queue_dropped,
+        ),
+        (
+            "unhealthy",
+            "gauge",
+            "1 if halted or the journal failed.",
+            u64::from(s.halted || s.journal_failed),
+        ),
+    ];
+    let mut out = String::new();
+    for (name, kind, help, value) in rows {
+        let _ = writeln!(out, "# HELP sagittarius_{name} {help}");
+        let _ = writeln!(out, "# TYPE sagittarius_{name} {kind}");
+        let _ = writeln!(out, "sagittarius_{name} {value}");
+    }
+    out
+}
+
+async fn metrics(State(api): State<Api>) -> Response {
+    let body = render_metrics(&api.status.borrow());
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Binds the endpoint and serves it until `stop` changes.
+pub(crate) async fn serve(
+    addr: SocketAddr,
+    requests: mpsc::Sender<ApiRequest>,
+    status: watch::Receiver<Status>,
+    mut stop: watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    let app = Router::new()
+        .route("/tx", post(submit))
+        .route("/tx/{id}", get(lookup))
+        .route("/status", get(self::status))
+        .route("/block/{height}", get(block))
+        .route("/metrics", get(metrics))
+        .with_state(Api { requests, status });
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop.changed().await;
+            })
+            .await;
+    });
+    Ok((local, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_are_prometheus_text() {
+        let status = Status {
+            committed: sagittarius_types::Height::new(7),
+            halted: true,
+            ..Status::default()
+        };
+        let text = render_metrics(&status);
+        assert!(text.contains(
+            "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
+        ));
+        assert!(text.contains("sagittarius_unhealthy 1\n"));
+        assert_eq!(text.lines().count(), 3 * 20);
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let (name, value) = line.split_once(' ').unwrap();
+            assert!(
+                name.starts_with("sagittarius_") && value.parse::<u64>().is_ok(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_round_trips_and_rejects_junk() {
+        assert_eq!(hex(&[0, 0xab, 0xff]), "00abff");
+        assert_eq!(unhex("00abff"), Some(vec![0, 0xab, 0xff]));
+        assert_eq!(unhex("0x0A"), Some(vec![10]));
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(unhex("zz"), None);
+    }
+}

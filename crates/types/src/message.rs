@@ -10,6 +10,7 @@ use crate::cert::{
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::params::{DecodeWith, ProtocolLimits, bounded_len};
+use crate::payload::Payload;
 use crate::primitives::{BlockId, Height, RequestId, Round, SignatureBytes, ValidatorId};
 use crate::scheme::{Hasher, Signer, Verifier};
 use crate::statement::{ProposalStatement, Statement};
@@ -497,6 +498,10 @@ pub enum ConsensusMsg {
     NewView(NewView),
     SyncRequest(SyncRequest),
     SyncResponse(SyncResponse),
+    /// Transactions a node admitted from its clients, forwarded once to every
+    /// validator (D-87). Not consensus data: the reducer ignores it, and each
+    /// entry is checked again by the receiver's mempool.
+    Transactions(Payload),
 }
 
 impl Encode for ConsensusMsg {
@@ -530,6 +535,10 @@ impl Encode for ConsensusMsg {
                 out.push(6);
                 m.encode(out);
             }
+            Self::Transactions(m) => {
+                out.push(7);
+                m.encode(out);
+            }
         }
     }
 }
@@ -544,6 +553,7 @@ impl DecodeWith for ConsensusMsg {
             4 => Self::NewView(NewView::decode(reader)?),
             5 => Self::SyncRequest(SyncRequest::decode_with(reader, limits)?),
             6 => Self::SyncResponse(SyncResponse::decode_with(reader, limits)?),
+            7 => Self::Transactions(Payload::decode_with(reader, limits)?),
             tag => {
                 return Err(DecodeError::InvalidTag {
                     type_name: "ConsensusMsg",
@@ -898,6 +908,7 @@ mod tests {
                 blocks: vec![net.block(1)],
                 tip_qc: Some(qc),
             }),
+            ConsensusMsg::Transactions(Payload::new(vec![b"tx".to_vec(), Vec::new()])),
         ];
         for (tag, message) in messages.into_iter().enumerate() {
             let bytes = message.to_canonical_bytes();
@@ -914,10 +925,10 @@ mod tests {
             }
         }
         assert_eq!(
-            decode_exact_with::<ConsensusMsg>(&[7], &ProtocolLimits::DEFAULT),
+            decode_exact_with::<ConsensusMsg>(&[8], &ProtocolLimits::DEFAULT),
             Err(DecodeError::InvalidTag {
                 type_name: "ConsensusMsg",
-                tag: 7
+                tag: 8
             })
         );
     }

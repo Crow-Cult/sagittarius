@@ -6,6 +6,7 @@ members = [
     "crates/config",
     "crates/consensus",
     "crates/execution",
+    "crates/mempool",
     "crates/network",
     "crates/node",
     "crates/pacemaker",
@@ -28,6 +29,7 @@ sagittarius-crypto = { path = "crates/crypto" }
 sagittarius-config = { path = "crates/config" }
 sagittarius-consensus = { path = "crates/consensus" }
 sagittarius-execution = { path = "crates/execution" }
+sagittarius-mempool = { path = "crates/mempool" }
 sagittarius-network = { path = "crates/network" }
 sagittarius-node = { path = "crates/node" }
 sagittarius-pacemaker = { path = "crates/pacemaker" }
@@ -39,8 +41,17 @@ sagittarius-testkit = { path = "crates/testkit" }
 blake3 = "1.8"
 ed25519-dalek = "2.2"
 proptest = "1.7"
+# D-88: the devnet submission endpoint (HTTP/1.1, JSON); node runtime only.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
+serde_json = "1.0"
+# D-90 to D-92: node binary configuration, key generation, and logs (node only).
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+getrandom = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
 # D-78: the block store engine (pure Rust, ACID); never a dependency of a core crate.
-redb = "4.4"
+redb = "4.1"
 # D-74: the M4 runtime; never a dependency of a core crate (CI checks).
 tokio = { version = "1.54", default-features = false }
 # D-75: Noise XX with X25519, ChaCha20-Poly1305, and BLAKE2s only (no `std`

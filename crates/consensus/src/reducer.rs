@@ -408,6 +408,8 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
     ) {
         let certs = self.validator.certs();
         match msg {
+            // D-87: transaction gossip is the runtime's mempool's business.
+            ConsensusMsg::Transactions(_) => {}
             ConsensusMsg::Proposal(proposal) => {
                 if proposal.block.header.height > st.range_target {
                     st.range_target = proposal.block.header.height;
