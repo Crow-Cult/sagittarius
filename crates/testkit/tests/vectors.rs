@@ -2,6 +2,7 @@
 //! Python implementation (`tools/vectors/gen.py`) generates from the spec.
 
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
+use sagittarius_execution::{Body, BodyLimits, KvState, Op, Receipt};
 use sagittarius_testkit::{TestNetwork, signer};
 use sagittarius_types::{
     ConsensusMsg, Domain, Encode, EpochNumber, Height, NewView, ParentCertificate, Payload,
@@ -188,6 +189,57 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         .map(|v| u8::try_from(net.leader_index(Round::new(v))).unwrap())
         .collect();
     emit("leader_indices_v1_v32", &leaders);
+
+    // Toy executor (D-52): body, transaction, receipts, state root.
+    let body = Body::new(vec![
+        Op::Put {
+            key: b"a".to_vec(),
+            value: b"xy".to_vec(),
+        },
+        Op::Delete { key: b"b".to_vec() },
+    ]);
+    let body_bytes = body.to_canonical_bytes();
+    assert_eq!(
+        Body::decode(&body_bytes, &BodyLimits::DEFAULT),
+        Ok(body.clone())
+    );
+    let exec_tx = Transaction::sign(&signer(9), context, 0, body_bytes.clone());
+    emit("exec_body", &body_bytes);
+    emit("exec_tx", &exec_tx.to_canonical_bytes());
+    for (name, receipt) in [
+        ("exec_receipt_applied", Receipt::Applied),
+        (
+            "exec_receipt_stale",
+            Receipt::StaleNonce {
+                expected: 2,
+                got: 1,
+            },
+        ),
+        (
+            "exec_receipt_gapped",
+            Receipt::GappedNonce {
+                expected: 1,
+                got: 5,
+            },
+        ),
+        ("exec_receipt_bad_signature", Receipt::BadSignature),
+        ("exec_receipt_malformed", Receipt::Malformed),
+    ] {
+        emit(name, &receipt.to_bytes());
+    }
+    let account = account_id(&Blake3Hasher, &exec_tx.sender);
+    let mut state = KvState::default();
+    state.advance_nonce(account);
+    state.apply(account, body.ops);
+    let height = Height::new(1);
+    emit(
+        "exec_state_root_preimage",
+        &state.root_preimage(height, &block1_id),
+    );
+    emit(
+        "exec_state_root",
+        state.root(&Blake3Hasher, height, &block1_id).as_bytes(),
+    );
     out
 }
 

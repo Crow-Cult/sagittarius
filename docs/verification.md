@@ -266,6 +266,44 @@ partitions fails the routing test; skipping the store replay fails the crash
 sweep; acknowledging finality without writing the store fails the
 crash-and-restart test.
 
+### Toy executor (E3.4)
+
+| Property | Tests |
+| --- | --- |
+| Each rule yields its receipt, in payload order: applied, stale (including duplicates), gapped, bad signature, malformed entry, and a signed in-sequence transaction with a malformed body (nonce advances); keys are per sender (D-52, D-61) | `execution/executor::each_rule_yields_its_receipt_in_payload_order` |
+| The cursor replays the last block idempotently, refuses gaps and old blocks, and treats a different block at the applied height as fatal | `execution/executor::the_cursor_replays_idempotently_and_refuses_conflicts_and_gaps` |
+| The root commits to height, block ID, sorted entries, and nonces, per the documented layout | `execution/executor::the_root_commits_to_height_block_entries_and_nonces`; golden vectors `exec_*` in `testkit/vectors` (independent Python generator) |
+| Execution is deterministic under replay | `execution/executor::execution_is_deterministic_under_replay` (proptest) |
+| Bodies and receipts have one encoding; bounds and garbage are rejected without panics | `body::encoding_is_fixed`, `bounds_and_malformed_input_are_rejected`, `decode_inverts_encode`, `arbitrary_bytes_never_panic`; `receipt::receipts_round_trip_and_unknown_tags_fail` |
+| In the simulator, every receipt kind occurs, roots agree at every common height, and the reducer learns each result | `mocks::clients_drive_every_receipt_kind_and_roots_agree` |
+| Clients rewind after their queued transactions are lost (D-62) | `mocks::clients_resync_after_their_queued_transactions_are_lost`, `client_kinds_follow_the_configured_shares` |
+
+Negative controls: corrupting one node's root fails the receipt test with
+`RootMismatch`; disabling the client rewind leaves a client stuck.
+
+### Byzantine actors (E3.3)
+
+All runs use one Byzantine validator of four. Every test asserts the honest
+invariants: no fork, no root mismatch, no honest double-sign, no halt, no
+forged attribution (D-63), and continued commits.
+
+| Deviation | Tests |
+| --- | --- |
+| Twins equivocate while partitions move them between honest nodes; the conflicting signatures are caught as evidence | `byzantine::twins_equivocate_and_honest_nodes_stay_safe_and_live` |
+| Silence; withheld votes with proposals sent to one peer; withheld new views, timeouts, and sync | `byzantine::a_silent_validator_cannot_stop_progress`, `withheld_votes_and_split_proposals_cost_time_not_safety` |
+| Late QC reveal (the leader-wait attack) and delayed votes and timeouts | `byzantine::a_late_qc_reveal_is_absorbed` |
+| Replayed old messages | `byzantine::replayed_messages_change_nothing` |
+| Bit-flipped messages, decodable and not | `byzantine::corrupted_messages_are_rejected` |
+| Votes relabeled with honest validators' IDs | `byzantine::forged_votes_never_count` |
+| All of these at once, with Twins, clients, and a lossy start | `byzantine::everything_at_once_with_clients_and_a_lossy_start`; `twins-and-forgery.fixture` |
+| Programs parse and print; fixtures declare Twins and programs; honest nodes refuse programs | `byzantine::programs_round_trip_through_text`, `twins_share_a_key_and_mark_it_byzantine`; `byzantine_fixtures_declare_twins_and_programs`, `an_honest_node_cannot_be_given_a_program` |
+
+Negative controls: accepting every signature in the certificate verifier
+fails the forgery test with `ForgedAttribution`. Allowing a second vote per
+view *and* a second proposal per round in the tree fails the Twins test with
+honest `DoubleSign`s. Disabling the vote rule alone passes, because the tree
+keeps only one proposal per round, so a second proposal never reaches the vote.
+
 ## Simulator contract
 
 ```text

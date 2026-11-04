@@ -23,10 +23,39 @@ pub struct Slot<N> {
 
 /// Events from outside the cluster, such as clients submitting
 /// transactions (D-53). Pulled one at a time, so a source can be endless.
-pub trait Source<L> {
+pub trait Source<N: SimNode> {
     /// The next event: its delay from `now`, the node it goes to, and the
-    /// event. `None` when the source is exhausted.
-    fn next(&mut self, now: u64, rng: &mut Rng) -> Option<(u64, NodeIndex, L)>;
+    /// event. `None` when the source is exhausted. `view` shows the nodes as
+    /// they are now, as a client would see them through queries.
+    fn next(
+        &mut self,
+        now: u64,
+        rng: &mut Rng,
+        view: View<'_, N>,
+    ) -> Option<(u64, NodeIndex, N::Local)>;
+}
+
+/// Read-only access to the nodes, for sources.
+pub struct View<'a, N> {
+    slots: &'a [Slot<N>],
+}
+
+impl<N> View<'_, N> {
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn node(&self, i: NodeIndex) -> &N {
+        &self.slots[i].node
+    }
+
+    pub fn is_up(&self, i: NodeIndex) -> bool {
+        self.slots[i].up
+    }
 }
 
 enum Envelope<M, L> {
@@ -81,7 +110,7 @@ pub struct Overflow {
     pub last: Option<u64>,
 }
 
-type Src<L> = Box<dyn Source<L>>;
+type Src<N> = Box<dyn Source<N>>;
 
 pub struct Cluster<N: SimNode, Net> {
     slots: Vec<Slot<N>>,
@@ -89,7 +118,7 @@ pub struct Cluster<N: SimNode, Net> {
     pub network: Net,
     root: Rng,
     net_rng: Rng,
-    source: Option<(Src<N::Local>, Rng)>,
+    source: Option<(Src<N>, Rng)>,
     trace: Trace,
     handles: BTreeMap<TimerHandle, Key>,
     next_handle: u64,
@@ -161,7 +190,7 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
     /// Attaches a source of external events, with its own random stream, and
     /// schedules its first event.
     #[must_use]
-    pub fn with_source(mut self, source: impl Source<N::Local> + 'static) -> Self {
+    pub fn with_source(mut self, source: impl Source<N> + 'static) -> Self {
         let rng = self.root.fork();
         self.source = Some((Box::new(source), rng));
         self.pull_source();
@@ -287,7 +316,8 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
         let Some((source, rng)) = self.source.as_mut() else {
             return;
         };
-        if let Some((delay, node, event)) = source.next(now, rng) {
+        let view = View { slots: &self.slots };
+        if let Some((delay, node, event)) = source.next(now, rng, view) {
             self.sched.push(delay, Envelope::External { node, event });
         }
     }

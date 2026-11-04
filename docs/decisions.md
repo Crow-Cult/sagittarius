@@ -1,12 +1,12 @@
 # Decisions and open questions
 
 Status: updated 2026-11-04. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-60 were selected by the user
+on-chain order-book core later. Decisions D-08 to D-64 were selected by the user
 (D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02; D-36 to D-39, the
 safety-journal choices from E2.2, D-40 to D-43, the block-tree choices from
 E2.3, D-44 to D-47, the reducer choices from E2.4, and D-48 to D-55, the M3
-simulator choices, on 2026-11-03; D-56 to D-60, the RNG, the E3.2 mock
-choices, and lagging catch-up, on 2026-11-04); D-01 to D-07 are working scope directions.
+simulator choices, on 2026-11-03; D-56 to D-64, the RNG, the E3.2 mock
+choices, lagging catch-up, and the E3.3 and E3.4 choices, on 2026-11-04); D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -77,6 +77,10 @@ choices, and lagging catch-up, on 2026-11-04); D-01 to D-07 are working scope di
 | D-58 | Bounded queues: each receiver keeps a bounded in-flight lane per sender; overflow drops the newest message and counts it. Transaction queues reject a submit when full; rejections are counted per client and reported. A liveness check after GST requires no honest drops | A flooder fills only its own lane, so honest traffic is never starved; overflow is explicit and reported. |
 | D-59 | Fault programs: a declarative timeline of network phases (`from..to` with partition groups, loss, duplication, and delay range), stored as fixture lines; GST is the start of the final, loss-free phase with delay in `[1, δ]` | Fault programs replay from fixtures, read clearly in reports, and E3.5 can shrink them by dropping or shortening phases. |
 | D-60 | Lagging catch-up in M3: when a node sees certificates beyond its committed tip and the missing blocks lie outside the peers' sync window, it requests committed ranges. Peers serve them from the block store with the C1 commit proof (the tip's QC and its child's QC in the next view). The reducer verifies the proof, checks that the chain extends its finalized tip, and re-roots the tree. This pulls the core of E4.3 into M3; transport and retries stay in M4 | A node any distance behind can rejoin, and the simulator proves the sync path deterministically before networking exists. |
+| D-61 | Executor rules (refines D-52): each payload entry is checked in order: decode, then signature, then nonce, then body. A correctly signed transaction at the right nonce whose body does not decode still advances the nonce and gets `Malformed`. Body limits are 16 operations, 64-byte keys, and 1 KiB values; an empty body only advances the nonce. The root is hashed under a new domain, `sagittarius 2026-11-04 v0 state-root`, over `height ‖ block_id ‖ entries ‖ nonces` (sorted, `u32`-counted). Golden vectors for the body, receipts, and root come from the independent Python generator. `sagittarius-execution` is a core crate (no I/O; checked in CI) | A signed bad body cannot be replayed forever, the encodings are cross-checked like the M1 formats, and execution stays deterministic. |
+| D-62 | Clients (refines D-53): each client sends to a home node, so its transactions queue in order, and moves to another node when its home is down. It reads its applied nonce from its home node; if that nonce has not moved for `resync_ms` (2 s by default) while the client is ahead, it rewinds and resends. Shares add malformed bodies and cross-node duplicates of the last transaction | Lost queues and gapped nonces no longer strand a client forever, and duplicates reach execution as stale receipts. |
+| D-63 | Byzantine accounting (refines D-49): invariants are checked over honest nodes only; a Byzantine validator's conflicting signatures are reported as evidence, not failures. Two honest-side checks are added: no honest node halts, and every honest signature in a committed QC is one that validator produced, re-verified with Ed25519 independently of the reducer. With Twins, a message addressed to a validator goes to every node holding its key | Faulty nodes can do anything without false alarms, and a forged attribution is caught even if the reducer's verification regresses. |
+| D-64 | Byzantine programs are a small spec language: `silent`, `withhold=kinds`, `delay=kinds:ms`, `split=nodes` (proposals reach only these), `replay=‰`, `corrupt=‰` (flip one bit of the encoding; undecodable results are dropped, as a transport would), and `impersonate`, applied left to right. Fixtures declare `twins = v,...`, `byzantine.N = program`, and `timing = Δ,base,cap` | Byzantine runs replay from fixtures and read clearly in reports; E3.5 can shrink programs word by word. |
 
 ## Unresolved choices
 

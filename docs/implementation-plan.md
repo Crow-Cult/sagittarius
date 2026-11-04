@@ -10,8 +10,8 @@ block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 (E2.5) are in `sagittarius-pacemaker`, `sagittarius-safety`, and
 `sagittarius-consensus`; the exit gate evidence is in the
 [M2 coverage map](verification.md#m2-exit-gate). M3 is in progress: the
-simulator core and trace replay (E3.1) are in `sagittarius-sim`
-([M3 coverage](verification.md#m3-coverage)). M4 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+simulator (E3.1 to E3.3) is in `sagittarius-sim` and the toy executor (E3.4) in
+`sagittarius-execution` ([M3 coverage](verification.md#m3-coverage)). M4 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 

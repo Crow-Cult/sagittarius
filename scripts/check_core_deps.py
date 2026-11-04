@@ -21,6 +21,7 @@ CORE_CRATES = [
     "sagittarius-safety",
     "sagittarius-pacemaker",
     "sagittarius-consensus",
+    "sagittarius-execution",
 ]
 
 DENIED = {

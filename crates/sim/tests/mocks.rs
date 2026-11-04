@@ -3,8 +3,8 @@
 //! boundaries (D-50, D-53, D-57, D-58, D-59).
 
 use sagittarius_sim::scenarios::{
-    ClientConfig, Clients, ConsensusNode, Setup, TxKind, Violation, check, overflow_violations,
-    run_fixture,
+    ClientConfig, Clients, ConsensusNode, Setup, TxKind, Violation, check, client_signer,
+    overflow_violations, run_fixture,
 };
 use sagittarius_sim::{Cluster, FixedDelay, Network, Phase, Rng, Stop, Timeline};
 use sagittarius_testkit::mocks::JournalFault;
@@ -79,49 +79,38 @@ fn an_isolated_minority_catches_up_after_the_partition_heals() {
 }
 
 #[test]
-fn client_transactions_are_committed_once_in_one_order() {
+fn clients_drive_every_receipt_kind_and_roots_agree() {
     let setup = Setup::new(&[1, 2, 3, 4]);
     let parts = setup.parts();
-    let n = parts.net.len();
-    let config = ClientConfig {
-        stale: 100,
-        gapped: 100,
-        invalid: 100,
-        ..ClientConfig::valid(6)
-    };
-    let mut c =
-        parts
-            .cluster(FixedDelay(10), 3)
-            .with_source(Clients::new(config, *parts.net.context(), n));
+    let config = ClientConfig::valid(6).mixed(60);
+    let mut c = parts
+        .cluster(FixedDelay(10), 3)
+        .with_source(Clients::new(config, *parts.net.context()));
     start_all(&mut c);
-    assert_eq!(reach(&mut c, 60_000, 25), Stop::Done);
+    assert_eq!(reach(&mut c, 60_000, 40), Stop::Done);
+    // `check` includes equal state roots at every common height.
     assert!(check(&c).is_empty(), "{:?}", check(&c));
     let node = c.node(0);
-    assert!(node.applied_txs() > 20, "{}", node.applied_txs());
-    // Every committed entry decodes as a transaction; bodies tampered after
-    // signing fail verification, as the clients intended.
+    for kind in ["applied", "stale", "gapped", "bad-signature", "malformed"] {
+        assert!(
+            node.receipts.get(kind).copied().unwrap_or(0) > 0,
+            "{kind}: {:?}",
+            node.receipts
+        );
+    }
+    assert!(node.executor.state().len() > 10);
+    // The reducer learns each execution result one runtime step later.
+    let applied = node.state().unwrap().last_applied().unwrap();
+    let height = usize::try_from(applied.height.get()).unwrap();
+    assert!(height + 3 >= node.roots.len());
+    assert_eq!(applied.state_root, node.roots[height - 1]);
+    // Every committed entry decodes as a transaction.
     let limits = parts.net.genesis().limits();
-    let (mut valid, mut invalid) = (0, 0);
-    let mut seen = std::collections::BTreeSet::new();
     for block in &node.ledger {
         for entry in block.payload().transactions() {
-            assert!(
-                seen.insert(entry.clone()),
-                "one queue never yields a tx twice"
-            );
-            let tx = Transaction::decode_entry(entry, limits).unwrap();
-            match tx.verify(
-                parts.net.context(),
-                limits,
-                &sagittarius_crypto::Blake3Hasher,
-                &sagittarius_crypto::Ed25519Verifier,
-            ) {
-                Ok(_) => valid += 1,
-                Err(_) => invalid += 1,
-            }
+            assert!(Transaction::decode_entry(entry, limits).is_ok());
         }
     }
-    assert!(valid > 0 && invalid > 0, "{valid} valid, {invalid} invalid");
 }
 
 #[test]
@@ -131,30 +120,86 @@ fn client_kinds_follow_the_configured_shares() {
         stale: 200,
         gapped: 100,
         invalid: 50,
+        malformed: 50,
+        duplicate: 100,
         ..ClientConfig::valid(3)
     };
-    let mut clients = Clients::new(config, *setup.net.context(), 1);
+    let mut clients = Clients::new(config, *setup.net.context());
     let mut rng = Rng::seeded(4);
-    let mut counts = std::collections::BTreeMap::new();
+    let mut drawn = std::collections::BTreeMap::new();
     let mut nonces = [0u64; 3];
     for i in 0..3000 {
         let client = i % 3;
-        let (kind, tx) = clients.make(client, &mut rng);
-        *counts.entry(kind).or_insert(0) += 1;
-        match kind {
-            TxKind::Valid | TxKind::Invalid => assert_eq!(tx.nonce, nonces[client]),
+        let kind = clients.draw(&mut rng);
+        *drawn.entry(kind).or_insert(0) += 1;
+        let (made, tx) = clients.make(client, kind, &mut rng);
+        match made {
+            TxKind::Valid | TxKind::Invalid | TxKind::Malformed => {
+                assert_eq!(tx.nonce, nonces[client]);
+            }
             TxKind::Stale => assert!(tx.nonce < nonces[client]),
             TxKind::Gapped => assert!(tx.nonce > nonces[client]),
+            TxKind::Duplicate => panic!("duplicates are resends, not new transactions"),
         }
-        if kind == TxKind::Valid {
+        if matches!(made, TxKind::Valid | TxKind::Malformed) {
             nonces[client] += 1;
         }
+        assert_eq!(clients.next_nonce(client), nonces[client]);
         assert_eq!(tx.sender, clients.public_key(client));
     }
-    let share = |k| counts.get(&k).copied().unwrap_or(0);
-    assert!((450..750).contains(&share(TxKind::Stale)), "{counts:?}");
-    assert!((200..400).contains(&share(TxKind::Gapped)), "{counts:?}");
-    assert!((80..230).contains(&share(TxKind::Invalid)), "{counts:?}");
+    let share = |k| drawn.get(&k).copied().unwrap_or(0);
+    assert!((450..750).contains(&share(TxKind::Stale)), "{drawn:?}");
+    assert!((200..400).contains(&share(TxKind::Gapped)), "{drawn:?}");
+    assert!((80..230).contains(&share(TxKind::Invalid)), "{drawn:?}");
+    assert!((80..230).contains(&share(TxKind::Malformed)), "{drawn:?}");
+    assert!((200..400).contains(&share(TxKind::Duplicate)), "{drawn:?}");
+}
+
+/// A crash empties the node's queue, so its clients' later transactions
+/// arrive gapped. Clients notice their applied nonce has stalled, rewind,
+/// and resend; without that every one of them would be stuck for good.
+#[test]
+fn clients_resync_after_their_queued_transactions_are_lost() {
+    let setup = Setup::with_timing(&[1, 1, 1, 1], FAST);
+    let parts = setup.parts();
+    let config = ClientConfig {
+        resync_ms: 500,
+        ..ClientConfig::valid(8)
+    };
+    let mut c = parts
+        .cluster(FixedDelay(5), 17)
+        .with_source(Clients::new(config, *parts.net.context()));
+    start_all(&mut c);
+    c.run_until(1_000);
+    for i in 0..4 {
+        c.crash(i);
+        c.run_until(c.now() + 300);
+        c.start(i);
+        c.run_until(c.now() + 700);
+    }
+    let accounts: Vec<_> = (0..8)
+        .map(|i| {
+            sagittarius_types::account_id(
+                &sagittarius_crypto::Blake3Hasher,
+                &client_signer(i).public_key(),
+            )
+        })
+        .collect();
+    let nonces = |c: &Sim<'_, FixedDelay>| -> Vec<u64> {
+        let node = c.nodes().max_by_key(|n| n.ledger.len()).unwrap();
+        accounts.iter().map(|a| node.executor.nonce(a)).collect()
+    };
+    let before = nonces(&c);
+    assert!(
+        c.nodes().any(|n| n.receipts.contains_key("gapped")),
+        "queues were lost"
+    );
+    c.run_until(c.now() + 5_000);
+    let after = nonces(&c);
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        assert!(a > b, "client {i} is stuck at nonce {b}");
+    }
+    assert!(check(&c).is_empty(), "{:?}", check(&c));
 }
 
 #[test]
@@ -167,10 +212,9 @@ fn a_full_queue_rejects_submissions_and_counts_them_per_client() {
         until: Some(400),
         ..ClientConfig::valid(4)
     };
-    let mut c =
-        parts
-            .cluster(FixedDelay(10), 2)
-            .with_source(Clients::new(config, *parts.net.context(), 4));
+    let mut c = parts
+        .cluster(FixedDelay(10), 2)
+        .with_source(Clients::new(config, *parts.net.context()));
     start_all(&mut c);
     assert_eq!(reach(&mut c, 30_000, 15), Stop::Done);
     assert!(check(&c).is_empty(), "{:?}", check(&c));
@@ -276,11 +320,9 @@ fn fault_timelines_replay_exactly() {
             ..Phase::new(0, Some(1_500))
         });
         let config = ClientConfig::valid(3);
-        let mut c = parts.cluster(timeline, seed).with_source(Clients::new(
-            config,
-            *parts.net.context(),
-            4,
-        ));
+        let mut c = parts
+            .cluster(timeline, seed)
+            .with_source(Clients::new(config, *parts.net.context()));
         start_all(&mut c);
         c.run_until(3_000);
         c

@@ -1,0 +1,19 @@
+[package]
+name = "sagittarius-execution"
+description = "Toy key-value executor for Sagittarius: D-17 transactions, receipts, local state root, commit cursor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+
+[dev-dependencies]
+sagittarius-crypto.workspace = true
+sagittarius-testkit.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

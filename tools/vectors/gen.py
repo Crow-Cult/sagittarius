@@ -34,6 +34,7 @@ CONTEXTS = {
     "leader-election": "sagittarius 2026-10-30 v0 leader-election",
     "account-id": "sagittarius 2026-10-31 v0 account-id",
     "transaction-signature": "sagittarius 2026-10-31 v0 transaction-signature",
+    "state-root": "sagittarius 2026-11-04 v0 state-root",
 }
 
 
@@ -234,6 +235,30 @@ def build():
         emit(f"msg_{name}", u8(tag) + body)
 
     emit("leader_indices_v1_v32", bytes(leader_index(v) for v in range(1, 33)))
+
+    # Toy executor (decision D-52): a body with Put("a", "xy") and
+    # Delete("b"), sent at nonce 0 by the D-17 vector key.
+    put = u8(0) + byte_string(b"a") + byte_string(b"xy")
+    delete = u8(1) + byte_string(b"b")
+    exec_body = sequence([put, delete])
+    exec_preimage = context + tx_pk + u64(0) + byte_string(exec_body)
+    exec_signature = sign(tx_sk, "transaction-signature", exec_preimage)
+    emit("exec_body", exec_body)
+    emit("exec_tx", tx_pk + u64(0) + byte_string(exec_body) + exec_signature)
+    emit("exec_receipt_applied", u8(0))
+    emit("exec_receipt_stale", u8(1) + u64(2) + u64(1))
+    emit("exec_receipt_gapped", u8(2) + u64(1) + u64(5))
+    emit("exec_receipt_bad_signature", u8(3))
+    emit("exec_receipt_malformed", u8(4))
+
+    # State after that transaction, applied at height 1 in block 1: one
+    # entry (the delete removed nothing) and the sender's nonce 1.
+    account = h("account-id", tx_pk)
+    entries = [account + byte_string(b"a") + byte_string(b"xy")]
+    nonces = [account + u64(1)]
+    root_preimage = u64(1) + block1_id + sequence(entries) + sequence(nonces)
+    emit("exec_state_root_preimage", root_preimage)
+    emit("exec_state_root", h("state-root", root_preimage))
     return out
 
 

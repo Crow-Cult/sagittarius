@@ -14,6 +14,7 @@ default = ["scenarios"]
 scenarios = [
     "dep:sagittarius-consensus",
     "dep:sagittarius-crypto",
+    "dep:sagittarius-execution",
     "dep:sagittarius-pacemaker",
     "dep:sagittarius-safety",
     "dep:sagittarius-testkit",
@@ -24,6 +25,7 @@ sagittarius-types.workspace = true
 blake3.workspace = true
 sagittarius-consensus = { workspace = true, optional = true }
 sagittarius-crypto = { workspace = true, optional = true }
+sagittarius-execution = { workspace = true, optional = true }
 sagittarius-pacemaker = { workspace = true, optional = true }
 sagittarius-safety = { workspace = true, optional = true }
 sagittarius-testkit = { workspace = true, optional = true }
@@ -40,4 +42,8 @@ required-features = ["scenarios"]
 
 [[test]]
 name = "mocks"
+required-features = ["scenarios"]
+
+[[test]]
+name = "byzantine"
 required-features = ["scenarios"]

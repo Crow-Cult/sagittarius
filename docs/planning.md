@@ -62,7 +62,8 @@ In order, the work that unblocks the most:
 4. ~~E2.3 block tree, E2.4 reducer, and E2.5 protocol traces.~~ Done: M2 complete.
 5. ~~E3.1 virtual scheduler.~~ Done: `sagittarius-sim`.
 6. ~~E3.2 network, journal, and store mocks; seeded clients.~~ Done.
-7. E3.3 Byzantine actors, and E3.4 toy executor (which needs only M1) in parallel.
+7. ~~E3.3 Byzantine actors and E3.4 toy executor.~~ Done.
+8. E3.5 scenarios and assertions, including verified committed-range sync (D-60); then E3.6.
 
 ---
 
@@ -358,7 +359,7 @@ Done when: the M2 exit gate in the implementation plan passes. Met; evidence in 
 
 ## M3 — Adversarial simulator: consensus MVP
 
-Design decisions for M3: D-48 to D-60.
+Design decisions for M3: D-48 to D-64.
 
 ### E3.1 Virtual scheduler (SIM-01) — done
 
@@ -390,23 +391,28 @@ but never requests it. Catch-up from the store is planned for E4.3; the "lagging
 scenario needs either that pulled into M3 or a lag bound below the window. Resolved by D-60:
 verified committed-range sync moves into M3 (E3.5 below).
 
-### E3.3 Byzantine actors
+### E3.3 Byzantine actors — done
 
 Twins for equivocation, effect filters on real reducers for everything else (D-49).
 
-- [ ] Equivocating proposer; split proposals to different peers.
-- [ ] Withholding votes, QCs, and payloads; revealing a QC late (the leader-wait attack).
-- [ ] Replaying old messages and sending malformed data.
-- [ ] Signing only with compromised keys.
+- [x] Equivocating proposer (Twins); split proposals to different peers (`split=`).
+- [x] Withholding votes, QCs, and payloads (`withhold=`; payloads are inline, so withholding one
+      means withholding its proposal); revealing a QC late, the leader-wait attack (`delay=`).
+- [x] Replaying old messages (`replay=`) and sending malformed data (`corrupt=`).
+- [x] Signing only with compromised keys: forged votes (`impersonate`) are rejected, and every honest
+      signature in a committed QC is re-verified (D-63).
+- Programs and Twins are declared in fixtures (D-64).
 
-### E3.4 Toy executor (EXEC-01)
+### E3.4 Toy executor (EXEC-01) — done
 
 Crate: `sagittarius-execution` (new). Depends on M1 only.
 
-- [ ] Key-value state applying the D-17 transaction envelope; stale and gapped nonces rejected with receipts.
-      Body: canonical `Put`/`Delete` operations on sender-scoped keys (D-52).
-- [ ] Local state root and receipts (not certified, D-19).
-- [ ] Commit cursor: idempotent replay; a different block at an applied height is fatal.
+- [x] Key-value state applying the D-17 transaction envelope; stale and gapped nonces rejected with receipts.
+      Body: canonical `Put`/`Delete` operations on sender-scoped keys (D-52, D-61).
+- [x] Local state root and receipts (not certified, D-19); golden vectors from the Python generator.
+- [x] Commit cursor: idempotent replay; a different block at an applied height is fatal.
+- [x] Wired into the simulator: every node executes, the reducer receives `ExecutionApplied`, and
+      state roots must match at equal heights. Clients send real bodies (D-62).
 
 ### E3.5 Scenarios and assertions
 

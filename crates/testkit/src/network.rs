@@ -266,12 +266,24 @@ impl TestNetwork {
     ///
     /// Never for `len` below `u64::MAX`.
     pub fn chain(&self, len: u64) -> Vec<ValidatedBlock> {
+        self.chain_of((1..=len).map(|round| vec![round.to_be_bytes().to_vec()]))
+    }
+
+    /// Like [`TestNetwork::chain`], with the given payload entries per block.
+    ///
+    /// # Panics
+    ///
+    /// If a payload exceeds the genesis limits.
+    pub fn chain_of(
+        &self,
+        payloads: impl IntoIterator<Item = Vec<Vec<u8>>>,
+    ) -> Vec<ValidatedBlock> {
         let validator = self.block_validator();
         let mut parent = self.genesis_parent();
         let mut justify = ParentCertificate::Genesis;
         let mut blocks = Vec::new();
-        for round in 1..=len {
-            let payload = Payload::new(vec![round.to_be_bytes().to_vec()]);
+        for (round, entries) in (1..).zip(payloads) {
+            let payload = Payload::new(entries);
             let block = self.block(&parent, justify, Round::new(round), payload);
             let block = validator
                 .validate_block(block, &parent)

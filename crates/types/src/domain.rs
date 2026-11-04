@@ -16,10 +16,12 @@ pub enum Domain {
     LeaderElection,
     AccountId,
     TransactionSignature,
+    /// The toy executor's local state root (D-52); not certified (D-19).
+    StateRoot,
 }
 
 impl Domain {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -32,6 +34,7 @@ impl Domain {
         Self::LeaderElection,
         Self::AccountId,
         Self::TransactionSignature,
+        Self::StateRoot,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -48,6 +51,7 @@ impl Domain {
             Self::LeaderElection => "sagittarius 2026-10-30 v0 leader-election",
             Self::AccountId => "sagittarius 2026-10-31 v0 account-id",
             Self::TransactionSignature => "sagittarius 2026-10-31 v0 transaction-signature",
+            Self::StateRoot => "sagittarius 2026-11-04 v0 state-root",
         }
     }
 }

@@ -27,7 +27,7 @@ pub mod trace;
 #[cfg(feature = "scenarios")]
 pub mod scenarios;
 
-pub use cluster::{Cluster, DEFAULT_LANE_CAPACITY, NetStats, Overflow, Slot, Source, Stop};
+pub use cluster::{Cluster, DEFAULT_LANE_CAPACITY, NetStats, Overflow, Slot, Source, Stop, View};
 pub use fixture::{Fixture, FixtureError};
 pub use network::{FixedDelay, Network, Phase, Timeline};
 pub use node::{Ctx, NodeEvent, NodeIndex, SimNode, TimerHandle};

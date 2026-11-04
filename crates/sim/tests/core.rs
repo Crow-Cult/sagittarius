@@ -3,7 +3,7 @@
 
 use sagittarius_sim::{
     Cluster, Ctx, FixedDelay, Network, NodeEvent, NodeIndex, Rng, SimNode, Source, Stop, Timeline,
-    TimerHandle,
+    TimerHandle, View,
 };
 
 /// Gossips a counter: on each message it records the value, and every
@@ -231,8 +231,8 @@ impl SimNode for Burst {
 /// A scripted source: fixed `(delay, node, command)` steps.
 struct Script(std::vec::IntoIter<(u64, NodeIndex, Cmd)>);
 
-impl Source<Cmd> for Script {
-    fn next(&mut self, _: u64, _: &mut Rng) -> Option<(u64, NodeIndex, Cmd)> {
+impl Source<Burst> for Script {
+    fn next(&mut self, _: u64, _: &mut Rng, _: View<'_, Burst>) -> Option<(u64, NodeIndex, Cmd)> {
         self.0.next()
     }
 }
