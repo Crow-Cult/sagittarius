@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-04. M0 to M3 are complete; M4 is in progress (E4.1 done). This document
+Status: updated 2026-11-04. M0 to M3 are complete; M4 is in progress (E4.1 to E4.3 done). This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -67,8 +67,11 @@ In order, the work that unblocks the most:
 9. ~~E3.6 demo command and generated M3 acceptance report (D-55).~~ Done: M3 complete.
 10. ~~E4.1 transport: framing, authenticated peers, bounded queues (D-74 to D-77).~~ Done:
     `sagittarius-network`.
-11. E4.2 durable storage implementing the `BlockStore` contract with commit proofs (D-65) and
-    the safety journal.
+11. ~~E4.2 durable storage: data directory, safety journal, block store, crash tests (D-78 to
+    D-81).~~ Done: `sagittarius-storage`.
+12. ~~E4.3 sync and recovery: the node runtime, shared range serving, fetch routing, restart
+    (D-82 to D-85).~~ Done: `sagittarius-node`.
+13. E4.4 mempool and submission, replacing the runtime's empty payloads.
 
 ---
 
@@ -453,7 +456,7 @@ Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deplo
 
 ## M4 — Durable multi-process devnet
 
-Design decisions for M4: D-74 onward.
+Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85).
 
 ### E4.1 Transport (done)
 
@@ -474,18 +477,44 @@ Crate: `sagittarius-network` (new). Runtime: Tokio (D-74); core crates stay free
       out on reconnect; frames on a dying socket are lost, as before GST in the simulator, and
       timeouts, D-69, and range sync recover. No acknowledgments.
 
-### E4.2 Durable storage
+### E4.2 Durable storage (done)
 
-Crate: `sagittarius-storage` (new).
+Crate: `sagittarius-storage` (new). Engine: `redb` 4 for blocks; the journal is our own file.
 
-- [ ] Safety journal with fsync ordering and checksummed records; write failure halts signing.
-- [ ] Block store and committed ledger with atomic finality.
-- [ ] Kill-the-process tests around every write and signing step.
+- [x] Data directory (D-78): an exclusive OS lock and a manifest naming the chain and format;
+      another process, chain, or format is refused. The manifest is written by write, sync,
+      rename, sync directory.
+- [x] Safety journal with fsync ordering and checksummed records; write failure halts signing
+      (D-79): CRC-32C frames with a header checksum, synced before acknowledgment; a torn last
+      frame is cut, corrupt history refuses to open; any write or sync error is final;
+      compaction to the last record by write, sync, rename. Frame and manifest bytes are golden
+      vectors from the Python generator.
+- [x] Block store and committed ledger with atomic finality (D-78, D-80): `BlockDb` implements
+      `BlockStore`; each finality batch is one durable transaction, other writes are not forced.
+      Finalized blocks are read back by anchored validation (`BlockValidator::validate_anchored`)
+      up to their batch's commit proof; pending blocks are revalidated in full on open;
+      `BlockDb::range` serves a finalized range with its proof for two QC checks.
+- [x] Kill-the-process tests around every write and signing step (D-81): a child process aborts
+      at each of 64 crash points of a voting and finalizing workload, then restarts; plus seeded
+      power cuts, failed syncs and writes, and bit flips on faulty disks.
 
-### E4.3 Sync and recovery
+### E4.3 Sync and recovery (done)
 
-- [ ] Incremental sync from genesis or a known finalized height; untrusted responses verified.
-- [ ] Restart recovery to the correct tip and lock.
+Crate: `sagittarius-node` (new; library now, binary in E4.5).
+
+- [x] Node runtime (D-82): one reducer on a Tokio task; effects executed over the transport, the
+      journal, the block store, the toy executor, and timers; proposals carry empty payloads until
+      E4.4.
+- [x] Incremental sync from genesis or the node's finalized tip; untrusted responses verified
+      (D-83, D-84): committed ranges served by one pure function over `BlockStore`
+      (`serve_committed`), shared with the simulator (the M3 report is unchanged), with the
+      durable store answering `finalized_range` in one anchored read; fetches go to a connected
+      peer chosen by fetch ID, only the asked peer's answer reaches the reducer, and fetches fail
+      after 4Δ. Every block and certificate in a response is verified by the reducer (D-60).
+      Checkpoint sync from a known height waits for certified state roots (M5).
+- [x] Restart recovery to the correct tip and lock (D-85): data-directory lock, journal recovery,
+      store tip checked against its proof, executor replay through anchored ranges, reducer rooted
+      at the store's tip. Nodes keep every finalized block.
 
 ### E4.4 Mempool and submission
 

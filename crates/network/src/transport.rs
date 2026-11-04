@@ -293,11 +293,20 @@ impl Transport {
     }
 
     /// Stops every task and closes every session.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
-        for task in self.tasks {
+        for task in std::mem::take(&mut self.tasks) {
             let _ = task.await;
         }
+    }
+}
+
+/// Dropping the transport (as when its node's task is aborted) signals
+/// every peer task and the listener to stop, as [`Transport::shutdown`] does
+/// without waiting: sessions close and the address is released shortly after.
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
     }
 }
 

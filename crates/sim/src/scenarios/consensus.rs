@@ -18,9 +18,9 @@ use sagittarius_safety::{Authorization, DurableIntent, SafetyConfig, SafetyRecor
 use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::{JournalFault, MemoryBlockStore, MemoryJournal};
 use sagittarius_types::{
-    BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, Encode, ExecutionResult,
-    Executor, FetchId, Height, IntentId, Payload, ProtocolLimits, RequestId, Round, SafetyJournal,
-    SyncKind, SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock, ValidatorId,
+    BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
+    FetchId, Height, IntentId, Payload, ProtocolLimits, RequestId, Round, SafetyJournal, SyncKind,
+    SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock, ValidatorId,
 };
 
 use crate::cluster::Cluster;
@@ -569,74 +569,13 @@ impl<'a> ConsensusNode<'a> {
         }
     }
 
-    /// D-66: a committed range from the store: blocks from the requested
-    /// height up to the highest batch tip that fits, then the tip's child,
-    /// with the child's QC as `tip_qc`. Empty if no proof fits.
+    /// D-66, D-83: a committed range from the store, by the shared server.
     fn serve_range(&self, request: &SyncRequest) -> SyncResponse {
-        let empty = SyncResponse {
-            request_id: request.request_id,
-            blocks: Vec::new(),
-            tip_qc: None,
-        };
-        let SyncKind::Committed { from_height, max } = request.kind else {
-            return empty;
-        };
-        let limits = self.parts.net.genesis().limits();
-        let max = u64::from(max.min(limits.max_sync_blocks));
-        let Ok((tip, _)) = self.store.finalized_tip() else {
-            return empty;
-        };
-        let from = from_height.get();
-        if max < 2 || from == 0 || from > tip.get() {
-            return empty;
-        }
-        let hi = (from + max - 2).min(tip.get());
-        let found = (from..=hi).rev().find_map(|h| {
-            self.store
-                .commit_proof(Height::new(h))
-                .ok()
-                .flatten()
-                .map(|p| (h, p))
-        });
-        let Some((last, proof)) = found else {
-            return empty;
-        };
-        // D-76: shorten the range until it fits under the byte cap; it must
-        // still end at a batch tip with a proof.
-        let cap = limits.max_sync_response_bytes();
-        let mut blocks = Vec::new();
-        let mut used = proof.child.to_block().to_canonical_bytes().len() as u64;
-        let mut fitted = None;
-        for h in from..=last {
-            let block = self
-                .store
-                .finalized_at(Height::new(h))
-                .ok()
-                .flatten()
-                .and_then(|id| self.store.get(&id).ok().flatten());
-            let Some(block) = block else {
-                return empty;
-            };
-            let block = block.to_block();
-            used += block.to_canonical_bytes().len() as u64;
-            if used > cap {
-                break;
-            }
-            blocks.push(block);
-            if let Ok(Some(p)) = self.store.commit_proof(Height::new(h)) {
-                fitted = Some((blocks.len(), p));
-            }
-        }
-        let Some((count, proof)) = fitted else {
-            return empty;
-        };
-        blocks.truncate(count);
-        blocks.push(proof.child.to_block());
-        SyncResponse {
-            request_id: request.request_id,
-            blocks,
-            tip_qc: Some(proof.child_qc.qc().clone()),
-        }
+        sagittarius_consensus::serve_committed(
+            &self.store,
+            request,
+            self.parts.net.genesis().limits(),
+        )
     }
 
     /// D-53: answers `RequestBatch` from the queue front, within the

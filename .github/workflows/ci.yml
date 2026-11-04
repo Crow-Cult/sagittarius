@@ -32,6 +32,9 @@ jobs:
       - run: cargo test -p sagittarius-sim --no-default-features --locked
       # D-55: the M3 acceptance report is generated; the checked-in copy must match.
       - run: cargo run -p sagittarius-sim --release --locked -- all --check docs/m3-acceptance.md
+      # D-81: the storage library as a node builds it, without the test-only
+      # `faults` feature (tests turn it on through a dev-dependency).
+      - run: cargo clippy -p sagittarius-storage --lib --locked -- -D warnings
 
   dependencies:
     name: dependency policy

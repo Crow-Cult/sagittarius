@@ -708,6 +708,40 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
             .ok_or(CertError::UnknownValidator(*id))
     }
 
+    /// Like [`Self::verify_parent`] without the signature checks: slot, signer
+    /// bitmap, signature count, and quorum power. Only for a certificate whose
+    /// bytes are authenticated by a hash chain to a verified anchor (D-80);
+    /// see [`crate::BlockValidator::validate_anchored`].
+    pub(crate) fn vouch_parent(
+        &self,
+        cert: &ParentCertificate,
+        parent_id: &BlockId,
+    ) -> Result<VerifiedParent, CertError> {
+        match cert {
+            ParentCertificate::Genesis if *parent_id != self.genesis_id => {
+                Err(CertError::GenesisMismatch)
+            }
+            ParentCertificate::Genesis => Ok(VerifiedParent::Genesis {
+                genesis_id: self.genesis_id,
+            }),
+            ParentCertificate::Quorum(qc) if qc.block_id != *parent_id => {
+                Err(CertError::WrongBlock {
+                    expected: *parent_id,
+                    found: qc.block_id,
+                })
+            }
+            ParentCertificate::Quorum(qc) => {
+                self.check_slot(qc.epoch, qc.view)?;
+                let power = self.check_shape(qc.signers, &qc.proof)?;
+                Ok(VerifiedParent::Quorum(VerifiedQc {
+                    qc: qc.clone(),
+                    context: self.context,
+                    power,
+                }))
+            }
+        }
+    }
+
     /// Checks the bitmap range, the quorum power, and every signature, in that
     /// order, so cheap rejections come before signature work.
     fn check_signers(
@@ -715,6 +749,20 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         signers: SignerBitmap,
         proof: &CertificateProof,
         statement: &impl Statement,
+    ) -> Result<u128, CertError> {
+        let power = self.check_shape(signers, proof)?;
+        let CertificateProof::Individual(signatures) = proof;
+        for (index, signature) in signers.iter().zip(signatures) {
+            self.check_signature(index, statement, signature)?;
+        }
+        Ok(power)
+    }
+
+    /// The bitmap range, one signature per signer, and quorum power.
+    fn check_shape(
+        &self,
+        signers: SignerBitmap,
+        proof: &CertificateProof,
     ) -> Result<u128, CertError> {
         signers
             .check_len(self.set.len())
@@ -736,9 +784,6 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
                 power,
                 quorum: self.set.quorum(),
             });
-        }
-        for (index, signature) in signers.iter().zip(signatures) {
-            self.check_signature(index, statement, signature)?;
         }
         Ok(power)
     }

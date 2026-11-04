@@ -17,6 +17,7 @@ blake3.workspace = true
 # Golden vectors for the toy executor's encodings (a dev-only cycle).
 sagittarius-execution.workspace = true
 sagittarius-network.workspace = true
+sagittarius-storage.workspace = true
 proptest.workspace = true
 
 [lints]

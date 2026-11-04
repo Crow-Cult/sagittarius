@@ -387,7 +387,8 @@ the child's round. A node requests ranges, one at a time from rotating peers,
 while it has seen a proposal more than `max_sync_blocks / 2` above its finality
 tip (D-67); a range that commits nothing pauses this until a higher proposal.
 The runtime reports `FetchFailed` for any fetch without a response in 4Δ
-(D-68). `max` and the response length are at most `max_sync_blocks`, and the
+(D-68); it sends each fetch to one connected peer and passes on only that
+peer's answer (D-84). `max` and the response length are at most `max_sync_blocks`, and the
 encoded `ConsensusMsg` is at most `max(16 MiB, 2 × max_block_bytes + 8 + 4 + 1 +
 MAX_QC_BYTES)` bytes (D-76): responders return fewer whole blocks to fit, and a
 committed range still ends at a commit proof.
@@ -427,6 +428,20 @@ full queue is dropped and counted) and a bounded inbound lane (a peer whose
 lane is full is not read, so TCP pushes back on it alone). Frames being written
 when a session dies are lost; the protocol recovers through timeouts, D-69, and
 range sync, as in the simulator's model before GST.
+
+### Local storage (D-78, D-79)
+
+Not consensus data, but versioned and covered by golden vectors.
+
+```text
+MANIFEST = "sagittarius data v0\n" "chain " <chain_id, 64 lowercase hex> "\n"
+           "protocol " <protocol_version, decimal> "\n"
+frame    = len u32 ‖ seq u64 ‖ crc32c(len ‖ seq) u32 ‖ SafetyRecord [len] ‖ crc32c(all before) u32
+```
+
+`crc32c` is CRC-32C (Castagnoli, reflected, initial value and final XOR
+`0xFFFFFFFF`; check value `0xE3069283`). Sequences start at 1 and step by one
+within the file; a compacted journal starts at its last record's sequence.
 
 ## Safety model check
 

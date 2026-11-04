@@ -7,9 +7,11 @@ members = [
     "crates/consensus",
     "crates/execution",
     "crates/network",
+    "crates/node",
     "crates/pacemaker",
     "crates/safety",
     "crates/sim",
+    "crates/storage",
     "crates/testkit",
 ]
 
@@ -27,14 +29,18 @@ sagittarius-config = { path = "crates/config" }
 sagittarius-consensus = { path = "crates/consensus" }
 sagittarius-execution = { path = "crates/execution" }
 sagittarius-network = { path = "crates/network" }
+sagittarius-node = { path = "crates/node" }
 sagittarius-pacemaker = { path = "crates/pacemaker" }
 sagittarius-safety = { path = "crates/safety" }
 sagittarius-sim = { path = "crates/sim" }
+sagittarius-storage = { path = "crates/storage" }
 sagittarius-testkit = { path = "crates/testkit" }
 
 blake3 = "1.8"
 ed25519-dalek = "2.2"
 proptest = "1.7"
+# D-78: the block store engine (pure Rust, ACID); never a dependency of a core crate.
+redb = "4.4"
 # D-74: the M4 runtime; never a dependency of a core crate (CI checks).
 tokio = { version = "1.54", default-features = false }
 # D-75: Noise XX with X25519, ChaCha20-Poly1305, and BLAKE2s only (no `std`

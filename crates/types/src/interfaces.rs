@@ -111,6 +111,35 @@ pub trait BlockStore {
 
     fn finalized_at(&self, height: Height) -> Result<Option<BlockId>, Self::Error>;
 
+    /// Finalized blocks `from..=to`, ascending, or `None` unless every one is
+    /// finalized and retained (D-83). The default reads them one by one; a
+    /// durable store reads them in one anchored pass (D-80).
+    fn finalized_range(
+        &self,
+        from: Height,
+        to: Height,
+    ) -> Result<Option<Vec<ValidatedBlock>>, Self::Error> {
+        let mut out = Vec::new();
+        let mut height = from;
+        while height <= to {
+            let Some(id) = self.finalized_at(height)? else {
+                return Ok(None);
+            };
+            let Some(block) = self.get(&id)? else {
+                return Ok(None);
+            };
+            if height == Height::ZERO || block.height() != height {
+                return Ok(None);
+            }
+            out.push(block);
+            let Some(next) = height.checked_next() else {
+                break;
+            };
+            height = next;
+        }
+        Ok(Some(out))
+    }
+
     /// Drops blocks that conflict with the finalized chain, and finalized
     /// blocks and commit proofs below `retain_from`, which must not exceed the
     /// finalized tip. Returns the number of blocks removed.

@@ -5,9 +5,9 @@ use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
 use sagittarius_execution::{Body, BodyLimits, KvState, Op, Receipt};
 use sagittarius_testkit::{TestNetwork, signer};
 use sagittarius_types::{
-    ConsensusMsg, Domain, Encode, EpochNumber, Height, NewView, ParentCertificate, Payload,
-    ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest, SyncResponse,
-    TimeoutMsg, Transaction, account_id, decode_exact_with, genesis_header,
+    ConsensusMsg, Domain, Encode, EpochNumber, Height, JournalSequence, NewView, ParentCertificate,
+    Payload, ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest,
+    SyncResponse, TimeoutMsg, Transaction, account_id, decode_exact_with, genesis_header,
 };
 
 const VECTORS: &str = include_str!("vectors/v0.txt");
@@ -259,6 +259,19 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     );
     let identity = sagittarius_network::Identity::sign(&signer(1), context, &noise_key);
     emit("net_identity", &identity.to_bytes());
+
+    // Storage (D-78, D-79).
+    emit(
+        "store_manifest",
+        sagittarius_storage::dir::manifest(context).as_bytes(),
+    );
+    emit(
+        "store_journal_frame",
+        &sagittarius_storage::journal::encode_frame(
+            JournalSequence::new(7),
+            b"sagittarius journal",
+        ),
+    );
     out
 }
 

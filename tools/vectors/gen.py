@@ -75,6 +75,19 @@ def option(encoded):
     return b"\x00" if encoded is None else b"\x01" + encoded
 
 
+def crc32c(data):
+    """CRC-32C (Castagnoli), bitwise; check value 0xE3069283."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFFFFFF
+
+
+assert crc32c(b"123456789") == 0xE3069283
+
+
 def keypair(seed):
     sk = SigningKey(bytes([seed]) * 32)
     return sk, bytes(sk.verify_key)
@@ -270,6 +283,18 @@ def build():
     sk1, pk1 = keypair(1)
     emit("net_identity_statement", identity_statement)
     emit("net_identity", pk1 + sign(sk1, "network-identity", identity_statement))
+
+    # Storage (decisions D-78, D-79): the data directory manifest, and a
+    # journal frame for sequence 7 holding the bytes "sagittarius journal".
+    emit(
+        "store_manifest",
+        f"sagittarius data v0\nchain {chain_id.hex()}\nprotocol 0\n".encode(),
+    )
+    record = b"sagittarius journal"
+    header = u32(len(record)) + u64(7)
+    header += u32(crc32c(header))
+    frame = header + record
+    emit("store_journal_frame", frame + u32(crc32c(frame)))
     return out
 
 

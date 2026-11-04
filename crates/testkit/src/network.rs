@@ -21,6 +21,8 @@ pub struct TestNetwork {
     genesis: ValidatedGenesis,
     /// `signers[i]` holds the key of canonical index `i`.
     signers: Vec<Ed25519Signer>,
+    /// `key_seeds[i]` is the seed of `signers[i]`.
+    key_seeds: Vec<u8>,
 }
 
 impl TestNetwork {
@@ -49,20 +51,24 @@ impl TestNetwork {
             .limits(limits)
             .build();
         let genesis = config.validate().expect("test genesis is valid");
-        let signers = genesis
+        let key_seeds: Vec<u8> = genesis
             .validator_set()
             .validators()
             .iter()
             .map(|v| {
-                let seed = seeds
+                seeds
                     .iter()
                     .copied()
                     .find(|&s| signer(s).public_key() == *v.public_key())
-                    .expect("every validator has a test seed");
-                signer(seed)
+                    .expect("every validator has a test seed")
             })
             .collect();
-        Self { genesis, signers }
+        let signers = key_seeds.iter().map(|&s| signer(s)).collect();
+        Self {
+            genesis,
+            signers,
+            key_seeds,
+        }
     }
 
     pub fn genesis(&self) -> &ValidatedGenesis {
@@ -83,6 +89,12 @@ impl TestNetwork {
 
     pub fn is_empty(&self) -> bool {
         self.signers.is_empty()
+    }
+
+    /// A new, owned copy of validator `index`'s signing key, for a node
+    /// runtime that keeps its own.
+    pub fn owned_signer(&self, index: usize) -> Ed25519Signer {
+        signer(self.key_seeds[index])
     }
 
     pub fn signer(&self, index: usize) -> &Ed25519Signer {

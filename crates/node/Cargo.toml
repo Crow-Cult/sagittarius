@@ -1,0 +1,27 @@
+[package]
+name = "sagittarius-node"
+description = "The Sagittarius validator runtime: reducer, transport, storage, execution, and timers (M4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+sagittarius-crypto.workspace = true
+sagittarius-config.workspace = true
+sagittarius-consensus.workspace = true
+sagittarius-safety.workspace = true
+sagittarius-pacemaker.workspace = true
+sagittarius-execution.workspace = true
+sagittarius-network.workspace = true
+sagittarius-storage.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+sagittarius-testkit.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

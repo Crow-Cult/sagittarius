@@ -25,8 +25,8 @@ mod test_scheme;
 
 pub use bitmap::{BitmapError, SignerBitmap};
 pub use block::{
-    Block, BlockError, BlockHeader, BlockValidator, ParentRef, ValidatedBlock, genesis_header,
-    genesis_id,
+    AnchorError, Block, BlockError, BlockHeader, BlockValidator, ParentRef, ValidatedBlock,
+    genesis_header, genesis_id,
 };
 pub use cert::{
     CertError, CertVerifier, CertificateProof, ParentCertificate, QuorumCertificate, Timeout,

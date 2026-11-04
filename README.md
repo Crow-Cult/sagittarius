@@ -5,7 +5,7 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 (durable multi-process devnet) in progress: authenticated transport done**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 (durable multi-process devnet) in progress: authenticated transport, durable storage, and sync and recovery done**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
@@ -16,7 +16,7 @@ refused by the lock. The deterministic adversarial simulator (M3) runs that
 reducer on every node with a safety journal, block store, toy key-value
 executor, seeded clients, network faults, crashes, and Byzantine validators,
 and checks the safety invariants after every event. It is the consensus MVP,
-not a deployable blockchain: the authenticated transport (M4) exists, but there is no disk-backed node yet. Hyperliquid is a
+not a deployable blockchain: the M4 node runtime runs validators over real sockets and disks, catches up lagging nodes, and recovers from crashes, but there is no node binary or mempool yet. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 
@@ -44,6 +44,8 @@ compatibility or equivalent performance.
 | `sagittarius-sim` | Test infrastructure: deterministic simulator. Virtual-time scheduler, seeded `xoshiro256**` randomness, crashable `SimNode` clusters, fault timelines (partitions, loss, duplication, reordering, GST), bounded per-sender lanes, external event sources, BLAKE3 trace chains with divergence reports, and replayable fixtures. Scenario nodes keep a safety journal, block store, executor, and transaction queue fed by seeded clients; Byzantine validators run as Twins or with behavior programs (withhold, delay, split, replay, corrupt, impersonate, flood). Every event is checked against the safety invariants; a catalog covers the M3 scenario matrix with a derived liveness bound after GST, and failing fixtures shrink automatically. The core depends on `types` only; the `scenarios` feature runs the real reducer |
 | `sagittarius-execution` | Toy key-value executor (D-52): `Put`/`Delete` bodies on sender-scoped keys under the D-17 envelope, one receipt per entry (applied, stale, gapped, bad signature, malformed), a local state root, and a commit cursor with idempotent replay. Depends on `types` only; no I/O |
 | `sagittarius-network` | Validator transport (M4): length-framed messages with per-kind caps from genesis limits, Noise XX sessions bound to validator identities by a consensus-key signature, ordered per-peer sessions (the lower ID dials), bounded outbound queues that outlive reconnects, per-peer inbound lanes, and dial backoff with jitter. Tokio; not a core crate |
+| `sagittarius-storage` | Durable storage (M4): a locked data directory bound to its chain; the safety journal (CRC-32C frames, synced before acknowledgment, torn tails cut, corruption refused, fail-closed on any I/O error, compaction); the `BlockStore` on `redb` with one durable transaction per finality batch and blocks read back only by anchored validation to a commit proof. A test-only `faults` feature adds crash points and disks that lose, tear, and corrupt writes. Not a core crate |
+| `sagittarius-node` | The validator runtime (M4): recovery from the data directory (journal, block store, executor replay), then one reducer on a Tokio task executing its effects over the transport, journal, store, toy executor, and timers; committed ranges served by the shared server; fetches routed to connected peers, accepting only the asked peer's answer. Library now; the binary comes in E4.5 |
 | `sagittarius-testkit` | Test-only: deterministic keys, weighted networks, fixtures, in-memory mocks, golden-vector tests |
 
 ```sh

@@ -422,6 +422,55 @@ Keeping the writer half alive after a protocol error left the socket half open,
 so the peer never saw the close; the garbage-frame test caught it. The
 transport tests run on loopback and were stable across 20 repeated runs.
 
+### Durable storage (E4.2)
+
+| Property | Tests |
+| --- | --- |
+| CRC-32C matches the standard check values | `storage/crc::standard_check_values` |
+| Frame layout; every prefix or zero fill of the last frame is a torn tail; a flip in any earlier frame refuses to open | `storage/journal::frame_layout`, `torn_tails_are_cut_and_corrupt_history_is_refused` |
+| Frame and manifest bytes match the independent generator | `testkit/vectors` (`store_journal_frame`, `store_manifest`) |
+| Appends survive reopening; a torn tail on a real file is cut | `storage/tests/journal::appends_survive_reopening_and_torn_tails_are_cut` |
+| Compaction keeps the last record and its sequence | `compaction_keeps_the_last_record_and_its_sequence` |
+| Under 400 seeded power cuts, with compaction, the journal reopens with every acknowledged record and at most the one in flight | `power_cuts_never_lose_an_acknowledged_record` |
+| A failed sync or write is final; no retry acknowledges | `a_failed_sync_or_write_stops_the_journal` |
+| Bit flips never yield other records; undecodable records refuse to open | `flipped_bits_never_yield_other_records`, `records_that_do_not_decode_refuse_to_open` |
+| Anchored validation equals block-by-block validation, must link and end at its anchor, and vouches for signatures below it | `types/block::an_anchored_chain_validates_like_one_block_at_a_time`, `an_anchored_chain_must_link_and_end_at_its_anchor`, `the_anchor_vouches_for_the_certificates_below_it` |
+| The `BlockStore` contract of the mock holds across four reopenings | `storage/tests/store::the_store_keeps_the_block_store_contract_across_reopening` |
+| A data directory is locked and bound to its chain and format | `a_directory_is_locked_and_bound_to_its_chain` |
+| Seeded power cuts keep acknowledged finality; every finalized block reads back exactly | `power_cuts_keep_acknowledged_finality` |
+| Bit flips in the database are refused, stop the engine, or are harmless; never other blocks | `flipped_bits_never_yield_other_blocks` |
+| A failed sync stops the store | `a_failed_sync_stops_the_store` |
+| Killing the process at each of 64 crash points (directory, journal append and compaction, store insert and finality) loses no acknowledged vote or finality, and the restart refuses a conflicting vote in every view it voted in | `storage/tests/crash::kills_at_every_crash_point_lose_no_vote_and_allow_no_conflict` |
+
+Negative controls, each caught: an append without sync (power-cut test); a bad
+frame before the end treated as torn, and the forward scan for a good frame
+skipped (bit-flip test); the anchor check removed, and quorum unchecked when
+vouching (anchored tests); finality committed without durability (store
+power-cut test); an open that drops the last acknowledged record, and a tip
+not recovered on open (kill test). A flipped bit inside a `redb` page can make
+the engine panic, which stops the node; no flip produced different data. The
+storage tests were stable across 5 repeated runs.
+
+### Sync and recovery (E4.3)
+
+| Property | Tests |
+| --- | --- |
+| A range ends at a batch tip followed by its child and QC; `max` counts the child; nothing provable gives an empty answer | `consensus/sync::a_range_ends_at_a_batch_tip_followed_by_its_child` |
+| A range too large for the byte cap ends at an earlier tip (D-76) | `consensus/sync::a_range_shrinks_to_an_earlier_tip_under_the_byte_cap` |
+| The simulator serves through the shared function with an unchanged M3 report | CI: `all --check docs/m3-acceptance.md` |
+| Retries rotate peers; only the asked peer's answer counts, once, before the deadline | `node/fetch::retries_rotate_and_only_the_asked_peer_answers_in_time` |
+| Four nodes over loopback, each with its own data directory, commit and finalize one chain | `node/tests/sync::four_nodes_commit_one_chain_and_execute_it` |
+| A validator started four sync windows late catches up from genesis by verified committed ranges, executes to the same root, then follows consensus | `a_node_started_late_syncs_from_genesis_by_ranges` |
+| A killed validator restarts at no lower a tip, last vote, and lock than it reported, replays its executor, and rejoins | `a_killed_node_restarts_at_its_tip_and_lock` |
+| A data directory runs one node; a key outside the set is refused | `a_data_directory_runs_one_node` |
+| Sync answers from a validator nobody asked are dropped and counted; the others commit | `sync_answers_from_peers_not_asked_are_dropped` |
+
+Negative controls, each caught: answers accepted from any peer (rogue test);
+the reducer rooted at genesis instead of the store's tip (restart test);
+executor replay skipped (the start-up consistency check refuses the store);
+nothing served from storage (the late node never catches up). The node tests
+take about 15 s and passed 3 repeated runs.
+
 ## Simulator contract
 
 ```text

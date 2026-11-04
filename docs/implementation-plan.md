@@ -13,7 +13,7 @@ block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5), and the demo
 (E3.6) are in `sagittarius-sim`, and the toy executor (E3.4) in
 `sagittarius-execution`; the evidence is the [M3 acceptance report](m3-acceptance.md)
-and the [M3 coverage map](verification.md#m3-exit-gate). M4 is in progress: the authenticated transport (E4.1) is in `sagittarius-network`. Storage, sync, mempool, and the node binary are next. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+and the [M3 coverage map](verification.md#m3-exit-gate). M4 is in progress: the authenticated transport (E4.1) is in `sagittarius-network` durable storage (E4.2) in `sagittarius-storage`, and the node runtime with sync and recovery (E4.3) in `sagittarius-node`. The mempool, the node binary, and the performance baseline are next. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
