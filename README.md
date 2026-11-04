@@ -5,14 +5,18 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0, M1, and M2 complete; M3 (adversarial simulator, the consensus MVP) in progress**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 (durable multi-process devnet) next**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
 safety rules, the block tree, and the pure consensus reducer are implemented; a
 deterministic multi-node harness shows healthy commits and crash safety, and
 the TLC `nolock.cfg` counterexample is replayed through real reducers and
-refused by the lock. The adversarial simulator (M3) is not yet. Hyperliquid is a
+refused by the lock. The deterministic adversarial simulator (M3) runs that
+reducer on every node with a safety journal, block store, toy key-value
+executor, seeded clients, network faults, crashes, and Byzantine validators,
+and checks the safety invariants after every event. It is the consensus MVP,
+not a deployable blockchain: there is no real network or disk yet. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 
@@ -47,8 +51,12 @@ cargo clippy --workspace --all-targets
 python3 scripts/check_core_deps.py               # core crates free of I/O dependencies
 python3 tools/vectors/gen.py --check             # independent golden vectors; pip install -r tools/vectors/requirements.txt
 spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour for all configurations
+cargo run -p sagittarius-sim --release -- all      # the M3 demo: every scenario and saved fault trace
+cargo run -p sagittarius-sim --release -- list     # scenarios; also: run NAME [--seed N] [--save PATH],
+                                                   # replay PATH, sweep NAME --seeds N, minimize PATH
 ```
 
 CI (`.github/workflows/`) runs all of the above plus `cargo deny`; the full TLC
-set runs nightly. Further crates (`sim`, `execution`, ...)
-are added as their milestones start; see the [planning](docs/planning.md).
+set runs nightly, and CI regenerates `docs/m3-acceptance.md` and fails if the
+checked-in copy differs. Further crates (`network`, `storage`, `node`, ...) are
+added as their milestones start; see the [planning](docs/planning.md).

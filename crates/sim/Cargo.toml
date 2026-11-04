@@ -55,3 +55,12 @@ required-features = ["scenarios"]
 [[test]]
 name = "catalog"
 required-features = ["scenarios"]
+
+[[bin]]
+name = "sagittarius-sim"
+path = "src/main.rs"
+required-features = ["scenarios"]
+
+[[test]]
+name = "cli"
+required-features = ["scenarios"]

@@ -374,6 +374,29 @@ honest leaders, from the stake that is honest and up.
 | `K` matches exact counting; the bound scales with the cap | `liveness::k_matches_the_closed_cases_and_grows_as_honesty_falls`, `the_bound_scales_with_the_timer_cap` |
 | The minimizer reduces to the fault that matters and is idempotent | `minimize::shrinks_to_the_fault_that_matters`, `halving_keeps_ranges_non_empty` |
 
+### Demo and report (E3.6)
+
+| Property | Tests |
+| --- | --- |
+| The catalog passes and renders the report; rendering is a pure function of the outcomes | `sim/catalog::the_scenario_matrix_passes_and_renders_the_report` |
+| `list`, usage errors (exit 2), unknown scenarios (exit 1) | `sim/cli::list_names_every_scenario`, `bad_usage_exits_with_two` |
+| A run saved with its trace replays; a tampered trace fails; a stale report is refused | `sim/cli::a_run_saved_with_its_trace_replays_and_a_stale_report_is_refused` |
+| The checked-in report matches the code (debug and release builds give the same report) | CI: `cargo run -p sagittarius-sim --release -- all --check docs/m3-acceptance.md` |
+
+### M3 exit gate
+
+| Exit criterion (implementation plan) | Evidence |
+| --- | --- |
+| Invariant and property scenarios in this document pass | [M3 acceptance report](m3-acceptance.md): 18 of 18 asserted scenarios; `sim/catalog`; 25-seed sweeps of each |
+| Honest commits share one prefix | Checked after every event of every run (`scenarios::Monitor`, D-71) |
+| Honest execution roots match at equal committed heights | Checked after every event; `mocks::clients_drive_every_receipt_kind_and_roots_agree` |
+| Progress resumes after a modeled GST under explicit delay and scheduling assumptions | The report's *after GST* column, within the D-70 bound; D-50 network model |
+| Four equal with one faulty, seven with two faulty, unequal weights within the bound | `faulty-leader`, `seven-two-faulty`, `unequal-stake`, and the rest of the catalog |
+| Repeatable demo and saved fault traces | `cargo run -p sagittarius-sim --release -- all`; `crates/sim/regressions/` |
+
+Outside the claimed model, two Byzantine validators of four fork honest
+nodes (`beyond-the-bound`); the minimized counterexample is a saved fixture.
+
 ## Simulator contract
 
 ```text

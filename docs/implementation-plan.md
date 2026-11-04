@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: M0, M1, and M2 complete; M3 in progress. The [protocol](protocol.md) is specified and its
+Status: M0 to M3 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
@@ -9,9 +9,11 @@ complete: the logical pacemaker (E2.1), the safety rules and journal (E2.2), the
 block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 (E2.5) are in `sagittarius-pacemaker`, `sagittarius-safety`, and
 `sagittarius-consensus`; the exit gate evidence is in the
-[M2 coverage map](verification.md#m2-exit-gate). M3 is in progress: the
-simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5) are in
-`sagittarius-sim`, and the toy executor (E3.4) in `sagittarius-execution` ([M3 coverage](verification.md#m3-coverage)). M4 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+[M2 coverage map](verification.md#m2-exit-gate). M3 is complete: the
+simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5), and the demo
+(E3.6) are in `sagittarius-sim`, and the toy executor (E3.4) in
+`sagittarius-execution`; the evidence is the [M3 acceptance report](m3-acceptance.md)
+and the [M3 coverage map](verification.md#m3-exit-gate). M4 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -59,7 +61,7 @@ Exit gate: identical traces give identical effects; healthy fixtures commit;
 duplicate/reordered events cannot double-vote or double-apply; missing ancestry
 blocks acceptance; modeled crashes at every signing boundary preserve safety.
 
-## M3 — Adversarial simulator: consensus MVP
+## M3 — Adversarial simulator: consensus MVP (done)
 
 Depends on M2. Implement N-node virtual scheduling, deterministic seeds and trace
 replay, Byzantine actors, partitions, message loss/reordering/duplication,

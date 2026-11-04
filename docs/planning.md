@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-03. M0, M1, and M2 are complete; M3 is next. This document
+Status: updated 2026-11-04. M0 to M3 are complete; M4 is next. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -64,7 +64,9 @@ In order, the work that unblocks the most:
 6. ~~E3.2 network, journal, and store mocks; seeded clients.~~ Done.
 7. ~~E3.3 Byzantine actors and E3.4 toy executor.~~ Done.
 8. ~~E3.5 scenarios and assertions, including verified committed-range sync (D-60).~~ Done.
-9. E3.6 demo command and generated M3 acceptance report (D-55).
+9. ~~E3.6 demo command and generated M3 acceptance report (D-55).~~ Done: M3 complete.
+10. M4: E4.2 durable storage implementing the `BlockStore` contract with commit proofs (D-65) and
+    the safety journal, and E4.1 transport with the retransmission the simulator assumes.
 
 ---
 
@@ -358,7 +360,7 @@ Done when: the M2 exit gate in the implementation plan passes. Met; evidence in 
 
 ---
 
-## M3 — Adversarial simulator: consensus MVP
+## M3 — Adversarial simulator: consensus MVP (done)
 
 Design decisions for M3: D-48 to D-73.
 
@@ -433,11 +435,15 @@ Crate: `sagittarius-execution` (new). Depends on M1 only.
 - [x] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound (it forks).
 - Found and fixed: honest nodes split across views by a QC only some received (D-69).
 
-### E3.6 MVP demonstration (MVP-01)
+### E3.6 MVP demonstration (MVP-01) — done
 
-- [ ] Repeatable demo command and saved fault traces: `cargo run -p sagittarius-sim --release -- all` (D-55).
-- [ ] M3 acceptance report listing each scenario, its seed, and its result, generated as
-      `docs/m3-acceptance.md`.
+- [x] Repeatable demo command and saved fault traces: `cargo run -p sagittarius-sim --release -- all` (D-55).
+      Also `list`, `run NAME [--seed N] [--save PATH]`, `replay PATH`, `sweep NAME --seeds N`, and
+      `minimize PATH`; argument parsing uses `std` only.
+- [x] M3 acceptance report listing each scenario, its seed, and its result, generated as
+      [`docs/m3-acceptance.md`](m3-acceptance.md). It contains no clock or host data; CI regenerates
+      it and fails if the checked-in copy differs.
+- [x] A sweep of 25 seeds for every asserted scenario (450 runs) meets every expectation.
 
 Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deployable blockchain.
 

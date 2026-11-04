@@ -2,29 +2,37 @@
 //! the D-50 liveness bound after GST; the beyond-the-bound experiment runs
 //! and is reported.
 
-use sagittarius_sim::scenarios::{catalog::catalog, run_fixture};
+use sagittarius_sim::scenarios::run_fixture;
 
 #[test]
-fn the_scenario_matrix_passes() {
-    let mut failures = Vec::new();
-    for fixture in catalog() {
-        let name = fixture.get("name").unwrap().to_string();
-        let outcome = run_fixture(&fixture).unwrap_or_else(|e| panic!("{name}: {e}"));
-        println!(
-            "{name:<24} end {:>6} ms  gst {:>5?}  bound {:>7?}  liveness {:>6?}  heights {:?}  equivocations {}  {:?}",
-            outcome.end_ms,
-            outcome.gst,
-            outcome.bound_ms,
-            outcome.liveness_ms,
-            outcome.heights,
-            outcome.equivocations,
-            outcome.violations
-        );
-        if fixture.get("expect") == Some("pass") && !outcome.passed() {
-            failures.push((name, outcome.violations, outcome.first));
-        }
-    }
+fn the_scenario_matrix_passes_and_renders_the_report() {
+    use sagittarius_sim::scenarios::report::{Verdict, render, run_catalog, run_dir};
+    let catalog = run_catalog().unwrap();
+    let failures: Vec<_> = catalog
+        .iter()
+        .filter(|e| !e.verdict().ok())
+        .map(|e| (&e.name, &e.outcome.violations, &e.outcome.first))
+        .collect();
     assert!(failures.is_empty(), "{failures:#?}");
+    let asserted = catalog
+        .iter()
+        .filter(|e| e.verdict() == Verdict::Pass)
+        .count();
+    assert_eq!(
+        asserted,
+        catalog.len() - 1,
+        "all but the experiment are asserted"
+    );
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
+    let regressions = run_dir(&dir).unwrap();
+    let report = render(&catalog, &regressions);
+    assert!(report.contains("**Result: accepted.**"), "{report}");
+    for e in catalog.iter().chain(&regressions) {
+        assert!(report.contains(&format!("| {} |", e.name)), "{}", e.name);
+    }
+    // Rendering is a pure function of the outcomes.
+    assert_eq!(render(&catalog, &regressions), report);
 }
 
 fn forks(fixture: &sagittarius_sim::Fixture) -> bool {

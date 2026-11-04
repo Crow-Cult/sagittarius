@@ -8,6 +8,7 @@ mod clients;
 mod consensus;
 pub mod liveness;
 mod monitor;
+pub mod report;
 
 pub use byzantine::{Behavior, Env, Kind, Program, Roles, Stats, Step};
 pub use clients::{ClientConfig, Clients, TxKind, client_signer};
@@ -34,6 +35,8 @@ pub struct Outcome {
     /// was back, if that happened.
     pub gst: Option<u64>,
     pub heights: Vec<usize>,
+    /// The lowest ledger height among honest nodes.
+    pub honest_height: usize,
     pub violations: Vec<Violation>,
     /// Conflicting statements Byzantine validators signed (evidence only).
     pub equivocations: usize,
@@ -422,6 +425,7 @@ impl Run {
             end_ms: cluster.now(),
             gst,
             heights,
+            honest_height: shortest.map_or(0, |n| n.ledger.len()),
             equivocations: equivocations(&cluster).len(),
             violations,
             trace: cluster.trace().head_hex(),

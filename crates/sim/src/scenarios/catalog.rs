@@ -174,3 +174,43 @@ pub fn catalog() -> Vec<Fixture> {
 pub fn find(name: &str) -> Option<Fixture> {
     catalog().into_iter().find(|f| f.get("name") == Some(name))
 }
+
+/// One line on what a catalog scenario exercises, for reports.
+pub fn about(name: &str) -> &'static str {
+    match name {
+        "healthy" => "Four equal validators, no faults.",
+        "healthy-seven" => "Seven equal validators, no faults.",
+        "unequal-stake" => "Stakes 1, 2, 3, 4; the power-3 validator is silent (3B < W).",
+        "faulty-leader" => "One silent validator of four: its views time out.",
+        "seven-two-faulty" => {
+            "Seven validators, two Byzantine: one silent, one twinned, forging and replaying."
+        }
+        "delayed-qc" => "A Byzantine node holds QC-carrying messages back 15Δ (late QC reveal).",
+        "isolated-minority" => "One node cut off for 3 s, then GST.",
+        "no-quorum-split" => "A 2 | 2 split for 2 s: no quorum anywhere, then GST.",
+        "partition-healing" => "Three successive partitions, then GST.",
+        "repeated-view-changes" => "40% loss for 3 s: views keep timing out, then GST.",
+        "lagging-recovery" => {
+            "The low-stake node is down 7.7 s, falls over 128 blocks behind, and catches up by range sync."
+        }
+        "crash-boundaries" => "Every node crashes once, for 400 ms down to 1 ms.",
+        "competing-forks" => {
+            "A twinned validator moved between partitions builds competing branches."
+        }
+        "duplicate-traffic" => {
+            "Half of all messages duplicated, and one node replays old messages."
+        }
+        "payload-withholding" => {
+            "A Byzantine leader shows proposals to one node and withholds votes."
+        }
+        "lock-split" => {
+            "Two-phase livelessness: a Byzantine leader shows its QC to one node only (needs D-69)."
+        }
+        "twins-livelessness" => "The same attack with Twins showing proposals to different nodes.",
+        "resource-flood" => "One node sends everything 200 times into 64-message lanes.",
+        "beyond-the-bound" => {
+            "Experiment: two Byzantine validators of four (3B >= W). Expected to fork."
+        }
+        _ => "",
+    }
+}
