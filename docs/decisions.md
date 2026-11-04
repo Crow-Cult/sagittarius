@@ -1,11 +1,11 @@
 # Decisions and open questions
 
 Status: updated 2026-11-03. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-47 were selected by the user
+on-chain order-book core later. Decisions D-08 to D-55 were selected by the user
 (D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02; D-36 to D-39, the
 safety-journal choices from E2.2, D-40 to D-43, the block-tree choices from
-E2.3, and D-44 to D-47, the reducer choices from E2.4, on 2026-11-03); D-01 to
-D-07 are working scope directions.
+E2.3, D-44 to D-47, the reducer choices from E2.4, and D-48 to D-55, the M3
+simulator choices, on 2026-11-03); D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -63,6 +63,20 @@ D-07 are working scope directions.
 | D-45 | The next leader collects votes only for views from the current one to `current + 2`, counts one vote per voter per view, and forms the QC once per view with `CertVerifier::assemble_qc` (no second verification) | Vote memory is bounded by three views of the validator set; a slightly lagging leader still forms the QC. |
 | D-46 | C1 runs on every block that becomes both stored and certified, so a commit waits for missing ancestors and fires when they arrive. Finality batches are persisted strictly in order (a later acknowledgment waits), `ApplyCommitted` follows only the batch's `FinalityPersisted`, and the tree is pruned after each batch, keeping `max_sync_blocks` committed blocks plus the locked and `high_qc` blocks. `FinalityRecord` holds the blocks and both certificates of the two-chain rule | Finality is never applied out of order or twice; a node keeps enough history to answer sync requests for one window. |
 | D-47 | On restart the state is rebuilt from the recovered safety journal and the finality tip (the tree is rooted at the committed tip); the locked QC seeds `high_qc` and its block is fetched; a resumed vote or timeout signature is released; a resumed proposal is dropped because its block is not retained | A crash at any signing boundary loses at most one proposal (liveness); votes and timeouts are not lost. |
+| D-48 | Simulator layout: `sagittarius-sim`'s scheduler, network, faults, trace, and assertions are generic over a small `SimNode` trait that depends only on `types` (honoring "M1 only"); a `scenarios` module, behind a dependency on `consensus` and `execution`, implements it for the real reducer | The generic core is reusable for M4 nodes and the M5 executor; only the adapter knows the reducer's API. |
+| D-49 | Byzantine validators: equivocation by Twins (two honest reducers sharing one key); withholding, delay, late QC reveal, replay, and malformed data by programmable filters on a real reducer's outgoing effects. A Byzantine node signs only with its own key | Faults are real protocol code plus targeted deviations, as in the Twins method, rather than bespoke scripts; forgery of honest signatures is impossible by construction. |
+| D-50 | Network and liveness: before GST, arbitrary loss, delay, duplication, reordering, and partitions; after GST, delay uniform in `[1, δ]` with `δ ≤ Δ` and no loss. Every honest node must commit a new block within a bound derived from the protocol's liveness argument: timer convergence plus `K` view durations, with `K` sized so that the chance of no three consecutive honest leaders in `K` views is below 10⁻⁹ for the scenario's stake | The liveness test checks the protocol's argument rather than an arbitrary deadline; each scenario reports its bound and the measured time. |
+| D-51 | Traces: a fixture is a scenario spec plus a seed. Every event extends a BLAKE3 digest chain over (time, node, input, effects), and replay compares chains to find the first divergent event. Minimized failing cases are kept as small text fixtures in `crates/sim/regressions/` | Fixtures are tiny and need no serialization framework; a behavior change after a code edit is pinpointed to one event. Fixtures depend on the scenario generator staying stable. |
+| D-52 | Toy executor: a transaction body is a canonical list of `Put(key, value)` and `Delete(key)` operations on keys scoped to the sender's account. State is an ordered map; the state root is BLAKE3 over the canonical encoding of the applied height, block ID, sorted entries, and nonces. Receipts: applied, stale nonce, gapped nonce, bad signature, malformed | Deterministic and easy to cross-check; O(state) hashing per block is fine for the MVP and is replaced with the M5 state-root decision. |
+| D-53 | Workload: seeded clients sign toy transactions (mostly valid, plus a share of stale, gapped, and invalid ones) and submit them to random nodes' FIFO queues, which `RequestBatch` reaps up to the limits. Cross-node duplicates are allowed and rejected by execution | Exercises the D-17 receipts and duplicate handling without pulling the M4 mempool forward. |
+| D-54 | Test speed: third-party crates are built optimized in the dev profile (`[profile.dev.package."*"] opt-level = 3`); workspace crates stay unoptimized with debug assertions | Real Ed25519 stays in every test and scenario at a fraction of the cost; dependency builds take longer once and are cached. |
+| D-55 | Demonstration: a `sagittarius-sim` binary runs one or all scenarios (`--seed`), and writes `docs/m3-acceptance.md` with each scenario's configuration, seed, liveness bound, measured progress, commits, and result. Saved fault traces are the regression fixtures. Argument parsing uses `std` only | The demo is one repeatable command and the report is generated, so it cannot drift from the code. |
+
+## Proposed during M3 (pending review)
+
+| ID | Proposal | Consequence |
+| --- | --- | --- |
+| D-56 | Simulator randomness comes from an in-house seeded generator (SplitMix64 seeding xoshiro256\*\*), not an external RNG crate | A seed replays the same schedule on every platform and toolchain, and the sim adds no dependency whose stream could change on upgrade. |
 
 ## Unresolved choices
 

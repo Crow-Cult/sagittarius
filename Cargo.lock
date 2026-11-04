@@ -562,6 +562,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sagittarius-sim"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "proptest",
+ "sagittarius-consensus",
+ "sagittarius-crypto",
+ "sagittarius-pacemaker",
+ "sagittarius-safety",
+ "sagittarius-testkit",
+ "sagittarius-types",
+]
+
+[[package]]
 name = "sagittarius-testkit"
 version = "0.1.0"
 dependencies = [

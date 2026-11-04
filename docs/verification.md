@@ -225,6 +225,27 @@ signers each fail their H1 trace.
 | Modeled crashes at every signing boundary preserve safety | `consensus/reducer::a_crash_at_every_signing_boundary_stays_safe_and_recovers`; `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict`, `every_boundary_of_a_proposal_survives_a_crash_without_equivocation`; `safety/crash_model` |
 | Protocol traces (E2.5) | `consensus/traces`, including the TLC `nolock.cfg` replay |
 
+## M3 coverage
+
+### Simulator core (E3.1)
+
+`sagittarius-sim` implements the scheduler, randomness, and trace parts of the
+simulator contract below. Network faults, Byzantine actors, and the executor
+arrive with E3.2 to E3.4.
+
+| Property | Tests |
+| --- | --- |
+| Events run in `(virtual_time, insertion_sequence)` order; nothing is scheduled in the past | `scheduler::orders_by_time_then_insertion`, `never_schedules_into_the_past_and_stops_at_the_horizon`; `core::messages_arrive_in_time_order_and_cancelled_timers_never_fire` |
+| Randomness is the reference `xoshiro256**`/`SplitMix64` stream (D-56) | `rng::matches_the_reference_implementation` (vectors from the C reference), `bounded_draws_stay_in_range_and_cover_it`, `forks_are_independent_and_reproducible` |
+| Same seed, same trace; a difference is located to its first event (D-51) | `trace::equal_inputs_give_equal_chains_and_any_change_is_located`, `length_prefixes_keep_fields_apart`; `core::the_same_seed_replays_the_same_trace_and_another_seed_diverges`; `consensus::a_changed_schedule_is_located_to_its_first_event` |
+| A crash drops volatile state and pending timers; messages to a down node are lost | `core::a_crash_drops_volatile_state_and_pending_local_events`; `consensus::a_node_crashed_and_restarted_rejoins_without_violations` |
+| Event budget and lossy or duplicating networks | `core::the_event_budget_stops_a_run`, `networks_that_lose_or_duplicate_are_honored` |
+| The real reducer commits on a healthy weighted cluster with no fork or double-sign | `consensus::a_healthy_cluster_commits_and_replays_exactly` |
+| Fixtures replay to their expectation and pinned trace head | `fixture::round_trips_and_rejects_malformed_text`; `consensus::regression_fixtures_replay` (`regressions/*.fixture`) |
+
+CI also builds the core with `--no-default-features`, which proves it compiles
+without the consensus crates (D-48).
+
 ## Simulator contract
 
 ```text

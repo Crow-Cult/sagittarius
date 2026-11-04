@@ -60,9 +60,9 @@ In order, the work that unblocks the most:
 2. ~~E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.~~ Done.
 3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
 4. ~~E2.3 block tree, E2.4 reducer, and E2.5 protocol traces.~~ Done: M2 complete.
-5. E3.1 virtual scheduler and E3.2 network, journal, and store mocks: grow the deterministic
-   cluster in `crates/consensus/tests/harness` into the `sagittarius-sim` crate.
-6. E3.4 toy executor, which needs only M1, in parallel.
+5. ~~E3.1 virtual scheduler.~~ Done: `sagittarius-sim`.
+6. E3.2 network, journal, and store mocks; seeded clients (D-53).
+7. E3.4 toy executor, which needs only M1, in parallel.
 
 ---
 
@@ -358,22 +358,32 @@ Done when: the M2 exit gate in the implementation plan passes. Met; evidence in 
 
 ## M3 — Adversarial simulator: consensus MVP
 
-### E3.1 Virtual scheduler (SIM-01)
+Design decisions for M3: D-48 to D-55 (selected), D-56 (pending review).
 
-Crate: `sagittarius-sim` (new). Depends on M1 only.
+### E3.1 Virtual scheduler (SIM-01) — done
 
-- [ ] Event queue keyed by `(virtual_time, insertion_sequence)`.
-- [ ] Seeded schedule generator outside consensus; event budget.
-- [ ] Trace recording (seed, events, state and effect digests) and exact replay.
-- [ ] Minimized failing traces saved as regression fixtures.
+Crate: `sagittarius-sim` (new). The generic core depends on M1 only (a `SimNode`
+trait over `types`); the `scenarios` module adapts the M2 reducer (D-48).
+
+- [x] Event queue keyed by `(virtual_time, insertion_sequence)`.
+- [x] Seeded schedule generator outside consensus; event budget (in-house PRNG, D-56).
+- [x] Trace recording (seed, events, state and effect digests) and exact replay: a BLAKE3
+      digest chain per event; replay reports the first divergent event (D-51).
+- [x] Regression fixtures in `crates/sim/regressions/`, replayed by `cargo test` with a pinned trace head.
+- Minimizing failing traces moves to E3.5: it shrinks fault programs, which arrive with E3.2 and E3.3.
+- [x] Optimized third-party crates in the dev profile (D-54): the workspace suite runs about 46× faster.
 
 ### E3.2 Network, journal, and store mocks
 
-- [ ] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ.
+- [ ] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ
+      (after GST: delay in `[1, δ]`, `δ ≤ Δ`, no loss; D-50).
+- [ ] Seeded clients and per-node transaction queues feeding `RequestBatch` (D-53).
 - [ ] Crashable journal and block store wired into node restarts.
 - [ ] Bounded queues with explicit overflow behavior.
 
 ### E3.3 Byzantine actors
+
+Twins for equivocation, effect filters on real reducers for everything else (D-49).
 
 - [ ] Equivocating proposer; split proposals to different peers.
 - [ ] Withholding votes, QCs, and payloads; revealing a QC late (the leader-wait attack).
@@ -385,6 +395,7 @@ Crate: `sagittarius-sim` (new). Depends on M1 only.
 Crate: `sagittarius-execution` (new). Depends on M1 only.
 
 - [ ] Key-value state applying the D-17 transaction envelope; stale and gapped nonces rejected with receipts.
+      Body: canonical `Put`/`Delete` operations on sender-scoped keys (D-52).
 - [ ] Local state root and receipts (not certified, D-19).
 - [ ] Commit cursor: idempotent replay; a different block at an applied height is fatal.
 
@@ -393,13 +404,16 @@ Crate: `sagittarius-execution` (new). Depends on M1 only.
 - [ ] Per-event assertions: prefix-compatible commits, one authorized block per honest slot, equal roots at equal heights, cursors never regress.
 - [ ] Scenarios from the verification strategy: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods.
 - [ ] The Twins two-phase livelessness schedule; the leader wait must defeat it.
-- [ ] Liveness: progress within the derived bound after GST.
+- [ ] Minimize failing traces (shrink the fault program and schedule) before saving them as fixtures.
+- [ ] Liveness: progress within the derived bound after GST (D-50: timer convergence plus `K`
+      view durations, `K` from the stake distribution).
 - [ ] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound.
 
 ### E3.6 MVP demonstration (MVP-01)
 
-- [ ] Repeatable demo command and saved fault traces.
-- [ ] M3 acceptance report listing each scenario, its seed, and its result.
+- [ ] Repeatable demo command and saved fault traces: `cargo run -p sagittarius-sim --release -- all` (D-55).
+- [ ] M3 acceptance report listing each scenario, its seed, and its result, generated as
+      `docs/m3-acceptance.md`.
 
 Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deployable blockchain.
 

@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: M0, M1, and M2 complete. The [protocol](protocol.md) is specified and its
+Status: M0, M1, and M2 complete; M3 in progress. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
@@ -9,7 +9,9 @@ complete: the logical pacemaker (E2.1), the safety rules and journal (E2.2), the
 block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 (E2.5) are in `sagittarius-pacemaker`, `sagittarius-safety`, and
 `sagittarius-consensus`; the exit gate evidence is in the
-[M2 coverage map](verification.md#m2-exit-gate). M3 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+[M2 coverage map](verification.md#m2-exit-gate). M3 is in progress: the
+simulator core and trace replay (E3.1) are in `sagittarius-sim`
+([M3 coverage](verification.md#m3-coverage)). M4 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 

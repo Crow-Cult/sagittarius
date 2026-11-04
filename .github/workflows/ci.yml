@@ -27,6 +27,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # D-48: the simulator core builds without the consensus crates.
+      - run: cargo clippy -p sagittarius-sim --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test -p sagittarius-sim --no-default-features --locked
 
   dependencies:
     name: dependency policy
