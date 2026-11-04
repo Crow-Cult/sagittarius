@@ -37,3 +37,7 @@ workspace = true
 [[test]]
 name = "consensus"
 required-features = ["scenarios"]
+
+[[test]]
+name = "mocks"
+required-features = ["scenarios"]

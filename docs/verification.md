@@ -246,6 +246,26 @@ arrive with E3.2 to E3.4.
 CI also builds the core with `--no-default-features`, which proves it compiles
 without the consensus crates (D-48).
 
+### Network, journal, and store mocks (E3.2)
+
+| Property | Tests |
+| --- | --- |
+| Phases parse, print, and validate; unlisted nodes form one partition group; GST is the end of the last phase (D-59) | `network::phases_round_trip_through_text`, `partitions_group_the_unlisted_nodes_together`, `gst_is_the_end_of_the_last_phase`, `routes_follow_the_active_phase` |
+| Partitions block traffic; loss, duplication, and reordering happen before GST; after GST each message arrives once within δ (D-50) | `core::a_partition_blocks_traffic_until_it_heals_and_then_delta_holds` |
+| A flood fills only the flooder's lane; an honest overflow after GST is a violation (D-58) | `core::a_flood_fills_only_the_flooders_lane`; `mocks::an_overflow_after_gst_is_a_violation` |
+| Full transaction queues reject and count per client; FIFO reaping within limits | `queue::rejects_when_full_and_reaps_in_order_within_limits`; `mocks::a_full_queue_rejects_submissions_and_counts_them_per_client` |
+| External events reach only running nodes | `core::external_events_reach_only_running_nodes` |
+| Clients produce valid, stale, gapped, and invalid transactions in the configured shares; committed entries decode, appear once, and include both signature outcomes (D-53) | `mocks::client_kinds_follow_the_configured_shares`, `client_transactions_are_committed_once_in_one_order` |
+| A split with no quorum commits nothing; progress resumes after GST; an isolated minority catches up | `mocks::a_split_without_quorum_stalls_and_progress_resumes_after_gst`, `an_isolated_minority_catches_up_after_the_partition_heals` |
+| Journal faults before and after the write stop signing until restart, with no double-signing (D-57) | `mocks::journal_faults_stop_signing_until_restart_and_never_double_sign` |
+| A crash at each of 60 consecutive milliseconds around commits keeps store and ledger consistent; finalized blocks the ledger missed are replayed (D-57) | `mocks::crashes_at_every_finality_boundary_keep_store_and_ledger_consistent` |
+| Fault timelines with clients replay exactly; fixtures report GST and refuse δ above Δ | `mocks::fault_timelines_replay_exactly`, `network_fixtures_report_gst_and_reject_a_delta_above_the_genesis_bound`; `consensus::regression_fixtures_replay` (`split-heals-with-clients.fixture`) |
+
+Negative controls: removing the lane bound fails the flood test; ignoring
+partitions fails the routing test; skipping the store replay fails the crash
+sweep; acknowledging finality without writing the store fails the
+crash-and-restart test.
+
 ## Simulator contract
 
 ```text

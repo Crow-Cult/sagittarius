@@ -1,11 +1,12 @@
 # Decisions and open questions
 
-Status: updated 2026-11-03. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-55 were selected by the user
+Status: updated 2026-11-04. User direction establishes consensus first and an
+on-chain order-book core later. Decisions D-08 to D-60 were selected by the user
 (D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02; D-36 to D-39, the
 safety-journal choices from E2.2, D-40 to D-43, the block-tree choices from
 E2.3, D-44 to D-47, the reducer choices from E2.4, and D-48 to D-55, the M3
-simulator choices, on 2026-11-03); D-01 to D-07 are working scope directions.
+simulator choices, on 2026-11-03; D-56 to D-60, the RNG, the E3.2 mock
+choices, and lagging catch-up, on 2026-11-04); D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -71,12 +72,11 @@ simulator choices, on 2026-11-03); D-01 to D-07 are working scope directions.
 | D-53 | Workload: seeded clients sign toy transactions (mostly valid, plus a share of stale, gapped, and invalid ones) and submit them to random nodes' FIFO queues, which `RequestBatch` reaps up to the limits. Cross-node duplicates are allowed and rejected by execution | Exercises the D-17 receipts and duplicate handling without pulling the M4 mempool forward. |
 | D-54 | Test speed: third-party crates are built optimized in the dev profile (`[profile.dev.package."*"] opt-level = 3`); workspace crates stay unoptimized with debug assertions | Real Ed25519 stays in every test and scenario at a fraction of the cost; dependency builds take longer once and are cached. |
 | D-55 | Demonstration: a `sagittarius-sim` binary runs one or all scenarios (`--seed`), and writes `docs/m3-acceptance.md` with each scenario's configuration, seed, liveness bound, measured progress, commits, and result. Saved fault traces are the regression fixtures. Argument parsing uses `std` only | The demo is one repeatable command and the report is generated, so it cannot drift from the code. |
-
-## Proposed during M3 (pending review)
-
-| ID | Proposal | Consequence |
-| --- | --- | --- |
 | D-56 | Simulator randomness comes from an in-house seeded generator (SplitMix64 seeding xoshiro256\*\*), not an external RNG crate | A seed replays the same schedule on every platform and toolchain, and the sim adds no dependency whose stream could change on upgrade. |
+| D-57 | Crash model: fail-stop at durable boundaries. Acknowledged journal and store writes survive a crash; in-flight ones are lost. One-shot faults strike before or after a durable write. The block store keeps the finalized chain atomically; a restart re-roots the tree at the store's finalized tip and syncs the rest. Torn and corrupt records are M4 storage work (E4.2) | Matches the persist-then-sign assumption; crashes land between any two runtime steps without modelling disks that lie. |
+| D-58 | Bounded queues: each receiver keeps a bounded in-flight lane per sender; overflow drops the newest message and counts it. Transaction queues reject a submit when full; rejections are counted per client and reported. A liveness check after GST requires no honest drops | A flooder fills only its own lane, so honest traffic is never starved; overflow is explicit and reported. |
+| D-59 | Fault programs: a declarative timeline of network phases (`from..to` with partition groups, loss, duplication, and delay range), stored as fixture lines; GST is the start of the final, loss-free phase with delay in `[1, δ]` | Fault programs replay from fixtures, read clearly in reports, and E3.5 can shrink them by dropping or shortening phases. |
+| D-60 | Lagging catch-up in M3: when a node sees certificates beyond its committed tip and the missing blocks lie outside the peers' sync window, it requests committed ranges. Peers serve them from the block store with the C1 commit proof (the tip's QC and its child's QC in the next view). The reducer verifies the proof, checks that the chain extends its finalized tip, and re-roots the tree. This pulls the core of E4.3 into M3; transport and retries stay in M4 | A node any distance behind can rejoin, and the simulator proves the sync path deterministically before networking exists. |
 
 ## Unresolved choices
 

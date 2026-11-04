@@ -2,7 +2,8 @@
 //! the event budget, determinism, and divergence reports.
 
 use sagittarius_sim::{
-    Cluster, Ctx, FixedDelay, Network, NodeEvent, NodeIndex, Rng, SimNode, Stop, TimerHandle,
+    Cluster, Ctx, FixedDelay, Network, NodeEvent, NodeIndex, Rng, SimNode, Source, Stop, Timeline,
+    TimerHandle,
 };
 
 /// Gossips a counter: on each message it records the value, and every
@@ -174,4 +175,207 @@ fn networks_that_lose_or_duplicate_are_honored() {
     let received: usize = c.nodes().map(|n| n.seen.len()).sum();
     let sent: u64 = c.nodes().skip(1).map(|n| n.ticks).sum();
     assert!(received as u64 > sent, "duplicates arrive");
+}
+
+/// Sends numbered messages on command; records what arrives.
+#[derive(Default)]
+struct Burst {
+    received: Vec<(u64, NodeIndex, u64)>,
+    next: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cmd {
+    /// Send `count` numbered messages to `to`, `every` ms apart (0 = at once).
+    Send {
+        to: NodeIndex,
+        count: u64,
+        every: u64,
+    },
+}
+
+impl SimNode for Burst {
+    type Msg = u64;
+    type Local = Cmd;
+
+    fn handle(&mut self, ctx: &mut Ctx<'_, u64, Cmd>, event: NodeEvent<u64, Cmd>) {
+        match event {
+            NodeEvent::Message { from, msg } => self.received.push((ctx.now(), from, msg)),
+            NodeEvent::Local(Cmd::Send { to, count, every }) => {
+                if every == 0 {
+                    for _ in 0..count {
+                        ctx.send(to, self.next);
+                        self.next += 1;
+                    }
+                } else if count > 0 {
+                    ctx.send(to, self.next);
+                    self.next += 1;
+                    ctx.schedule(
+                        every,
+                        Cmd::Send {
+                            to,
+                            count: count - 1,
+                            every,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn crash(&mut self) {}
+
+    fn start(&mut self, _: &mut Ctx<'_, u64, Cmd>) {}
+}
+
+/// A scripted source: fixed `(delay, node, command)` steps.
+struct Script(std::vec::IntoIter<(u64, NodeIndex, Cmd)>);
+
+impl Source<Cmd> for Script {
+    fn next(&mut self, _: u64, _: &mut Rng) -> Option<(u64, NodeIndex, Cmd)> {
+        self.0.next()
+    }
+}
+
+fn bursts<Net: Network<u64>>(
+    n: usize,
+    network: Net,
+    steps: Vec<(u64, NodeIndex, Cmd)>,
+) -> Cluster<Burst, Net> {
+    let nodes = (0..n).map(|_| Burst::default()).collect();
+    let mut c = Cluster::new(nodes, network, 11).with_source(Script(steps.into_iter()));
+    for i in 0..n {
+        c.start(i);
+    }
+    c
+}
+
+#[test]
+fn a_flood_fills_only_the_flooders_lane() {
+    let steps = vec![
+        (
+            0,
+            0,
+            Cmd::Send {
+                to: 2,
+                count: 10_000,
+                every: 0,
+            },
+        ),
+        (
+            0,
+            1,
+            Cmd::Send {
+                to: 2,
+                count: 50,
+                every: 2,
+            },
+        ),
+    ];
+    let mut c = bursts(3, FixedDelay(20), steps).with_lane_capacity(16);
+    c.run_until(1_000);
+    let from = |sender| c.node(2).received.iter().filter(|r| r.1 == sender).count();
+    assert_eq!(from(0), 16, "the flooder's lane holds 16");
+    // At one message per 2 ms with 20 ms delay, the honest lane holds at most 10.
+    assert_eq!(from(1), 50, "honest traffic is untouched");
+    assert_eq!(c.overflow(0).count, 10_000 - 16);
+    assert_eq!(c.overflow(0).last, Some(0));
+    assert_eq!(c.overflow(1).count, 0);
+    assert_eq!(c.net_stats().overflowed, 10_000 - 16);
+    assert_eq!(c.in_flight(0, 2), 0);
+}
+
+#[test]
+fn external_events_reach_only_running_nodes() {
+    let steps = vec![
+        (
+            5,
+            0,
+            Cmd::Send {
+                to: 1,
+                count: 1,
+                every: 0,
+            },
+        ),
+        (
+            5,
+            2,
+            Cmd::Send {
+                to: 1,
+                count: 1,
+                every: 0,
+            },
+        ),
+        (
+            5,
+            0,
+            Cmd::Send {
+                to: 1,
+                count: 1,
+                every: 0,
+            },
+        ),
+    ];
+    let mut c = bursts(3, FixedDelay(1), steps);
+    c.crash(2);
+    assert_eq!(c.run_until(100), Stop::Quiet);
+    // Steps run 5 ms apart (each delay counts from the previous step).
+    let times: Vec<u64> = c.node(1).received.iter().map(|r| r.0).collect();
+    assert_eq!(times, [6, 16]);
+    assert_eq!(c.dropped(), 1, "the command for the down node is dropped");
+}
+
+#[test]
+fn a_partition_blocks_traffic_until_it_heals_and_then_delta_holds() {
+    let timeline = Timeline::synchronous(8)
+        .then("0..300 partition=0|1,2".parse().unwrap())
+        .then("300..500 loss=500 dup=300 delay=1..200".parse().unwrap());
+    assert_eq!(timeline.gst(), Some(500));
+    let steps = vec![
+        (
+            0,
+            0,
+            Cmd::Send {
+                to: 1,
+                count: 100,
+                every: 10,
+            },
+        ),
+        (
+            0,
+            2,
+            Cmd::Send {
+                to: 1,
+                count: 100,
+                every: 10,
+            },
+        ),
+    ];
+    let mut c = bursts(3, timeline, steps);
+    c.run_until(2_000);
+    let got = &c.node(1).received;
+    // Nothing from the isolated node while it is cut off.
+    assert!(
+        got.iter()
+            .all(|&(t, from, seq)| from != 0 || seq >= 30 || t >= 300)
+    );
+    assert!(!got.iter().any(|&(_, from, seq)| from == 0 && seq < 30));
+    // The other side talks throughout.
+    assert!(got.iter().filter(|r| r.1 == 2 && r.0 < 300).count() >= 29);
+    // Before GST: losses, duplicates, and reordering all happen.
+    let stats = c.net_stats();
+    assert!(stats.lost > 30 && stats.duplicated > 0, "{stats:?}");
+    let from2: Vec<u64> = got.iter().filter(|r| r.1 == 2).map(|r| r.2).collect();
+    assert!(from2.windows(2).any(|w| w[0] > w[1]), "reordered");
+    // After GST every message sent arrives once, within delta.
+    let late: Vec<_> = got.iter().filter(|r| r.2 >= 50).collect();
+    assert_eq!(late.iter().filter(|r| r.1 == 0).count(), 50);
+    assert_eq!(late.iter().filter(|r| r.1 == 2).count(), 50);
+    for &&(t, _, seq) in &late {
+        let sent = seq * 10;
+        assert!(
+            t > sent && t <= sent + 8,
+            "seq {seq} sent {sent} arrived {t}"
+        );
+    }
 }

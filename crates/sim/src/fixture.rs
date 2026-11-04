@@ -72,6 +72,17 @@ impl Fixture {
         })
     }
 
+    /// Entries whose key starts with `prefix`, in key order.
+    pub fn entries_with_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        self.entries
+            .range(prefix.to_string()..)
+            .take_while(move |(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     pub fn scenario(&self) -> Result<&str, FixtureError> {
         self.require("scenario")
     }
@@ -162,6 +173,13 @@ mod tests {
         assert_eq!(parsed, f);
         assert_eq!(parsed.seed(), Ok(42));
         assert_eq!(parsed.scenario(), Ok("healthy"));
+
+        let mut p = Fixture::new("x", 1);
+        for key in ["phase.1", "phase.0", "phases", "phase", "pha"] {
+            p.set(key, key);
+        }
+        let keys: Vec<_> = p.entries_with_prefix("phase.").map(|(k, _)| k).collect();
+        assert_eq!(keys, ["phase.0", "phase.1"]);
 
         assert_eq!(
             Fixture::parse_text("seed = 1\nno equals sign"),

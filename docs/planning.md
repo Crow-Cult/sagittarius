@@ -61,8 +61,8 @@ In order, the work that unblocks the most:
 3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
 4. ~~E2.3 block tree, E2.4 reducer, and E2.5 protocol traces.~~ Done: M2 complete.
 5. ~~E3.1 virtual scheduler.~~ Done: `sagittarius-sim`.
-6. E3.2 network, journal, and store mocks; seeded clients (D-53).
-7. E3.4 toy executor, which needs only M1, in parallel.
+6. ~~E3.2 network, journal, and store mocks; seeded clients.~~ Done.
+7. E3.3 Byzantine actors, and E3.4 toy executor (which needs only M1) in parallel.
 
 ---
 
@@ -358,7 +358,7 @@ Done when: the M2 exit gate in the implementation plan passes. Met; evidence in 
 
 ## M3 — Adversarial simulator: consensus MVP
 
-Design decisions for M3: D-48 to D-55 (selected), D-56 (pending review).
+Design decisions for M3: D-48 to D-60.
 
 ### E3.1 Virtual scheduler (SIM-01) — done
 
@@ -373,13 +373,22 @@ trait over `types`); the `scenarios` module adapts the M2 reducer (D-48).
 - Minimizing failing traces moves to E3.5: it shrinks fault programs, which arrive with E3.2 and E3.3.
 - [x] Optimized third-party crates in the dev profile (D-54): the workspace suite runs about 46× faster.
 
-### E3.2 Network, journal, and store mocks
+### E3.2 Network, journal, and store mocks — done
 
-- [ ] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ
-      (after GST: delay in `[1, δ]`, `δ ≤ Δ`, no loss; D-50).
-- [ ] Seeded clients and per-node transaction queues feeding `RequestBatch` (D-53).
-- [ ] Crashable journal and block store wired into node restarts.
-- [ ] Bounded queues with explicit overflow behavior.
+- [x] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ
+      (after GST: delay in `[1, δ]`, `δ ≤ Δ`, no loss; D-50). Fault programs are phase timelines in
+      fixtures (D-59).
+- [x] Seeded clients and per-node transaction queues feeding `RequestBatch` (D-53). The transaction
+      body is a placeholder until E3.4 defines the D-52 `Put`/`Delete` encoding.
+- [x] Crashable journal and block store wired into node restarts (D-57).
+- [x] Bounded queues with explicit overflow behavior: per-sender lanes and full-queue rejection (D-58).
+
+Finding for E3.5: a node that falls more than `max_sync_blocks` (64) finalized blocks behind
+never catches up. The reducer fetches only ancestors, and peers prune their trees to that
+window, so the node keeps a vote out of every quorum. The reducer can serve `SyncKind::Committed`
+but never requests it. Catch-up from the store is planned for E4.3; the "lagging recovery"
+scenario needs either that pulled into M3 or a lag bound below the window. Resolved by D-60:
+verified committed-range sync moves into M3 (E3.5 below).
 
 ### E3.3 Byzantine actors
 
@@ -405,6 +414,9 @@ Crate: `sagittarius-execution` (new). Depends on M1 only.
 - [ ] Scenarios from the verification strategy: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods.
 - [ ] The Twins two-phase livelessness schedule; the leader wait must defeat it.
 - [ ] Minimize failing traces (shrink the fault program and schedule) before saving them as fixtures.
+- [ ] Verified committed-range sync (D-60): request committed ranges beyond the sync window, serve
+      them from the block store with the C1 commit proof, verify and re-root; the lagging-recovery
+      scenario puts a node hundreds of blocks behind.
 - [ ] Liveness: progress within the derived bound after GST (D-50: timer convergence plus `K`
       view durations, `K` from the stake distribution).
 - [ ] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound.

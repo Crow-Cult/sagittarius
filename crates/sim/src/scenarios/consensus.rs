@@ -1,23 +1,36 @@
 //! One validator: the M2 reducer plus a deterministic runtime (journal,
-//! signer, finality store, payload source). Each runtime step takes 1 ms of
+//! signer, block store, transaction queue). Each runtime step takes 1 ms of
 //! virtual time, so a crash can land between any two of them.
+//!
+//! Crashes are fail-stop at durable boundaries (D-57): the journal keeps
+//! acknowledged records, the block store keeps the finalized chain, and the
+//! applied ledger survives; the transaction queue and everything in flight
+//! is lost. A restart re-roots the tree at the store's finalized tip and
+//! re-applies any finalized blocks the ledger had not applied yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sagittarius_consensus::{ConsensusState, Effect, Engine, Input, TreeLimits};
+use sagittarius_consensus::{ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
 use sagittarius_pacemaker::LeaderSchedule;
 use sagittarius_safety::{Authorization, DurableIntent, SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_testkit::TestNetwork;
-use sagittarius_testkit::mocks::MemoryJournal;
+use sagittarius_testkit::mocks::{JournalFault, MemoryBlockStore, MemoryJournal};
 use sagittarius_types::{
-    BlockId, BlockValidator, ConsensusMsg, IntentId, Payload, RequestId, Round, SafetyJournal,
-    SyncKind, SyncRequest, TimerId, ValidatedBlock, ValidatorId,
+    BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Height, IntentId, Payload,
+    ProtocolLimits, RequestId, Round, SafetyJournal, SyncKind, SyncRequest, TimerId, Timing,
+    ValidatedBlock, ValidatorId,
 };
 
 use crate::cluster::Cluster;
 use crate::network::Network;
 use crate::node::{Ctx, NodeEvent, NodeIndex, SimNode, TimerHandle};
+use crate::queue::BoundedQueue;
+
+use super::clients::TxKind;
+
+/// Transactions each node's queue holds by default (D-58).
+pub const DEFAULT_TX_QUEUE: usize = 4096;
 
 /// The genesis stake-weighted schedule (D-13), as a runtime supplies it.
 pub struct Leaders<'a>(pub &'a TestNetwork);
@@ -35,6 +48,8 @@ type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>;
 /// validator, leader schedule, and engine that nodes share.
 pub struct Setup {
     pub net: TestNetwork,
+    /// Capacity of each node's transaction queue.
+    pub tx_queue: usize,
 }
 
 /// The shared, borrowed collaborators of every node in one simulation.
@@ -42,12 +57,22 @@ pub struct Parts<'a> {
     pub net: &'a TestNetwork,
     validator: Box<Validator<'a>>,
     leaders: Box<Leaders<'a>>,
+    tx_queue: usize,
 }
 
 impl Setup {
     pub fn new(powers: &[u64]) -> Self {
         Self {
             net: TestNetwork::new(powers),
+            tx_queue: DEFAULT_TX_QUEUE,
+        }
+    }
+
+    /// Validators with `powers` and genesis `timing` (D-31 limits).
+    pub fn with_timing(powers: &[u64], timing: Timing) -> Self {
+        Self {
+            net: TestNetwork::with_params(powers, timing, ProtocolLimits::DEFAULT),
+            tx_queue: DEFAULT_TX_QUEUE,
         }
     }
 
@@ -56,6 +81,7 @@ impl Setup {
             net: &self.net,
             validator: Box::new(self.net.block_validator()),
             leaders: Box::new(Leaders(&self.net)),
+            tx_queue: self.tx_queue,
         }
     }
 }
@@ -91,6 +117,10 @@ pub enum Violation {
         kind: &'static str,
         view: u64,
     },
+    /// The block store refused a finality batch, or disagrees with the ledger.
+    BadFinality { node: usize, detail: String },
+    /// An honest sender's lane overflowed after GST (D-58).
+    Overflow { node: usize, count: u64, last: u64 },
     /// The scenario's progress target was not reached in time.
     NoProgress { wanted: usize, heights: Vec<usize> },
 }
@@ -108,6 +138,17 @@ pub enum Local {
         to: Vec<NodeIndex>,
         msg: Box<ConsensusMsg>,
     },
+    /// Write a finality batch to the block store.
+    FinalityWrite {
+        commit: CommitId,
+        record: Box<FinalityRecord>,
+    },
+    /// A client's encoded transaction (an external event, D-53).
+    Submit {
+        client: usize,
+        kind: TxKind,
+        tx: Vec<u8>,
+    },
 }
 
 pub struct ConsensusNode<'a> {
@@ -116,8 +157,16 @@ pub struct ConsensusNode<'a> {
     pub validator: usize,
     state: Option<ConsensusState>,
     journal: MemoryJournal<Vec<u8>>,
-    /// Finalized and applied blocks, in height order (also the finality store).
+    /// Durable finalized chain (D-57).
+    pub store: MemoryBlockStore,
+    /// Applied blocks, in height order: what execution has seen.
     pub ledger: Vec<ValidatedBlock>,
+    /// Blocks re-applied from the store at restarts.
+    pub replayed: u64,
+    /// Pending client transactions; volatile.
+    pub queue: BoundedQueue<Vec<u8>>,
+    /// Submissions refused because the queue was full, per client (D-58).
+    pub rejected: BTreeMap<usize, u64>,
     /// Every statement this validator signed, across incarnations.
     pub signed: Vec<Authorization>,
     pub halted: bool,
@@ -132,7 +181,11 @@ impl<'a> ConsensusNode<'a> {
             validator,
             state: None,
             journal: MemoryJournal::new(),
+            store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
             ledger: Vec::new(),
+            replayed: 0,
+            queue: BoundedQueue::new(parts.tx_queue),
+            rejected: BTreeMap::new(),
             signed: Vec::new(),
             halted: false,
             violations: Vec::new(),
@@ -142,6 +195,81 @@ impl<'a> ConsensusNode<'a> {
 
     pub fn state(&self) -> Option<&ConsensusState> {
         self.state.as_ref()
+    }
+
+    /// Arms a one-shot fault for this node's next journal append (D-57).
+    pub fn inject_journal_fault(&mut self, fault: JournalFault) {
+        self.journal.inject(fault);
+    }
+
+    /// Transactions in the applied ledger.
+    pub fn applied_txs(&self) -> usize {
+        self.ledger
+            .iter()
+            .map(|b| b.payload().transactions().len())
+            .sum()
+    }
+
+    fn bad_finality(&mut self, detail: String) {
+        self.violations.push(Violation::BadFinality {
+            node: self.validator,
+            detail,
+        });
+    }
+
+    /// Writes one finality batch: blocks, the tip's QC, then the atomic
+    /// finalize. Returns whether it became durable.
+    fn write_finality(&mut self, commit: CommitId, record: &FinalityRecord) -> bool {
+        let ids: Vec<BlockId> = record.blocks.iter().map(ValidatedBlock::id).collect();
+        let result = record
+            .blocks
+            .iter()
+            .try_for_each(|b| self.store.insert_validated(b.clone()))
+            .and_then(|()| self.store.index_qc(record.tip_qc.clone()))
+            .and_then(|()| self.store.finalize(commit, &ids));
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.bad_finality(format!("finalize {commit:?}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Re-applies finalized blocks the ledger is missing (a crash between
+    /// finality and execution), and returns the tip to root the tree at.
+    fn recover_from_store(&mut self) -> Option<sagittarius_types::ParentRef> {
+        let net = self.parts.net;
+        let (tip, tip_id) = self.store.finalized_tip().ok()?;
+        while (self.ledger.len() as u64) < tip.get() {
+            let height = Height::new(self.ledger.len() as u64 + 1);
+            let block = self
+                .store
+                .finalized_at(height)
+                .ok()
+                .flatten()
+                .and_then(|id| self.store.get(&id).ok().flatten());
+            let Some(block) = block else {
+                self.bad_finality(format!("store has no block at {height}"));
+                return None;
+            };
+            self.ledger.push(block);
+            self.replayed += 1;
+        }
+        if let Some(last) = self.ledger.last()
+            && self.store.finalized_at(last.height()).ok().flatten() != Some(last.id())
+        {
+            self.bad_finality("ledger and store disagree".into());
+        }
+        if tip == Height::ZERO {
+            Some(net.genesis_parent())
+        } else {
+            self.store
+                .get(&tip_id)
+                .ok()
+                .flatten()
+                .map(|b| b.as_parent())
+        }
     }
 
     fn step(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, input: Input) {
@@ -159,7 +287,6 @@ impl<'a> ConsensusNode<'a> {
     }
 
     fn apply(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, effect: Effect) {
-        let net = self.parts.net;
         match effect {
             Effect::Send { to, msg } => {
                 if let Some(j) = self.index_of(&to) {
@@ -203,13 +330,11 @@ impl<'a> ConsensusNode<'a> {
                     },
                 );
             }
-            Effect::RequestBatch { request, .. } => {
-                // E3.4 replaces this with seeded client queues (D-53).
-                let tx = format!("tx {}/{request}", self.validator).into_bytes();
-                if let Ok(payload) = Payload::new(vec![tx]).validate(net.genesis().limits()) {
-                    ctx.schedule(1, Local::Input(Input::BatchReady(request, payload)));
-                }
-            }
+            Effect::RequestBatch {
+                request,
+                max_txs,
+                max_bytes,
+            } => self.reap_batch(ctx, request, max_txs, max_bytes),
             Effect::ArmTimer { timer, duration_ms } => {
                 let handle = ctx.schedule(duration_ms, Local::Input(Input::TimerExpired(timer)));
                 self.timers.insert(timer, handle);
@@ -231,29 +356,58 @@ impl<'a> ConsensusNode<'a> {
             Effect::SignAuthorized(durable) => {
                 ctx.schedule(1, Local::Sign(durable));
             }
-            Effect::PersistFinality { commit, .. } => {
-                ctx.schedule(1, Local::Input(Input::FinalityPersisted(commit)));
+            Effect::PersistFinality { commit, record } => {
+                ctx.schedule(
+                    1,
+                    Local::FinalityWrite {
+                        commit,
+                        record: Box::new(record),
+                    },
+                );
             }
-            Effect::ApplyCommitted { blocks, .. } => {
-                for block in blocks {
-                    let expected_parent = self
-                        .ledger
-                        .last()
-                        .map_or(net.genesis().genesis_id(), ValidatedBlock::id);
-                    let height = block.height().get();
-                    if block.header().parent_id != expected_parent
-                        || height != self.ledger.len() as u64 + 1
-                    {
-                        self.violations.push(Violation::BadApply {
-                            node: self.validator,
-                            height,
-                        });
-                        continue;
-                    }
-                    self.ledger.push(block);
-                }
-            }
+            Effect::ApplyCommitted { blocks, .. } => self.apply_blocks(blocks),
             Effect::Halted(_) => self.halted = true,
+        }
+    }
+
+    /// D-53: answers `RequestBatch` from the queue front, within the
+    /// reducer's limits.
+    fn reap_batch(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        request: RequestId,
+        max_txs: u32,
+        max_bytes: u32,
+    ) {
+        let limits = self.parts.net.genesis().limits();
+        let txs = self.queue.reap(
+            usize::try_from(max_txs).unwrap_or(usize::MAX),
+            usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            Vec::len,
+        );
+        let payload = Payload::new(txs)
+            .validate(limits)
+            .or_else(|_| Payload::new(Vec::new()).validate(limits));
+        if let Ok(payload) = payload {
+            ctx.schedule(1, Local::Input(Input::BatchReady(request, payload)));
+        }
+    }
+
+    /// Execution: each block must extend the ledger by one.
+    fn apply_blocks(&mut self, blocks: Vec<ValidatedBlock>) {
+        let genesis = self.parts.net.genesis().genesis_id();
+        for block in blocks {
+            let expected_parent = self.ledger.last().map_or(genesis, ValidatedBlock::id);
+            let height = block.height().get();
+            if block.header().parent_id != expected_parent || height != self.ledger.len() as u64 + 1
+            {
+                self.violations.push(Violation::BadApply {
+                    node: self.validator,
+                    height,
+                });
+                continue;
+            }
+            self.ledger.push(block);
         }
     }
 }
@@ -303,6 +457,16 @@ impl SimNode for ConsensusNode<'_> {
                     ctx.send(j, (*msg).clone());
                 }
             }
+            NodeEvent::Local(Local::FinalityWrite { commit, record }) => {
+                if self.write_finality(commit, &record) {
+                    ctx.schedule(1, Local::Input(Input::FinalityPersisted(commit)));
+                }
+            }
+            NodeEvent::Local(Local::Submit { client, tx, .. }) => {
+                if self.queue.push(tx).is_err() {
+                    *self.rejected.entry(client).or_default() += 1;
+                }
+            }
         }
     }
 
@@ -310,6 +474,7 @@ impl SimNode for ConsensusNode<'_> {
         self.state = None;
         self.journal = self.journal.restart();
         self.timers.clear();
+        self.queue.clear();
     }
 
     fn start(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>) {
@@ -329,10 +494,9 @@ impl SimNode for ConsensusNode<'_> {
         let Ok(recovered) = SafetyRules::recover(config, &certs, &records) else {
             return;
         };
-        let committed = self
-            .ledger
-            .last()
-            .map_or_else(|| net.genesis_parent(), ValidatedBlock::as_parent);
+        let Some(committed) = self.recover_from_store() else {
+            return;
+        };
         self.state = ConsensusState::new(
             recovered,
             net.genesis().genesis_id(),

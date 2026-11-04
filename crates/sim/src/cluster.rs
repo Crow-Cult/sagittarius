@@ -1,5 +1,6 @@
-//! N nodes on one virtual clock: delivery, node-local events, crashes, an
-//! event budget, and the trace digest chain.
+//! N nodes on one virtual clock: delivery, node-local events, external
+//! events (clients), crashes, bounded per-sender lanes (D-58), an event
+//! budget, and the trace digest chain.
 
 use std::collections::BTreeMap;
 
@@ -9,12 +10,23 @@ use crate::rng::Rng;
 use crate::scheduler::{Key, Scheduler};
 use crate::trace::Trace;
 
+/// In-flight messages allowed per `(sender, receiver)` lane by default.
+pub const DEFAULT_LANE_CAPACITY: usize = 1024;
+
 /// A node and its lifecycle.
 pub struct Slot<N> {
     pub node: N,
     pub up: bool,
     incarnation: u64,
     rng: Rng,
+}
+
+/// Events from outside the cluster, such as clients submitting
+/// transactions (D-53). Pulled one at a time, so a source can be endless.
+pub trait Source<L> {
+    /// The next event: its delay from `now`, the node it goes to, and the
+    /// event. `None` when the source is exhausted.
+    fn next(&mut self, now: u64, rng: &mut Rng) -> Option<(u64, NodeIndex, L)>;
 }
 
 enum Envelope<M, L> {
@@ -28,6 +40,10 @@ enum Envelope<M, L> {
         incarnation: u64,
         event: L,
         handle: TimerHandle,
+    },
+    External {
+        node: NodeIndex,
+        event: L,
     },
 }
 
@@ -44,17 +60,47 @@ pub enum Stop {
     Done,
 }
 
+/// Message accounting for the whole run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetStats {
+    /// Messages nodes sent (before the network acted on them).
+    pub sent: u64,
+    /// Sends the network lost (loss or partition).
+    pub lost: u64,
+    /// Extra copies the network delivered.
+    pub duplicated: u64,
+    /// Sends dropped because the receiver's lane for the sender was full.
+    pub overflowed: u64,
+}
+
+/// Lane overflow caused by one sender (D-58).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overflow {
+    pub count: u64,
+    /// Virtual time of the most recent overflow.
+    pub last: Option<u64>,
+}
+
+type Src<L> = Box<dyn Source<L>>;
+
 pub struct Cluster<N: SimNode, Net> {
     slots: Vec<Slot<N>>,
     sched: Scheduler<Envelope<N::Msg, N::Local>>,
     pub network: Net,
+    root: Rng,
     net_rng: Rng,
+    source: Option<(Src<N::Local>, Rng)>,
     trace: Trace,
     handles: BTreeMap<TimerHandle, Key>,
     next_handle: u64,
     budget: Option<u64>,
     delivered: u64,
     dropped: u64,
+    lane_capacity: usize,
+    /// In-flight messages per `from * n + to`.
+    lanes: Vec<usize>,
+    stats: NetStats,
+    overflow: Vec<Overflow>,
 }
 
 impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
@@ -63,7 +109,7 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
     pub fn new(nodes: Vec<N>, network: Net, seed: u64) -> Self {
         let mut root = Rng::seeded(seed);
         let net_rng = root.fork();
-        let slots = nodes
+        let slots: Vec<Slot<N>> = nodes
             .into_iter()
             .map(|node| Slot {
                 node,
@@ -72,17 +118,24 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
                 rng: root.fork(),
             })
             .collect();
+        let n = slots.len();
         Self {
             slots,
             sched: Scheduler::default(),
             network,
+            root,
             net_rng,
+            source: None,
             trace: Trace::new(true),
             handles: BTreeMap::new(),
             next_handle: 0,
             budget: None,
             delivered: 0,
             dropped: 0,
+            lane_capacity: DEFAULT_LANE_CAPACITY,
+            lanes: vec![0; n * n],
+            stats: NetStats::default(),
+            overflow: vec![Overflow::default(); n],
         }
     }
 
@@ -90,6 +143,28 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
     #[must_use]
     pub fn with_budget(mut self, events: u64) -> Self {
         self.budget = Some(events);
+        self
+    }
+
+    /// Bounds the messages in flight on each `(sender, receiver)` lane.
+    ///
+    /// # Panics
+    ///
+    /// If `capacity` is zero.
+    #[must_use]
+    pub fn with_lane_capacity(mut self, capacity: usize) -> Self {
+        assert!(capacity > 0, "a lane must hold at least one message");
+        self.lane_capacity = capacity;
+        self
+    }
+
+    /// Attaches a source of external events, with its own random stream, and
+    /// schedules its first event.
+    #[must_use]
+    pub fn with_source(mut self, source: impl Source<N::Local> + 'static) -> Self {
+        let rng = self.root.fork();
+        self.source = Some((Box::new(source), rng));
+        self.pull_source();
         self
     }
 
@@ -133,6 +208,20 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
     /// Events dropped because their node was down or restarted.
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    pub fn net_stats(&self) -> NetStats {
+        self.stats
+    }
+
+    /// Lane overflow caused by sender `i`.
+    pub fn overflow(&self, i: NodeIndex) -> Overflow {
+        self.overflow[i]
+    }
+
+    /// Messages in flight from `from` to `to`.
+    pub fn in_flight(&self, from: NodeIndex, to: NodeIndex) -> usize {
+        self.lanes[from * self.slots.len() + to]
     }
 
     /// Boots node `i` (or reboots it after a crash).
@@ -193,9 +282,23 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
         }
     }
 
+    fn pull_source(&mut self) {
+        let now = self.sched.now();
+        let Some((source, rng)) = self.source.as_mut() else {
+            return;
+        };
+        if let Some((delay, node, event)) = source.next(now, rng) {
+            self.sched.push(delay, Envelope::External { node, event });
+        }
+    }
+
     fn deliver(&mut self, envelope: Envelope<N::Msg, N::Local>) {
+        let n = self.slots.len();
         let (i, event) = match envelope {
-            Envelope::Message { to, from, msg } => (to, NodeEvent::Message { from, msg }),
+            Envelope::Message { to, from, msg } => {
+                self.lanes[from * n + to] -= 1;
+                (to, NodeEvent::Message { from, msg })
+            }
             Envelope::Local {
                 node,
                 incarnation,
@@ -209,6 +312,10 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
                 }
                 (node, NodeEvent::Local(event))
             }
+            Envelope::External { node, event } => {
+                self.pull_source();
+                (node, NodeEvent::Local(event))
+            }
         };
         if !self.slots[i].up {
             self.dropped += 1;
@@ -216,7 +323,6 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
         }
         self.delivered += 1;
         let label = format!("{event:?}");
-        let n = self.slots.len();
         let slot = &mut self.slots[i];
         let mut ctx = Ctx::new(self.sched.now(), i, n, &mut self.next_handle, &mut slot.rng);
         slot.node.handle(&mut ctx, event);
@@ -234,12 +340,27 @@ impl<N: SimNode, Net: Network<N::Msg>> Cluster<N, Net> {
 
     fn apply(&mut self, i: NodeIndex, actions: Vec<Action<N::Msg, N::Local>>) {
         let now = self.sched.now();
+        let n = self.slots.len();
         let incarnation = self.slots[i].incarnation;
         for action in actions {
             match action {
                 Action::Send { to, msg } => {
+                    self.stats.sent += 1;
+                    let lane = i * n + to;
+                    if self.lanes[lane] >= self.lane_capacity {
+                        // D-58: tail drop on the sender's own lane.
+                        self.stats.overflowed += 1;
+                        self.overflow[i].count += 1;
+                        self.overflow[i].last = Some(now);
+                        continue;
+                    }
                     let delays = self.network.route(now, i, to, &msg, &mut self.net_rng);
+                    match delays.len() {
+                        0 => self.stats.lost += 1,
+                        k => self.stats.duplicated += k as u64 - 1,
+                    }
                     for delay in delays {
+                        self.lanes[lane] += 1;
                         self.sched.push(
                             delay,
                             Envelope::Message {

@@ -7,4 +7,4 @@ expect = pass
 height = 20
 limit_ms = 30000
 validators = 1,2,3,4
-trace = d69c10b7b0c180448c94231866f2b8d0c5c289b2e3218cabf242dcf3a77b688e
+trace = 4e304c53fa8551a1c4058eae23549736b1d51c2e07ee34c03416c9612bf2b27a
