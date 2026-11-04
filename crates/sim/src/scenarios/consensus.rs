@@ -41,6 +41,13 @@ impl LeaderSchedule for Leaders<'_> {
     fn leader(&self, view: Round) -> ValidatorId {
         self.0.id(self.0.leader_index(view))
     }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        self.0
+            .genesis()
+            .leader_among(view, eligible)
+            .map(sagittarius_types::Validator::id)
+    }
 }
 
 type Validator<'a> = BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
@@ -169,6 +176,14 @@ pub enum Violation {
     },
     /// The scenario's progress target was not reached in time.
     NoProgress { wanted: usize, heights: Vec<usize> },
+    /// D-104: an honest validator proposed too few of the finalized blocks in
+    /// views it leads under D-13 (its views were given to others).
+    Sidelined {
+        validator: usize,
+        led: usize,
+        slots: usize,
+        min_percent: u32,
+    },
 }
 
 /// Runtime steps the node schedules for itself.
@@ -214,6 +229,8 @@ pub struct ConsensusNode<'a> {
     pub byzantine: bool,
     /// The deviation this node applies to its outgoing messages, if any.
     pub program: Option<Program>,
+    /// Extra delay on every message an honest node sends (a slow link).
+    pub slow_ms: u64,
     state: Option<ConsensusState>,
     journal: MemoryJournal<Vec<u8>>,
     /// Durable finalized chain (D-57).
@@ -253,6 +270,7 @@ impl<'a> ConsensusNode<'a> {
             validator,
             byzantine: parts.roles.is_byzantine(validator),
             program: None,
+            slow_ms: 0,
             state: None,
             journal: MemoryJournal::new(),
             store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
@@ -420,7 +438,17 @@ impl<'a> ConsensusNode<'a> {
         msg: ConsensusMsg,
     ) {
         let Some(program) = self.program.as_mut() else {
-            ctx.send(to, msg);
+            if self.slow_ms == 0 {
+                ctx.send(to, msg);
+            } else {
+                ctx.schedule(
+                    self.slow_ms,
+                    Local::Release {
+                        to,
+                        msg: Box::new(msg),
+                    },
+                );
+            }
             return;
         };
         let nodes = ctx.nodes();
@@ -747,6 +775,10 @@ impl SimNode for ConsensusNode<'_> {
         let Some(committed) = self.recover_from_store() else {
             return;
         };
+        // D-103: the root's activity, from the last finalized blocks.
+        let tip = usize::try_from(committed.height.get()).unwrap_or(usize::MAX);
+        let window = usize::try_from(sagittarius_consensus::WINDOW).unwrap_or(usize::MAX);
+        let recent = &self.ledger[tip.saturating_sub(window)..tip.min(self.ledger.len())];
         self.state = ConsensusState::new(
             recovered,
             net.genesis().genesis_id(),
@@ -754,7 +786,8 @@ impl SimNode for ConsensusNode<'_> {
             *net.genesis().timing(),
             TreeLimits::for_protocol(net.genesis().limits()),
         )
-        .ok();
+        .ok()
+        .map(|state| state.with_recent_chain(recent));
         self.timers.clear();
         self.step(ctx, Input::Start);
     }

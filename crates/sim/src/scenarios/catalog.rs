@@ -62,6 +62,7 @@ pub fn catalog() -> Vec<Fixture> {
     let unequal = [1, 2, 3, 4];
     let lagging = [1, 10, 10, 10];
     let low = node_with_power(&lagging, 1);
+    let byz = (low + 1) % lagging.len();
     let three = node_with_power(&unequal, 3);
     vec![
         scenario("healthy", 1, &four, 40),
@@ -157,6 +158,34 @@ pub fn catalog() -> Vec<Fixture> {
                 ("phase.0", "0..2000 delay=1..60"),
             ],
         ),
+        // D-101, D-104: a validator down from the start loses its views to
+        // replacements once the activity window passes; the catalog test
+        // asserts at least half the healthy finality rate.
+        with(
+            scenario("crashed-validator", 20, &four, 200),
+            &[("byzantine.0", "silent")],
+        ),
+        // D-103: an honest low-stake validator whose messages always arrive
+        // last is never needed for a quorum and rarely leads, yet leaders
+        // wait for it at the edge of the activity window, so it keeps its
+        // D-13 views.
+        with(
+            scenario("slow-validator", 21, &lagging, 400),
+            &[
+                (&format!("slow.{low}"), "12"),
+                (&format!("min_led.{low}"), "75"),
+            ],
+        ),
+        // D-103: a Byzantine validator also drops that vote from the QCs it
+        // proposes on; honest leaders' QCs keep the slow validator active.
+        with(
+            scenario("dropped-votes", 22, &lagging, 400),
+            &[
+                (&format!("byzantine.{byz}"), &format!("omit={low}")),
+                (&format!("slow.{low}"), "12"),
+                (&format!("min_led.{low}"), "75"),
+            ],
+        ),
         with(
             scenario("beyond-the-bound", 18, &four, 30),
             &[
@@ -194,6 +223,15 @@ pub fn about(name: &str) -> &'static str {
             "The low-stake node is down 7.7 s, falls over 128 blocks behind, and catches up by range sync."
         }
         "crash-boundaries" => "Every node crashes once, for 400 ms down to 1 ms.",
+        "crashed-validator" => {
+            "One silent validator of four from the start: replaced as leader after the activity window."
+        }
+        "slow-validator" => {
+            "Stakes 1, 10, 10, 10; the power-1 validator is 12 ms slower than the rest yet keeps its D-13 views (at-risk wait)."
+        }
+        "dropped-votes" => {
+            "As slow-validator, and a Byzantine validator drops the slow one's vote from its QCs; it still keeps its views."
+        }
         "competing-forks" => {
             "A twinned validator moved between partitions builds competing branches."
         }

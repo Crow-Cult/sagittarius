@@ -110,7 +110,7 @@ fn check(net: &TestNetwork, me: usize, run: &[Step]) -> Result<(), TestCaseError
                     last_id = Some(*id);
                     live.insert(*id);
                     let timer_view = match kind {
-                        TimerKind::View(v) | TimerKind::Retransmit(v) => *v,
+                        TimerKind::View(v) | TimerKind::Retransmit(v) | TimerKind::Backup(v) => *v,
                         TimerKind::LeaderWait { view, .. } => *view,
                     };
                     prop_assert_eq!(
@@ -139,6 +139,10 @@ fn check(net: &TestNetwork, me: usize, run: &[Step]) -> Result<(), TestCaseError
                     if let Some(tc) = entry_tc {
                         prop_assert_eq!(tc.view().checked_next(), Some(*v));
                     }
+                }
+                Action::ProposeAsBackup { view: v } => {
+                    prop_assert_eq!(*v, view);
+                    prop_assert!(proposed.insert(*v), "two proposals in one view");
                 }
                 Action::SendTimeout { view: v } => {
                     prop_assert!(*v >= view);

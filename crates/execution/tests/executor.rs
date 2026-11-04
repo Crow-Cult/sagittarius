@@ -154,26 +154,57 @@ fn the_cursor_replays_idempotently_and_refuses_conflicts_and_gaps() {
     assert_eq!(exec.applied_height(), Height::new(3));
 }
 
+/// `LtHash16` of `elements`, computed independently with `blake3`.
+fn lthash(elements: &[Vec<u8>]) -> Vec<u8> {
+    let mut lanes = [0u16; 1024];
+    for e in elements {
+        let mut h = blake3::Hasher::new_derive_key("sagittarius 2026-11-04 v0 state-element");
+        h.update(e);
+        let mut out = [0u8; 2048];
+        h.finalize_xof().fill(&mut out);
+        for (lane, pair) in lanes.iter_mut().zip(out.chunks_exact(2)) {
+            *lane = lane.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+    }
+    lanes.iter().flat_map(|l| l.to_le_bytes()).collect()
+}
+
 #[test]
-fn the_root_commits_to_height_block_entries_and_nonces() {
+fn the_root_commits_to_height_block_and_the_multiset_of_entries_and_nonces() {
     let net = TestNetwork::new(&[1]);
     let alice = signer(101);
-    let chain = net.chain_of([vec![tx(&net, &alice, 0, vec![put("k", "v")])]]);
+    let chain = net.chain_of([
+        vec![tx(&net, &alice, 0, vec![put("k", "v"), put("gone", "x")])],
+        vec![tx(
+            &net,
+            &alice,
+            1,
+            vec![
+                Op::Delete {
+                    key: b"gone".to_vec(),
+                },
+                put("k", "w"),
+            ],
+        )],
+    ]);
     let mut exec = executor(&net);
-    let result = exec.apply_committed(&chain[0]).unwrap();
+    exec.apply_committed(&chain[0]).unwrap();
+    let result = exec.apply_committed(&chain[1]).unwrap();
     let a = account_id(&Blake3Hasher, &alice.public_key());
-    // Rebuild the preimage independently from the documented layout.
+    // Rebuild the preimage independently from the documented layout: only
+    // the surviving entry and the current nonce remain in the multiset.
+    let mut entry = vec![0u8];
+    entry.extend(a.as_bytes());
+    entry.extend([0, 0, 0, 1, b'k', 0, 0, 0, 1, b'w']);
+    let mut nonce = vec![1u8];
+    nonce.extend(a.as_bytes());
+    nonce.extend(2u64.to_be_bytes());
     let mut pre = Vec::new();
-    pre.extend(1u64.to_be_bytes());
-    pre.extend(chain[0].id().as_bytes());
-    pre.extend(1u32.to_be_bytes());
-    pre.extend(a.as_bytes());
-    pre.extend([0, 0, 0, 1, b'k', 0, 0, 0, 1, b'v']);
-    pre.extend(1u32.to_be_bytes());
-    pre.extend(a.as_bytes());
-    pre.extend(1u64.to_be_bytes());
+    pre.extend(2u64.to_be_bytes());
+    pre.extend(chain[1].id().as_bytes());
+    pre.extend(lthash(&[entry, nonce]));
     assert_eq!(
-        exec.state().root_preimage(Height::new(1), &chain[0].id()),
+        exec.state().root_preimage(Height::new(2), &chain[1].id()),
         pre
     );
     assert_eq!(
@@ -184,6 +215,107 @@ fn the_root_commits_to_height_block_entries_and_nonces() {
             &pre
         )
     );
+    assert_eq!(
+        exec.state().recompute(&Blake3Hasher),
+        *exec.state().accumulator()
+    );
+}
+
+fn script_chain(
+    net: &TestNetwork,
+    script: &[Vec<(u8, u64, u8, bool)>],
+) -> Vec<sagittarius_types::ValidatedBlock> {
+    let signers = [signer(101), signer(102), signer(103)];
+    let payloads: Vec<Vec<Vec<u8>>> = script
+        .iter()
+        .map(|block| {
+            block
+                .iter()
+                .map(|&(who, nonce, key, delete)| {
+                    let key = vec![b'k', key];
+                    let op = if delete {
+                        Op::Delete { key }
+                    } else {
+                        Op::Put {
+                            key,
+                            value: vec![who],
+                        }
+                    };
+                    tx(net, &signers[usize::from(who)], nonce, vec![op])
+                })
+                .collect()
+        })
+        .collect();
+    net.chain_of(payloads)
+}
+
+#[test]
+fn a_restored_snapshot_continues_with_the_same_roots_and_bad_ones_are_refused() {
+    let net = TestNetwork::new(&[1]);
+    let script: Vec<Vec<(u8, u64, u8, bool)>> = (0..6u64)
+        .map(|n| {
+            vec![
+                (0, n, 1, n % 3 == 2),
+                (1, n, 2, false),
+                (2, n, (n % 4) as u8, false),
+            ]
+        })
+        .collect();
+    let chain = script_chain(&net, &script);
+    let mut full = executor(&net);
+    assert_eq!(full.snapshot(), None);
+    for block in &chain[..3] {
+        full.apply_committed(block).unwrap();
+    }
+    let snapshot = full.snapshot().unwrap();
+    assert_eq!(snapshot.height, Height::new(3));
+    let bytes = snapshot.to_bytes();
+    let decoded = sagittarius_types::ExecutorSnapshot::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, snapshot);
+
+    let mut resumed = executor(&net);
+    resumed.restore(&decoded).unwrap();
+    assert_eq!(resumed.applied_height(), Height::new(3));
+    assert_eq!(resumed.state(), full.state());
+    // The snapshot's own block re-applies to its root, with no receipts.
+    let again = resumed.apply_committed(&chain[2]).unwrap();
+    assert_eq!(again.state_root, snapshot.state_root);
+    for block in &chain[3..] {
+        assert_eq!(
+            resumed.apply_committed(block).unwrap(),
+            full.apply_committed(block).unwrap()
+        );
+    }
+
+    let mut fresh = executor(&net);
+    let refused = |s: &sagittarius_types::ExecutorSnapshot, fresh: &mut Exec| {
+        assert!(
+            matches!(fresh.restore(s), Err(ExecutionError::BadSnapshot(_))),
+            "{s:?}"
+        );
+        assert_eq!(fresh.applied_height(), Height::ZERO, "unchanged");
+    };
+    let mut wrong_root = snapshot.clone();
+    wrong_root.state_root = full.state_root().unwrap();
+    refused(&wrong_root, &mut fresh);
+    let mut wrong_block = snapshot.clone();
+    wrong_block.block_id = chain[1].id();
+    refused(&wrong_block, &mut fresh);
+    let mut wrong_height = snapshot.clone();
+    wrong_height.height = Height::new(4);
+    refused(&wrong_height, &mut fresh);
+    for at in [0, 5, snapshot.state.len() - 1] {
+        let mut flipped = snapshot.clone();
+        flipped.state[at] ^= 1;
+        refused(&flipped, &mut fresh);
+    }
+    let mut truncated = snapshot.clone();
+    truncated.state.pop();
+    refused(&truncated, &mut fresh);
+    let mut trailing = snapshot.clone();
+    trailing.state.push(0);
+    refused(&trailing, &mut fresh);
+    assert!(sagittarius_types::ExecutorSnapshot::from_bytes(&bytes[..71]).is_err());
 }
 
 proptest! {
@@ -199,15 +331,7 @@ proptest! {
         )
     ) {
         let net = TestNetwork::new(&[1]);
-        let signers = [signer(101), signer(102), signer(103)];
-        let payloads: Vec<Vec<Vec<u8>>> = script.iter().map(|block| {
-            block.iter().map(|&(who, nonce, key, delete)| {
-                let key = vec![b'k', key];
-                let op = if delete { Op::Delete { key } } else { Op::Put { key, value: vec![who] } };
-                tx(&net, &signers[usize::from(who)], nonce, vec![op])
-            }).collect()
-        }).collect();
-        let chain = net.chain_of(payloads);
+        let chain = script_chain(&net, &script);
         let (mut a, mut b) = (executor(&net), executor(&net));
         for block in &chain {
             let ra = a.apply_committed(block).unwrap();
@@ -216,5 +340,13 @@ proptest! {
             prop_assert_eq!(ra.receipts.len(), block.payload().transactions().len());
         }
         prop_assert_eq!(a.state(), b.state());
+        // D-99: the incremental accumulator equals the one recomputed from
+        // the contents, and a snapshot restores to the same state.
+        prop_assert_eq!(&a.state().recompute(&Blake3Hasher), a.state().accumulator());
+        if let Some(snapshot) = a.snapshot() {
+            let mut c = executor(&net);
+            c.restore(&snapshot).unwrap();
+            prop_assert_eq!(c.state(), a.state());
+        }
     }
 }

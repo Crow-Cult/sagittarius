@@ -83,8 +83,6 @@ pub enum ProposalError {
     Block(BlockError),
     /// `justify` is not from view `round - 1` and no entry TC was attached.
     MissingEntryEvidence,
-    /// An entry TC was attached although `justify` is from view `round - 1`.
-    UnexpectedEntryTc,
     WrongEntryTc {
         expected: Round,
         found: Round,
@@ -101,7 +99,6 @@ impl fmt::Display for ProposalError {
             Self::BadSignature => write!(f, "bad proposer signature"),
             Self::Block(e) => e.fmt(f),
             Self::MissingEntryEvidence => write!(f, "missing entry timeout certificate"),
-            Self::UnexpectedEntryTc => write!(f, "superfluous entry timeout certificate"),
             Self::WrongEntryTc { expected, found } => {
                 write!(
                     f,
@@ -188,10 +185,24 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
         proposal: Proposal,
         expected_leader: ValidatorId,
     ) -> Result<SignedProposal, ProposalError> {
+        self.verify_proposal_signer(proposal, Some(expected_leader))
+    }
+
+    /// As [`Self::verify_proposal_signature`], with the leader check left to
+    /// the caller when `expected_leader` is `None`: an on-track proposal's
+    /// leader depends on its parent's chain (D-102), which may not be known
+    /// yet. The proposer must still be a validator and must have signed.
+    pub fn verify_proposal_signer(
+        &self,
+        proposal: Proposal,
+        expected_leader: Option<ValidatorId>,
+    ) -> Result<SignedProposal, ProposalError> {
         let header = &proposal.block.header;
-        if header.proposer != expected_leader {
+        if let Some(expected) = expected_leader
+            && header.proposer != expected
+        {
             return Err(ProposalError::WrongLeader {
-                expected: expected_leader,
+                expected,
                 found: header.proposer,
             });
         }
@@ -207,10 +218,11 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
                 &proposal.signature,
             )
             .map_err(|_| ProposalError::BadSignature)?;
+        let leader = proposal.block.header.proposer;
         Ok(SignedProposal {
             proposal,
             block_id: statement.block_id,
-            leader: expected_leader,
+            leader,
         })
     }
 
@@ -242,10 +254,10 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
             .validate_block(block, parent)
             .map_err(ProposalError::Block)?;
         let round = block.round();
-        let entry_tc = if block.justify().view().checked_next() == Some(round) {
-            if entry_tc.is_some() {
-                return Err(ProposalError::UnexpectedEntryTc);
-            }
+        // D-102: a proposal on `QC_{v-1}` may still carry `TC_{v-1}`: its
+        // proposer entered by the TC and leads by the D-13 schedule.
+        let on_track = block.justify().view().checked_next() == Some(round);
+        let entry_tc = if on_track && entry_tc.is_none() {
             None
         } else {
             let tc = entry_tc.ok_or(ProposalError::MissingEntryEvidence)?;
@@ -650,14 +662,25 @@ mod tests {
         assert!(ok.entry_tc().is_none());
         assert_eq!(ok.to_proposal(), net.propose(net.block(1), None));
 
-        assert_eq!(
+        // D-102: the D-13 leader that entered by TC attaches it even on
+        // `QC_{v-1}`, and then it must be a valid TC for `v - 1` (there is no
+        // TC for view 0, so a TC on a round-1 proposal is always refused).
+        assert!(matches!(
             v.validate_proposal(
                 net.propose(net.block(1), Some(net.tc(0))),
                 &net.genesis,
                 net.leader()
             ),
-            Err(ProposalError::UnexpectedEntryTc)
-        );
+            Err(ProposalError::EntryTc(_))
+        ));
+        assert!(matches!(
+            v.validate_proposal(
+                net.propose(net.block(1), Some(net.tc(2))),
+                &net.genesis,
+                net.leader()
+            ),
+            Err(ProposalError::WrongEntryTc { .. })
+        ));
     }
 
     #[test]

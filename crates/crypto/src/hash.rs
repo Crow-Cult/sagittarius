@@ -16,6 +16,12 @@ impl Hasher for Blake3Hasher {
     fn digest(&self, domain: Domain, bytes: &[u8]) -> Digest {
         digest(domain, bytes)
     }
+
+    fn expand(&self, domain: Domain, bytes: &[u8], out: &mut [u8]) {
+        let mut hasher = blake3::Hasher::new_derive_key(domain.context());
+        hasher.update(bytes);
+        hasher.finalize_xof().fill(out);
+    }
 }
 
 /// `ValidatorId = BLAKE3(ValidatorId domain, public key bytes)`.

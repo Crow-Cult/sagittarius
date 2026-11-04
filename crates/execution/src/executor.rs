@@ -3,8 +3,9 @@
 use std::fmt;
 
 use sagittarius_types::{
-    AccountId, Digest, ExecutionResult, Executor, Hasher, Height, ProtocolContext, ProtocolLimits,
-    Transaction, TransactionError, ValidatedBlock, Verifier, account_id,
+    AccountId, Digest, ExecutionResult, Executor, ExecutorSnapshot, Hasher, Height,
+    ProtocolContext, ProtocolLimits, Transaction, TransactionError, ValidatedBlock, Verifier,
+    account_id,
 };
 
 use crate::body::{Body, BodyLimits};
@@ -18,6 +19,8 @@ pub enum ExecutionError {
     /// A different block was already applied at this height: finalized
     /// history disagrees with what execution saw. Fatal.
     Conflict { height: Height },
+    /// A snapshot that does not decode or whose root does not recompute.
+    BadSnapshot(&'static str),
 }
 
 impl fmt::Display for ExecutionError {
@@ -29,6 +32,7 @@ impl fmt::Display for ExecutionError {
             Self::Conflict { height } => {
                 write!(f, "a different block is already applied at {height}")
             }
+            Self::BadSnapshot(why) => write!(f, "executor snapshot refused: {why}"),
         }
     }
 }
@@ -124,10 +128,10 @@ impl<H: Hasher, V: Verifier> KvExecutor<H, V> {
                 got: tx.nonce,
             };
         }
-        self.state.advance_nonce(account);
+        self.state.advance_nonce(&self.hasher, account);
         match Body::decode(&tx.body, &self.body_limits) {
             Ok(body) => {
-                self.state.apply(account, body.ops);
+                self.state.apply(&self.hasher, account, body.ops);
                 Receipt::Applied
             }
             Err(_) => Receipt::Malformed,
@@ -177,5 +181,33 @@ impl<H: Hasher, V: Verifier> Executor for KvExecutor<H, V> {
 
     fn applied_height(&self) -> Height {
         self.last.as_ref().map_or(Height::ZERO, |r| r.height)
+    }
+
+    fn snapshot(&self) -> Option<ExecutorSnapshot> {
+        self.last.as_ref().map(|last| ExecutorSnapshot {
+            height: last.height,
+            block_id: last.block_id,
+            state_root: last.state_root,
+            state: self.state.to_bytes(),
+        })
+    }
+
+    fn restore(&mut self, snapshot: &ExecutorSnapshot) -> Result<(), ExecutionError> {
+        if snapshot.height == Height::ZERO {
+            return Err(ExecutionError::BadSnapshot("height zero"));
+        }
+        let state = KvState::from_bytes(&self.hasher, &snapshot.state)
+            .map_err(|_| ExecutionError::BadSnapshot("state does not decode"))?;
+        if state.root(&self.hasher, snapshot.height, &snapshot.block_id) != snapshot.state_root {
+            return Err(ExecutionError::BadSnapshot("root does not recompute"));
+        }
+        self.state = state;
+        self.last = Some(ExecutionResult {
+            block_id: snapshot.block_id,
+            height: snapshot.height,
+            state_root: snapshot.state_root,
+            receipts: Vec::new(),
+        });
+        Ok(())
     }
 }

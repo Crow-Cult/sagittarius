@@ -857,6 +857,7 @@ dependencies = [
 name = "sagittarius-execution"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "proptest",
  "sagittarius-crypto",
  "sagittarius-testkit",

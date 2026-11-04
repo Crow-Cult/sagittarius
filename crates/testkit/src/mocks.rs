@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use sagittarius_types::{
-    BlockId, BlockStore, CommitId, CommitProof, Digest, ExecutionResult, Executor, Height,
-    JournalSequence, SafetyJournal, ValidatedBlock, VerifiedQc,
+    BlockId, BlockStore, CommitId, CommitProof, Digest, ExecutionResult, Executor,
+    ExecutorSnapshot, Height, JournalSequence, SafetyJournal, ValidatedBlock, VerifiedQc,
 };
 
 /// Where an injected journal failure strikes relative to the durable write.
@@ -290,6 +290,7 @@ pub enum ExecutionError {
     Conflict {
         height: Height,
     },
+    BadSnapshot,
 }
 
 impl fmt::Display for ExecutionError {
@@ -299,6 +300,7 @@ impl fmt::Display for ExecutionError {
                 write!(f, "block at height {found}, expected {expected}")
             }
             Self::Conflict { height } => write!(f, "a different block is applied at {height}"),
+            Self::BadSnapshot => write!(f, "bad snapshot"),
         }
     }
 }
@@ -380,5 +382,29 @@ impl Executor for MockExecutor {
 
     fn applied_height(&self) -> Height {
         self.last.as_ref().map_or(Height::ZERO, |r| r.height)
+    }
+
+    /// The state is the root itself.
+    fn snapshot(&self) -> Option<ExecutorSnapshot> {
+        self.last.as_ref().map(|last| ExecutorSnapshot {
+            height: last.height,
+            block_id: last.block_id,
+            state_root: self.root,
+            state: self.root.as_bytes().to_vec(),
+        })
+    }
+
+    fn restore(&mut self, snapshot: &ExecutorSnapshot) -> Result<(), ExecutionError> {
+        if snapshot.height == Height::ZERO || snapshot.state != snapshot.state_root.as_bytes() {
+            return Err(ExecutionError::BadSnapshot);
+        }
+        self.root = snapshot.state_root;
+        self.last = Some(ExecutionResult {
+            block_id: snapshot.block_id,
+            height: snapshot.height,
+            state_root: snapshot.state_root,
+            receipts: Vec::new(),
+        });
+        Ok(())
     }
 }

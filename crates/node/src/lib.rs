@@ -10,9 +10,11 @@
 //! configuration, and operations come in E4.5.
 
 pub mod api;
+pub mod client;
 pub mod config;
 pub mod fetch;
 pub mod keys;
 pub mod runtime;
+pub mod samples;
 
 pub use runtime::{NodeError, NodeHandle, NodeSpec, Status, start};

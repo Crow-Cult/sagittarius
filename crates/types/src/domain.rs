@@ -20,10 +20,12 @@ pub enum Domain {
     StateRoot,
     /// A validator's binding of its transport key (D-75).
     NetworkIdentity,
+    /// One element of the state root's multiset hash (D-99).
+    StateElement,
 }
 
 impl Domain {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -38,6 +40,7 @@ impl Domain {
         Self::TransactionSignature,
         Self::StateRoot,
         Self::NetworkIdentity,
+        Self::StateElement,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -56,6 +59,7 @@ impl Domain {
             Self::TransactionSignature => "sagittarius 2026-10-31 v0 transaction-signature",
             Self::StateRoot => "sagittarius 2026-11-04 v0 state-root",
             Self::NetworkIdentity => "sagittarius 2026-11-04 v0 network-identity",
+            Self::StateElement => "sagittarius 2026-11-04 v0 state-element",
         }
     }
 }

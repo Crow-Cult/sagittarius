@@ -27,6 +27,13 @@ impl LeaderSchedule for Leaders<'_> {
     fn leader(&self, view: Round) -> ValidatorId {
         self.0.id(self.0.leader_index(view))
     }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        self.0
+            .genesis()
+            .leader_among(view, eligible)
+            .map(sagittarius_types::Validator::id)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,6 +166,9 @@ impl<'a> Cluster<'a> {
             .ledger
             .last()
             .map_or_else(|| net.genesis_parent(), ValidatedBlock::as_parent);
+        let ledger = &self.nodes[i].ledger;
+        let window = usize::try_from(sagittarius_consensus::WINDOW).unwrap();
+        let recent = &ledger[ledger.len().saturating_sub(window)..];
         let state = ConsensusState::new(
             recovered,
             net.genesis().genesis_id(),
@@ -166,7 +176,8 @@ impl<'a> Cluster<'a> {
             *net.genesis().timing(),
             TreeLimits::for_protocol(net.genesis().limits()),
         )
-        .unwrap();
+        .unwrap()
+        .with_recent_chain(recent);
         let node = &mut self.nodes[i];
         node.state = Some(state);
         node.incarnation += 1;

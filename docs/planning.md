@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-04. M0 to M3 are complete; M4 is in progress (E4.1 to E4.5 done; the performance baseline E4.6 remains). This document
+Status: updated 2026-11-05. M0 to M4 are complete: E4.7 and E4.8 fixed the two baseline misses, and every D-96 target is met. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -28,7 +28,7 @@ decisions log.
 | M1 | Domain types and contracts | Done | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
 | M2 | Deterministic consensus reducer and safety journal | Done | Deterministic traces, healthy commits, crash-safe signing |
 | M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
-| M4 | Durable multi-process devnet | In progress | Real crashes stay safe, lagging nodes catch up, measured baseline |
+| M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
 | Later | Perpetuals, epoch reconfiguration, certified state, scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -75,8 +75,13 @@ In order, the work that unblocks the most:
     and the node's HTTP endpoint.
 14. ~~E4.5 node binary, configuration, keys, logs and metrics, and the devnet script (D-90 to
     D-93).~~ Done: `sagittarius-node` binary and `scripts/devnet.py`.
-15. E4.6 performance baseline (D-20): define workload, hardware, and topology, set targets, then
-    measure.
+15. ~~E4.6 performance baseline (D-94 to D-97).~~ Done: `scripts/bench.py` and
+    [`docs/m4-baseline.md`](m4-baseline.md); three targets met, two missed.
+16. ~~E4.7 fix the two misses before closing M4 (D-98 to D-101).~~ Done: vote routing to two
+    leaders with a QC relay, an incremental state root, and executor checkpoints. Restart met
+    its target; crashed-validator liveness did not (D-101's rate assertion was out of reach).
+17. ~~E4.8 leader reputation (D-102 to D-105).~~ Done: a down validator is replaced as leader
+    once the activity window passes; the baseline meets every target and M4 closes.
 
 ---
 
@@ -461,7 +466,7 @@ Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deplo
 
 ## M4 — Durable multi-process devnet
 
-Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85; E4.4: D-86 to D-89; E4.5: D-90 to D-93).
+Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85; E4.4: D-86 to D-89; E4.5: D-90 to D-93; E4.6: D-94 to D-97; E4.7: D-98 to D-101; E4.8: D-102 to D-105).
 
 ### E4.1 Transport (done)
 
@@ -547,12 +552,49 @@ Crate: `sagittarius-mempool` (new, core: no I/O, no clock; D-89).
 - [x] Local four-validator devnet script with a kill and restart (D-93): `scripts/devnet.py`,
       run by CI.
 
-### E4.6 Performance baseline (D-20)
+### E4.6 Performance baseline (D-20) (done)
 
-- [ ] Define workload, hardware, and topology; then set targets.
-- [ ] Measure proposal-to-finality, submission-to-receipt, throughput, view-change and catch-up duration, with p50, p95, and p99.
+- [x] Define workload, hardware, and topology; then set targets (D-94 to D-96): four validator
+      processes on one host over loopback, default timing; open-loop `sagittarius-node load`
+      through `POST /txs`; targets fixed before measuring.
+- [x] Measure proposal-to-finality, submission-to-receipt, throughput, view-change and catch-up
+      duration, with p50, p95, and p99 (D-97): exact node samples at `GET /samples`;
+      `scripts/bench.py` writes [`docs/m4-baseline.md`](m4-baseline.md); CI runs a smoke version.
 
-Done when: the M4 exit gate passes and the baseline report states its conditions.
+Result on a 2-core container: sustained 3,863 tx/s (submission-to-receipt p99 1.4 s),
+proposal-to-finality p99 674 ms: met. With one of four validators killed, finality fell from
+about 20 to under 0.3 blocks/s and timed-out views reached 17 s at p99; a restart replayed 7,389
+blocks in 25 s: missed.
+
+### E4.7 Fix the baseline misses (done)
+
+- [x] Crashed-validator liveness, first step (D-98): votes for `v` go to the leaders of `v + 1`
+      and `v + 2`, and the second relays the QC after Δ in a `NewView`; the D-70 bound counts the
+      `H H H` or `H H F H` leader patterns. Finality with one of four down rose from under 0.3 to
+      about 1 block/s on the node, not enough: a down leader still costs a full timeout per view
+      it holds (D-101's half-the-healthy-rate assertion measured 15 to 28%).
+- [x] Execution cost (D-99): an LtHash16 multiset hash over entries and nonces, updated per
+      change; golden vectors from the Python generator.
+- [x] Restart cost (D-100): executor snapshots every 1,000 finalized blocks in the block store
+      (newest two), restored on boot after checking the block and the root; replay only above it.
+- [x] Rerun the baseline: throughput, finality and restart met; one validator down still missed,
+      which E4.8 fixed.
+
+### E4.8 Leader reputation (done)
+
+- [x] Two schedules (D-102): on track, the leader follows from the chain under `QC_{v-1}`;
+      after a timeout certificate, the D-13 leader, with a backup that proposes if it has not.
+      Votes also go to the block's proposer, which relays the QC.
+- [x] Activity (D-103): signers of the `justify` QCs of the last 10 blocks; full QCs, and a wait of
+      at most Δ for a live validator at the edge of the window; root activity rebuilt on restart.
+- [x] Selection (D-104): active validators keep their D-13 views; only views of inactive ones go
+      to the D-13 sample among the active, leaving out the parent's proposer.
+- [x] Verification (D-105): bound `(1 + W + K) · (cap + 2Δ)`; golden vectors for the sample among
+      a subset; scenarios `crashed-validator` (82% of the healthy rate, at least 50% asserted),
+      `slow-validator` and `dropped-votes`; reducer tests for replacement and the backup;
+      re-pinned traces and a re-minimized fork fixture; baseline rerun with every target met.
+
+Done when: the M4 exit gate passes and the baseline report states its conditions. Met.
 
 ---
 

@@ -157,13 +157,16 @@ def build(release):
     return ROOT / "target" / ("release" if release else "debug") / "sagittarius-node"
 
 
-def setup(binary, workdir):
+FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
+
+
+def setup(binary, workdir, timing=FAST):
     identities = []
     for i in range(NODES):
         identities.append(run(binary, "keygen", "--out", workdir / f"v{i}" / "keys"))
     client = run(binary, "keygen", "--out", workdir / "client")
     genesis = workdir / "genesis.hex"
-    args = ["genesis", "--out", genesis, "--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
+    args = ["genesis", "--out", genesis, *timing]
     for identity in identities:
         args += ["--validator", f"{identity['consensus_public_key']}:1"]
     chain = run(binary, *args)
@@ -232,9 +235,15 @@ def scenario(binary, workdir, keep):
 
         victim.start()
         status = wait("v2 to restart", victim.status)
-        if status["replayed"] < at_kill - 5:
-            raise RuntimeError(f"v2 replayed only {status['replayed']} blocks")
-        log(f"v2 restarted and replayed {status['replayed']} finalized blocks from its store")
+        # D-100: restart resumes from the newest executor checkpoint, if any,
+        # and replays the finalized blocks above it.
+        recovered = status["checkpoint"] + status["replayed"]
+        if recovered < at_kill - 5:
+            raise RuntimeError(f"v2 recovered only {recovered} blocks: {status}")
+        log(
+            f"v2 restarted from checkpoint {status['checkpoint']} and replayed "
+            f"{status['replayed']} finalized blocks from its store"
+        )
         target = max(n.committed() for n in survivors)
         wait("v2 to catch up", lambda: victim.committed() >= target)
         wait("v2 to report every transaction", lambda: committed_everywhere([victim], ids + more))

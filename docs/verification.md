@@ -509,6 +509,48 @@ restarted node never reports earlier transactions); key permissions unchecked
 (key tests). `redb` is pinned to 4.1 because later releases need Rust 1.90 and
 CI builds with 1.89 (D-08).
 
+### Performance baseline (E4.6)
+
+| Property | Tests |
+| --- | --- |
+| Latency samples pair starts with ends, and count only views left by timing out | `node/samples::samples_pair_starts_with_ends_and_count_only_timed_out_views` |
+| The load generator's batches are admitted and committed on every node; nodes record inclusion and finality samples; a drain clears them | `node/tests/mempool::the_load_generator_feeds_batches_and_nodes_record_samples` |
+| The baseline harness runs end to end | CI: `scripts/bench.py --smoke` |
+| Targets (D-96) judged against exact percentiles | [`m4-baseline.md`](m4-baseline.md), from `scripts/bench.py` |
+
+Findings recorded with the first baseline (2-core container, release build),
+and what fixed them:
+
+- Throughput saturates near 4,000 tx/s. Offered 8,000 tx/s, the open-loop
+  generator's later nonces run past the 64-nonce window and are rejected, which
+  leaves gaps that stall those accounts. This is the mempool's back-pressure
+  working (D-86), not loss, and not a target.
+- One crashed validator of four cut finality by a factor of 50 to 500 and
+  timed-out views reached 17 s at p99. Routing votes to two leaders (D-98)
+  helped little: every view the down validator led still cost a full timeout.
+  Leader reputation (D-102 to D-104) fixed it: the rerun keeps 92% of the
+  healthy rate, and the three timed-out views last about 1 s each.
+- The toy state root hashed the whole state every block, and restart replayed
+  all history: 7,389 blocks took 25 s. The incremental root (D-99) and executor
+  checkpoints (D-100) bring a restart at height 19,000 to 3.8 s and the catch-up
+  of a 1,054-block gap to 6.9 s; inclusion p99 at 4,000 tx/s fell from 1.4 s to
+  0.5 s.
+
+### Baseline fixes (E4.7, E4.8)
+
+| Property | Tests |
+| --- | --- |
+| A silent validator is replaced as leader once the activity window passes; only its own views before that time out | `consensus/tests/reducer::a_silent_validator_is_replaced_once_the_window_passes` |
+| A TC view whose D-13 leader is down is proposed by the backup; no two views in a row time out | `consensus/tests/reducer::a_backup_proposes_when_the_d13_leader_of_a_tc_view_is_down` (fails with the backup disabled) |
+| The sample among a subset equals D-13 over everyone and respects the mask; Rust matches the Python generator | `crypto/leader::leader_among_everyone_is_the_d13_leader_and_respects_the_mask`; vectors `leader_among_*` |
+| Activity window and at-risk validators | `consensus/reputation::activity_window_and_risk` |
+| One validator down keeps at least half the healthy rate (D-101) | sim `crashed-validator` and the catalog test (82%; 18% with reputation disabled) |
+| A slow low-stake honest validator keeps its D-13 views; also against a Byzantine QC builder | sim `slow-validator`, `dropped-votes` (`slow-validator` fails without the at-risk wait) |
+| The incremental root equals the root recomputed from the contents; the root commits to height, block and the multiset | `execution/tests/executor` (proptest and an independent BLAKE3 recomputation); vectors `exec_state_root*` |
+| A snapshot restores to the same state and roots; tampered, truncated, misplaced snapshots are refused | `execution/tests/executor::a_restored_snapshot_continues_with_the_same_roots_and_bad_ones_are_refused` |
+| Snapshots are stored at finalized heights only, newest two kept, across reopening | `storage/tests/store::snapshots_are_kept_newest_first_at_finalized_heights` |
+| A restart resumes from the newest valid checkpoint and matches replay from genesis; a corrupt snapshot falls back to the older one | `node/tests/checkpoint::a_restart_resumes_from_the_newest_valid_checkpoint` |
+
 ## Simulator contract
 
 ```text

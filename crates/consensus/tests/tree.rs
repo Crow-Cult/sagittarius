@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Fx, ids, r};
-use sagittarius_consensus::{PathError, Rejection, TreeLimits};
+use sagittarius_consensus::{FixedLeader, PathError, Rejection, TreeLimits};
 use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
     CertError, CertificateProof, Height, ParentCertificate, Payload, ProposalError, VerifiedParent,
@@ -83,7 +83,7 @@ fn invalid_proposals_change_nothing() {
     let b1 = fx.at(1);
 
     let wrong_leader = net.id((net.leader_index(r(1)) + 1) % net.len());
-    let events = tree.receive_proposal(fx.proposal(b1), wrong_leader, &validator);
+    let events = tree.receive_proposal(fx.proposal(b1), &FixedLeader(wrong_leader), &validator);
     assert!(matches!(
         events.rejected[0].1,
         Rejection::InvalidProposal(ProposalError::WrongLeader { .. })
@@ -91,7 +91,7 @@ fn invalid_proposals_change_nothing() {
 
     let mut tampered = fx.proposal(b1);
     tampered.block.payload = Payload::new(vec![vec![0xff]]);
-    let events = tree.receive_proposal(tampered, fx.leader(r(1)), &validator);
+    let events = tree.receive_proposal(tampered, &FixedLeader(fx.leader(r(1))), &validator);
     // Signed header, but the payload no longer matches its hash.
     assert!(matches!(
         events.rejected[0].1,
@@ -101,7 +101,7 @@ fn invalid_proposals_change_nothing() {
     let mut resigned = fx.proposal(b1);
     resigned.block.header.round = r(9);
     // Same claimed proposer, altered round: the signature no longer matches.
-    let events = tree.receive_proposal(resigned, fx.leader(r(1)), &validator);
+    let events = tree.receive_proposal(resigned, &FixedLeader(fx.leader(r(1))), &validator);
     assert_eq!(
         events.rejected[0].1,
         Rejection::InvalidProposal(ProposalError::BadSignature)
@@ -209,7 +209,11 @@ fn an_orphan_must_carry_a_justify_that_certifies_its_parent() {
         Payload::new(vec![vec![1]]),
     );
     let proposal = net.proposal(block, None);
-    let events = tree.receive_proposal(proposal, fx.leader(r(4)), &net.block_validator());
+    let events = tree.receive_proposal(
+        proposal,
+        &FixedLeader(fx.leader(r(4))),
+        &net.block_validator(),
+    );
     assert!(matches!(
         events.rejected[0].1,
         Rejection::BadJustify(CertError::BelowQuorum { .. })
@@ -504,7 +508,7 @@ fn certificate_proof_tampering_cannot_smuggle_a_fetch() {
     );
     let events = tree.receive_proposal(
         net.proposal(block, None),
-        fx.leader(r(4)),
+        &FixedLeader(fx.leader(r(4))),
         &net.block_validator(),
     );
     assert!(matches!(
@@ -528,7 +532,7 @@ fn an_orphan_justify_for_another_block_cannot_point_a_fetch_elsewhere() {
     header.header.justify = ParentCertificate::Quorum(net.full_qc(other.round(), other.id()));
     let events = tree.receive_proposal(
         net.proposal(header, None),
-        fx.leader(r(4)),
+        &FixedLeader(fx.leader(r(4))),
         &net.block_validator(),
     );
     assert!(matches!(

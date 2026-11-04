@@ -18,4 +18,4 @@ mod state;
 pub use body::{Body, BodyLimits, Op};
 pub use executor::{ExecutionError, KvExecutor};
 pub use receipt::Receipt;
-pub use state::KvState;
+pub use state::{KvState, LANES, LTHASH_BYTES, LtHash16, SNAPSHOT_VERSION};

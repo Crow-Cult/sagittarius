@@ -33,7 +33,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 sagittarius-testkit.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "rt-multi-thread", "macros", "process"] }
 
 [lints]
 workspace = true

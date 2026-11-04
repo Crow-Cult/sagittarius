@@ -46,6 +46,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/devnet.py
+      # D-97: the baseline harness keeps working (no targets judged in CI).
+      - run: python3 scripts/bench.py --smoke
 
   dependencies:
     name: dependency policy

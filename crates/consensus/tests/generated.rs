@@ -95,12 +95,12 @@ fn run(
             Op::Grow(_) => unreachable!("expanded before running"),
             Op::Propose(i) => tree.receive_proposal(
                 signed.proposals[*i].clone(),
-                fx.leader(pool[*i].round()),
+                &common::NetRule(fx.net),
                 &validator,
             ),
             Op::Fetched(indices) => {
                 let blocks: Vec<Block> = indices.iter().map(|&i| pool[i].to_block()).collect();
-                tree.receive_fetched(blocks, &validator)
+                tree.receive_fetched(blocks, &common::NetRule(fx.net), &validator)
             }
             Op::Observe(i) => tree.observe_qc(&signed.qcs[*i]),
             Op::FailFetch(k) if !fetches.is_empty() => {

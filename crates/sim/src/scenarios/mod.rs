@@ -170,6 +170,8 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
             None => None,
         },
         liveness: fixture.get("liveness") != Some("off"),
+        slow: node_values(fixture, "slow.", powers.len())?,
+        min_led: node_values(fixture, "min_led.", powers.len())?,
     };
     let parts = setup.parts_with(roles);
     match run.scenario.as_str() {
@@ -229,6 +231,27 @@ fn roles_from_fixture(
     Ok((roles, programs))
 }
 
+/// `prefix.N = value` entries for nodes below `nodes`.
+fn node_values<T: std::str::FromStr>(
+    fixture: &Fixture,
+    prefix: &str,
+    nodes: usize,
+) -> Result<Vec<(NodeIndex, T)>, FixtureError> {
+    fixture
+        .entries_with_prefix(prefix)
+        .map(|(key, value)| {
+            let node = key[prefix.len()..]
+                .parse::<NodeIndex>()
+                .ok()
+                .filter(|&n| n < nodes);
+            match (node, value.parse::<T>()) {
+                (Some(node), Ok(v)) => Ok((node, v)),
+                _ => Err(invalid(key, value)),
+            }
+        })
+        .collect()
+}
+
 /// A node's crash and optional restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crash {
@@ -266,6 +289,12 @@ struct Run {
     crashes: Vec<Crash>,
     lanes: Option<usize>,
     liveness: bool,
+    /// `slow.N = ms`: honest node `N` sends everything this much later.
+    slow: Vec<(NodeIndex, u64)>,
+    /// `min_led.N = percent`: honest validator `N` proposes at least this
+    /// share of the finalized blocks in its D-13 views after the activity
+    /// window (D-104).
+    min_led: Vec<(NodeIndex, u32)>,
 }
 
 impl Run {
@@ -292,6 +321,45 @@ impl Run {
         #[allow(clippy::cast_precision_loss)]
         let share = honest as f64 / total as f64;
         share
+    }
+
+    /// D-104: `min_led` validators that proposed too few of the finalized
+    /// blocks in their D-13 views above the activity window, judged on the
+    /// longest honest ledger.
+    fn sidelined<Net: Network<ConsensusMsg>>(
+        &self,
+        parts: &Parts<'_>,
+        cluster: &Cluster<ConsensusNode<'_>, Net>,
+    ) -> Vec<Violation> {
+        let Some(ledger) = cluster
+            .nodes()
+            .filter(|n| !n.byzantine)
+            .map(|n| &n.ledger)
+            .max_by_key(|l| l.len())
+        else {
+            return Vec::new();
+        };
+        let net = parts.net;
+        self.min_led
+            .iter()
+            .filter_map(|&(validator, min_percent)| {
+                let id = net.id(validator);
+                let slots: Vec<_> = ledger
+                    .iter()
+                    .filter(|b| b.height().get() > sagittarius_consensus::WINDOW)
+                    .filter(|b| net.leader_index(b.round()) == validator)
+                    .collect();
+                let led = slots.iter().filter(|b| b.header().proposer == id).count();
+                (slots.is_empty() || led * 100 < slots.len() * min_percent as usize).then_some(
+                    Violation::Sidelined {
+                        validator,
+                        led,
+                        slots: slots.len(),
+                        min_percent,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Runs until the target height (and, with a bound, progress after GST),
@@ -384,6 +452,9 @@ impl Run {
         for (node, program) in std::mem::take(&mut self.programs) {
             cluster.node_mut(node).set_program(program);
         }
+        for &(node, ms) in &self.slow {
+            cluster.node_mut(node).slow_ms = ms;
+        }
         for i in 0..cluster.len() {
             cluster.start(i);
         }
@@ -408,6 +479,7 @@ impl Run {
                 measured_ms: liveness_ms,
             });
         }
+        violations.extend(self.sidelined(parts, &cluster));
         if monitor.first.is_none() && !honest_reach(&cluster, self.height) {
             violations.push(Violation::NoProgress {
                 wanted: self.height,

@@ -21,11 +21,12 @@ use std::fmt;
 use sagittarius_safety::HaltEvidence;
 use sagittarius_types::{
     Block, BlockError, BlockId, BlockValidator, CertError, FetchId, Hasher, Height, ParentRef,
-    Proposal, ProposalError, ProtocolLimits, Round, ValidatedBlock, ValidatedProposal, ValidatorId,
-    VerifiedParent, VerifiedQc, Verifier,
+    Proposal, ProposalError, ProtocolLimits, Round, SignedProposal, ValidatedBlock,
+    ValidatedProposal, ValidatorId, VerifiedParent, VerifiedQc, Verifier,
 };
 
 use crate::orphans::{Orphan, OrphanItem, OrphanPool};
+use crate::reputation::{Activity, ChainMeta, ProposerRule};
 
 /// Resource bounds of the tree (decision D-40).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,8 @@ pub enum PathError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stored {
     block: ValidatedBlock,
+    /// D-103: the chain's activity after this block.
+    activity: Activity,
     children: BTreeSet<BlockId>,
     /// True if it came in unrequested and counts against its round's cap.
     unrequested: bool,
@@ -161,6 +164,8 @@ pub struct BlockTree {
     limits: TreeLimits,
     /// Oldest retained block: genesis, or a finalized block after pruning.
     root: ParentRef,
+    /// D-103: the root's proposer and activity (genesis: none, empty).
+    root_meta: ChainMeta,
     committed: ParentRef,
     /// Every stored block, the root included unless it is genesis.
     blocks: BTreeMap<BlockId, Stored>,
@@ -189,6 +194,10 @@ impl BlockTree {
         Self {
             limits,
             root,
+            root_meta: ChainMeta {
+                height: root.height,
+                ..ChainMeta::default()
+            },
             committed: root,
             blocks: BTreeMap::new(),
             root_children: BTreeSet::new(),
@@ -203,6 +212,29 @@ impl BlockTree {
     }
 
     // ----- queries -------------------------------------------------------
+
+    /// D-103: sets the root's proposer and activity after a restart, from
+    /// the last finalized blocks (see [`Activity::from_chain`]).
+    pub fn set_root_meta(&mut self, proposer: Option<ValidatorId>, activity: Activity) {
+        self.root_meta = ChainMeta {
+            height: self.root.height,
+            proposer,
+            activity,
+        };
+    }
+
+    /// What the on-track leader of the view after block `id` depends on
+    /// (D-102); `None` if the block is neither stored nor the root.
+    pub fn chain_meta(&self, id: &BlockId) -> Option<ChainMeta> {
+        if let Some(s) = self.blocks.get(id) {
+            return Some(ChainMeta {
+                height: s.block.height(),
+                proposer: Some(s.block.header().proposer),
+                activity: s.activity.clone(),
+            });
+        }
+        (*id == self.root.id).then(|| self.root_meta.clone())
+    }
 
     pub fn limits(&self) -> &TreeLimits {
         &self.limits
@@ -363,12 +395,25 @@ impl BlockTree {
     pub fn receive_proposal<H: Hasher, V: Verifier>(
         &mut self,
         proposal: Proposal,
-        leader: ValidatorId,
+        rule: &dyn ProposerRule,
         validator: &BlockValidator<'_, H, V>,
     ) -> TreeEvents {
         let mut events = TreeEvents::default();
         let claimed = validator.block_id(&proposal.block.header);
-        let signed = match validator.verify_proposal_signature(proposal, leader) {
+        // D-102: with `TC_{v-1}` the D-13 leader or its backup proposes,
+        // checked now; on track, the leader depends on the parent, checked
+        // once it is known.
+        let round = proposal.block.header.round;
+        let proposer = proposal.block.header.proposer;
+        let expected = proposal.entry_tc.is_some().then(|| {
+            let backup = rule.backup(round);
+            if proposer == backup {
+                backup
+            } else {
+                rule.d13(round)
+            }
+        });
+        let signed = match validator.verify_proposal_signer(proposal, expected) {
             Ok(signed) => signed,
             Err(e) => {
                 events
@@ -381,8 +426,12 @@ impl BlockTree {
         if let Some(stored) = self.blocks.get(&id) {
             let parent = stored.block.header().parent_id;
             match self.parent_ref(&parent) {
-                Some(parent) if !self.proposed.contains(&id) => {
-                    match validator.validate_signed_proposal(signed, &parent) {
+                Some(parent_ref) if !self.proposed.contains(&id) => {
+                    if let Err(e) = self.check_on_track(&signed, rule) {
+                        events.rejected.push((id, Rejection::InvalidProposal(e)));
+                        return events;
+                    }
+                    match validator.validate_signed_proposal(signed, &parent_ref) {
                         Ok(valid) => {
                             self.proposed.insert(id);
                             events.proposals.push(valid);
@@ -414,10 +463,14 @@ impl BlockTree {
             return events;
         }
         if let Some(parent) = self.parent_ref(&header.parent_id) {
+            if let Err(e) = self.check_on_track(&signed, rule) {
+                events.rejected.push((id, Rejection::InvalidProposal(e)));
+                return events;
+            }
             match validator.validate_signed_proposal(signed, &parent) {
                 Ok(valid) => {
                     let block = valid.block().clone();
-                    self.store(block, Some(valid), !wanted, validator, &mut events);
+                    self.store(block, Some(valid), !wanted, rule, validator, &mut events);
                 }
                 Err(e) => events.rejected.push((id, Rejection::InvalidProposal(e))),
             }
@@ -433,6 +486,7 @@ impl BlockTree {
     pub fn receive_fetched<H: Hasher, V: Verifier>(
         &mut self,
         blocks: Vec<Block>,
+        rule: &dyn ProposerRule,
         validator: &BlockValidator<'_, H, V>,
     ) -> TreeEvents {
         let mut events = TreeEvents::default();
@@ -461,7 +515,7 @@ impl BlockTree {
             }
             if let Some(parent) = self.parent_ref(&block.header.parent_id) {
                 match validator.validate_block(block, &parent) {
-                    Ok(valid) => self.store(valid, None, false, validator, &mut events),
+                    Ok(valid) => self.store(valid, None, false, rule, validator, &mut events),
                     Err(e) => events.rejected.push((id, Rejection::InvalidBlock(e))),
                 }
             } else {
@@ -479,6 +533,7 @@ impl BlockTree {
     pub fn receive_committed<H: Hasher, V: Verifier>(
         &mut self,
         mut blocks: Vec<Block>,
+        rule: &dyn ProposerRule,
         validator: &BlockValidator<'_, H, V>,
     ) -> TreeEvents {
         let mut events = TreeEvents::default();
@@ -493,7 +548,7 @@ impl BlockTree {
                 break;
             };
             match validator.validate_block(block, &parent) {
-                Ok(valid) => self.store(valid, None, false, validator, &mut events),
+                Ok(valid) => self.store(valid, None, false, rule, validator, &mut events),
                 Err(e) => {
                     events.rejected.push((id, Rejection::InvalidBlock(e)));
                     break;
@@ -696,6 +751,7 @@ impl BlockTree {
         block: ValidatedBlock,
         proposal: Option<ValidatedProposal>,
         unrequested: bool,
+        rule: &dyn ProposerRule,
         validator: &BlockValidator<'_, H, V>,
         events: &mut TreeEvents,
     ) {
@@ -714,16 +770,23 @@ impl BlockTree {
                 let qc = qc.clone();
                 self.index_qc(&qc, events);
             }
-            if let Some(stored) = self.blocks.get_mut(&parent) {
+            let parent_height = Height::new(block.height().get().saturating_sub(1));
+            let activity = if let Some(stored) = self.blocks.get_mut(&parent) {
                 stored.children.insert(id);
-            } else if parent == self.root.id {
+                stored.activity.extend(block.justify(), parent_height)
+            } else {
+                // `check_attachable` passed, so the parent is the root.
                 self.root_children.insert(id);
-            }
+                self.root_meta
+                    .activity
+                    .extend(block.justify(), parent_height)
+            };
             self.unwant(&id);
             self.blocks.insert(
                 id,
                 Stored {
                     block: block.clone(),
+                    activity,
                     children: BTreeSet::new(),
                     unrequested,
                 },
@@ -745,6 +808,12 @@ impl BlockTree {
             for (child_id, orphan) in self.orphans.take_children(&id).into_iter().rev() {
                 match orphan.item {
                     OrphanItem::Proposal(signed) => {
+                        if let Err(e) = self.check_on_track(&signed, rule) {
+                            events
+                                .rejected
+                                .push((child_id, Rejection::InvalidProposal(e)));
+                            continue;
+                        }
                         match validator.validate_signed_proposal(*signed, &parent_ref) {
                             Ok(valid) => {
                                 let child = valid.block().clone();
@@ -763,6 +832,32 @@ impl BlockTree {
                     }
                 }
             }
+        }
+    }
+
+    /// D-102: a proposal without `TC_{v-1}` must come from the on-track
+    /// leader after its parent, which is stored (or the root).
+    fn check_on_track(
+        &self,
+        signed: &SignedProposal,
+        rule: &dyn ProposerRule,
+    ) -> Result<(), ProposalError> {
+        let proposal = signed.proposal();
+        if proposal.entry_tc.is_some() {
+            return Ok(());
+        }
+        let header = &proposal.block.header;
+        let Some(parent) = self.chain_meta(&header.parent_id) else {
+            return Ok(()); // Not attachable; refused by the caller.
+        };
+        let expected = rule.on_track(header.round, &parent);
+        if header.proposer == expected {
+            Ok(())
+        } else {
+            Err(ProposalError::WrongLeader {
+                expected,
+                found: header.proposer,
+            })
         }
     }
 

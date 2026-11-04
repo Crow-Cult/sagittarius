@@ -17,6 +17,9 @@
 //! corrupt=100                       per mille: flip a byte in the encoding
 //! impersonate                       also send votes relabeled as others'
 //! flood=50                          send every message 50 times
+//! omit=3                            leave validator 3's vote out of the
+//!                                   QC in its own proposals when the rest
+//!                                   still reach quorum, and re-sign (D-103)
 //! ```
 //!
 //! Words combine left to right: `withhold=votes replay=300`.
@@ -24,8 +27,12 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
+use sagittarius_crypto::Blake3Hasher;
 use sagittarius_testkit::TestNetwork;
-use sagittarius_types::{ConsensusMsg, Encode, decode_exact_with};
+use sagittarius_types::{
+    CertificateProof, ConsensusMsg, Encode, ParentCertificate, Proposal, QuorumCertificate,
+    SignerBitmap, decode_exact_with,
+};
 
 use crate::node::NodeIndex;
 use crate::rng::Rng;
@@ -178,6 +185,10 @@ pub enum Step {
     Impersonate,
     /// Send every message this many times (a resource flood, D-58).
     Flood(u32),
+    /// Drop this validator's signature from the `justify` of own proposals
+    /// whenever the remaining signers still reach quorum, then re-sign: an
+    /// attempt to make an honest validator look inactive (D-103).
+    Omit(usize),
 }
 
 /// A Byzantine program: steps applied left to right, with counters.
@@ -282,6 +293,7 @@ impl Program {
                 out.push((delay, msg));
                 out
             }
+            Step::Omit(victim) => vec![(delay, omit(env, *victim, msg, &mut self.stats))],
             Step::Flood(copies) => {
                 let copies = (*copies).max(1);
                 self.stats.flooded += u64::from(copies - 1);
@@ -354,6 +366,7 @@ impl std::str::FromStr for Program {
                 "replay" => Step::Replay(permille(key, value)?),
                 "corrupt" => Step::Corrupt(permille(key, value)?),
                 "impersonate" => Step::Impersonate,
+                "omit" => Step::Omit(value.parse().map_err(|_| format!("bad omit `{value}`"))?),
                 "flood" => Step::Flood(
                     value
                         .parse()
@@ -369,6 +382,57 @@ impl std::str::FromStr for Program {
         }
         Ok(Self::new(steps))
     }
+}
+
+/// [`Step::Omit`] on one message.
+fn omit(env: &Env<'_>, victim: usize, msg: ConsensusMsg, stats: &mut Stats) -> ConsensusMsg {
+    let ConsensusMsg::Proposal(proposal) = &msg else {
+        return msg;
+    };
+    let ParentCertificate::Quorum(qc) = &proposal.block.header.justify else {
+        return msg;
+    };
+    if !qc.signers.contains(victim) {
+        return msg;
+    }
+    let net = env.net;
+    let set = net.set();
+    let power: u128 = qc
+        .signers
+        .iter()
+        .filter(|&i| i != victim)
+        .map(|i| u128::from(net.power(i)))
+        .sum();
+    if power < set.quorum() {
+        return msg;
+    }
+    let CertificateProof::Individual(signatures) = &qc.proof;
+    let kept: Vec<_> = qc
+        .signers
+        .iter()
+        .zip(signatures)
+        .filter(|(i, _)| *i != victim)
+        .map(|(_, sig)| *sig)
+        .collect();
+    let Ok(signers) =
+        SignerBitmap::from_indices(qc.signers.iter().filter(|&i| i != victim), set.len())
+    else {
+        return msg;
+    };
+    let mut block = proposal.block.clone();
+    block.header.justify = ParentCertificate::Quorum(QuorumCertificate {
+        signers,
+        proof: CertificateProof::Individual(kept),
+        ..qc.clone()
+    });
+    stats.forged += 1;
+    ConsensusMsg::Proposal(Box::new(Proposal::sign(
+        block,
+        proposal.entry_tc.clone(),
+        net.signer(env.validator),
+        &Blake3Hasher,
+        net.context(),
+    )))
 }
 
 impl fmt::Display for Program {
@@ -394,6 +458,7 @@ impl fmt::Display for Program {
                 Step::Corrupt(p) => format!("corrupt={p}"),
                 Step::Impersonate => "impersonate".to_string(),
                 Step::Flood(n) => format!("flood={n}"),
+                Step::Omit(v) => format!("omit={v}"),
             })
             .collect();
         f.write_str(&words.join(" "))
@@ -412,6 +477,7 @@ mod tests {
             "delay=proposals,newviews:300 replay=200",
             "split=1,2 corrupt=100 impersonate",
             "flood=50",
+            "omit=3",
         ] {
             let p: Program = text.parse().unwrap();
             assert_eq!(p.to_string(), text);

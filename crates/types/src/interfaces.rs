@@ -5,6 +5,7 @@
 
 use crate::block::ValidatedBlock;
 use crate::cert::{VerifiedParent, VerifiedQc};
+use crate::codec::{Decode, DecodeError, DecodeLimits, Encode, Reader};
 use crate::primitives::{BlockId, CommitId, Digest, Height, JournalSequence};
 
 /// Outcome of applying one committed block.
@@ -16,6 +17,47 @@ pub struct ExecutionResult {
     pub state_root: Digest,
     /// One opaque receipt per payload entry, in payload order.
     pub receipts: Vec<Vec<u8>>,
+}
+
+/// An executor's state after the block at `height` (D-100): enough to resume
+/// applying at `height + 1` without replaying history. `state` is the
+/// executor's own versioned canonical encoding; `restore` refuses it unless
+/// it recomputes to `state_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorSnapshot {
+    pub height: Height,
+    pub block_id: BlockId,
+    pub state_root: Digest,
+    pub state: Vec<u8>,
+}
+
+impl ExecutorSnapshot {
+    /// `height ‖ block_id ‖ state_root ‖ state` (the state unprefixed, to the end).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(72 + self.state.len());
+        self.height.encode(&mut out);
+        self.block_id.encode(&mut out);
+        self.state_root.encode(&mut out);
+        out.extend_from_slice(&self.state);
+        out
+    }
+
+    /// # Errors
+    ///
+    /// If `bytes` is shorter than the fixed header.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut reader = Reader::new(bytes, DecodeLimits::new(0, 0));
+        let height = Height::decode(&mut reader)?;
+        let block_id = BlockId::decode(&mut reader)?;
+        let state_root = Digest::decode(&mut reader)?;
+        let state = reader.take(reader.remaining())?.to_vec();
+        Ok(Self {
+            height,
+            block_id,
+            state_root,
+            state,
+        })
+    }
 }
 
 /// Deterministic state machine over committed blocks.
@@ -31,6 +73,19 @@ pub trait Executor {
 
     /// Height of the last applied block; genesis is height 0.
     fn applied_height(&self) -> Height;
+
+    /// The state after the last applied block; `None` before the first.
+    fn snapshot(&self) -> Option<ExecutorSnapshot>;
+
+    /// Replaces the state with `snapshot`'s, as if every block up to its
+    /// height had been applied. Re-applying the snapshot's own block then
+    /// returns its root with no receipts.
+    ///
+    /// # Errors
+    ///
+    /// If the state does not decode or does not recompute to the snapshot's
+    /// root; the executor is then unchanged.
+    fn restore(&mut self, snapshot: &ExecutorSnapshot) -> Result<(), Self::Error>;
 }
 
 /// Ordered, durable log of safety records (votes, timeouts, locks).

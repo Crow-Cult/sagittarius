@@ -16,5 +16,5 @@ pub use ed25519::{
     Ed25519Signer, Ed25519Verifier, KeyError, VerifyError, validate_public_key, verify,
 };
 pub use hash::{Blake3Hasher, Blake3IdScheme, digest, validator_set_hash};
-pub use leader::leader;
+pub use leader::{leader, leader_among};
 pub use sagittarius_types::Domain;

@@ -129,17 +129,19 @@ acknowledgment, emit `SignAuthorized`, wait for the signature, then send.
 | --- | --- | --- | --- | --- |
 | T1 | Valid `QC_w(B)` observed (from a proposal, vote collection, `NewView`, or sync) | — | If `w > high_qc.view`: `high_qc := QC_w(B)`. | Run C1 on `B`. If `w + 1 > current_view`: E1 with entry `Qc(w)`. |
 | T2 | Valid `TC_w` received or formed | `w + 1 > current_view` | — | Broadcast `TC_w` (once). E1 with entry `Tc(w)`. |
-| E1 | Enter view `v` | `v > current_view` | `current_view := v`; reset vote and timeout collectors below `v`. | Cancel the old view timer; arm `ViewTimer(v)`. If the entry was `Tc(v-1)`: send `NewView(v, high_qc)` to `leader(v)`. If self is `leader(v)`: P1. |
+| E1 | Enter view `v` | `v > current_view` | `current_view := v`; reset vote collectors below `v - 2` and timeout collectors below `v`. | Cancel the old view timer; arm `ViewTimer(v)`. If the entry was `Tc(v-1)`: send `NewView(v, high_qc)` to `d13(v)` unless self; if self is `d13(v)`: P1; if self is `backup(v)`: arm `Backup(v)` at `wait(high_qc) + 2Δ`. If the entry was `Qc(v-1)` and self is `onTrack(v)` after `B_{v-1}`: P1 (once `B_{v-1}` is known, D-102). |
 | P1 | Leader starts view `v` | self is `leader(v)` | — | If `high_qc.view == v - 1`: P2 now. Otherwise arm `LeaderWait(v)` at `entry_time + wait(high_qc)` (see [view timer](#view-timer)). |
 | P1a | `high_qc` rises while waiting | `current_view == v`, not yet proposed in `v` | — | If `high_qc.view == v - 1`: P2 now. Otherwise move the `LeaderWait(v)` deadline to `entry_time + wait(high_qc)`; if that time has passed, P2 now. |
 | P1b | `LeaderWait(v)` fires | `current_view == v`, not yet proposed in `v` | — | P2. |
-| P2 | Propose in view `v` | not `halted`; `v > last_proposed_view` | Intent: `last_proposed_view := v`. | Request a payload; build `B` with `parent = high_qc.block`, `round = v`, `justify = high_qc`; attach `entry_tc = TC_{v-1}` if `high_qc.view != v - 1`. Persist, then sign, then broadcast. |
-| V1 | Valid proposal for `B` in round `v` | `proposer == leader(v)`; entry evidence valid (`B.justify.view == v - 1` or `entry_tc` is `TC_{v-1}`); ancestry and payload available (else emit fetch and buffer) | — | Run T1 on `B.justify` and T2 on `entry_tc`, then V2. |
-| V2 | Vote decision | not `halted`; `v == current_view`; `v > last_voted_view`; `B.justify.view >= locked_qc.view` | Intent: `last_voted_view := v`, `locked_qc := B.justify`. | Persist, then sign, then send `Vote` to `leader(v + 1)`. |
-| Q1 | Valid vote for `(v, block_id)` | self is `leader(v + 1)`; no duplicate voter | Add to the collector. | On reaching quorum power: form `QC_v`, then T1. |
+| B1 | `Backup(v)` fires (D-102) | `current_view == v`, entered by `TC_{v-1}`, no valid proposal for `v` seen | — | P2. |
+| P2 | Propose in view `v` | not `halted`; `v > last_proposed_view` | Intent: `last_proposed_view := v`. | On track, wait up to Δ for the votes of validators at risk of dropping out of the activity window (D-103). Request a payload; build `B` with `parent = high_qc.block`, `round = v`, `justify` = the QC for `high_qc.block` from every vote collected (D-103); attach `entry_tc = TC_{v-1}` exactly when the view was entered by it. Persist, then sign, then broadcast. |
+| V1 | Valid proposal for `B` in round `v` | Without `entry_tc`: `B.justify.view == v - 1` and `proposer == onTrack(v)` after the parent. With `entry_tc == TC_{v-1}`: `proposer` is `d13(v)` or `backup(v)` (D-102). Ancestry and payload available (else emit fetch and buffer) | — | Run T1 on `B.justify` and T2 on `entry_tc`, then V2. |
+| V2 | Vote decision | not `halted`; `v == current_view`; `v > last_voted_view`; `B.justify.view >= locked_qc.view` | Intent: `last_voted_view := v`, `locked_qc := B.justify`. | Persist, then sign, then send `Vote` to `onTrack(v + 1)` after `B`, `d13(v + 2)`, and `B.proposer` (D-98, D-102). |
+| Q1 | Valid vote for `(v, block_id)` | `v` within two views below and `VOTE_WINDOW` above `current_view`; no duplicate voter | Add to the collector, also after quorum and before the block is known. | Once at quorum power, if self is `onTrack(v + 1)` (from `v + 1 >= current_view`), `d13(v + 2)` (from `v + 2 >= current_view`), or `B.proposer` (from `v + 1 >= current_view`): form `QC_v`, then T1; if not `onTrack(v + 1)`, arm `Relay(v)` for Δ. |
+| R1 | `Relay(v)` fires (D-98) | `current_view <= v + 1` | — | Broadcast `NewView(v + 1, QC_v)`. |
 | O1 | `ViewTimer(v)` fires | not `halted`; `v == current_view` | Intent: `last_voted_view := max(last_voted_view, v)`. | Persist, then sign, then broadcast `Timeout(v)` with the current `high_qc` attached. Re-arm a retransmission timer; retransmissions attach the `high_qc` current at the time. |
 | O2 | Valid `Timeout(w)` from another validator | First, for any `w`: if the attached `high_qc` is a valid QC, T1 on it (D-69). Then: `w >= current_view`; no duplicate sender | Add to the collector for `w`. | At weak-quorum power with no own timeout for `w`: send own `Timeout(w)` as in O1. At quorum power: form `TC_w`, then T2. |
-| N1 | Valid `NewView(v, qc)` | self is `leader(v)` | — | T1 on `qc`. |
+| N1 | Valid `NewView(v, qc)` | — | — | T1 on `qc` (for the leader it gathers `high_qc`; for others it carries a relayed QC). |
 | C1 | Commit check on certified block `B'` with parent `B` | `B'.round == B.round + 1`, i.e. `B'.justify.view + 1 == B'.round` | — | If `B` is above `committed_tip`: emit `PersistFinality` for `B` and every uncommitted ancestor, in height order. Missing ancestors produce fetch effects; commit waits for them. If `B` does not extend `committed_tip`: H1. |
 | H1 | Two valid QCs with equal `(epoch, view)` and different `block_id`, or a commit that does not extend `committed_tip` | — | `halted := true`. | Persist the evidence and the flag atomically. Stop voting, proposing, and timing out; keep committed history and keep answering sync requests. Leaving this state requires operator action. |
 
@@ -189,7 +191,26 @@ leader = first validator i in canonical order whose cumulative power through i e
 Each validator leads a view with probability `power / W`, up to a bias below
 `W / 2^256`. `set_hash` is fixed at genesis, so no participant can grind the
 schedule. The schedule is public in advance, which makes upcoming leaders
-targets for denial of service; that is accepted for the MVP.
+targets for denial of service; that is accepted for the MVP. This is `d13(v)`.
+
+### Leader reputation (D-102 to D-104)
+
+`sample(v, E)` is the same digest reduced modulo the power of an eligible subset
+`E` and walked over `E` in canonical order; `sample(v, everyone) == d13(v)`.
+
+- **Activity.** A validator is active after block `P` at height `H` if it signed
+  the `justify` QC of one of the last `W = 10` blocks of `P`'s chain (heights
+  `H - W` to `H - 1` certified). Genesis counts everyone for the first `W`
+  heights. It is a function of the chain, carried per block from the parent.
+- **On track.** `onTrack(v)` after `P = B_{v-1}` is `d13(v)` if that validator is
+  active; otherwise `sample(v, active \ {P.proposer})` (all active if that leaves
+  none). Active validators keep exactly their D-13 views.
+- **After a timeout certificate.** `d13(v)` leads; `backup(v) = sample(v,
+  everyone \ {d13(v)})` proposes too if it has seen no valid proposal `2Δ` after
+  its own leader wait.
+- **Full QCs.** A leader puts every vote it collected for the parent into its
+  `justify`, and on track waits up to Δ for validators that voted the previous
+  time it formed a QC and would otherwise not be active after the new block.
 
 ## View timer
 
@@ -235,9 +256,11 @@ The argument is on paper; it is tested in the simulator (M3), not model-checked.
   honest node's `high_qc`, but not its lock.
 - **Timer bound.** Honest nodes enter `v` up to `δ` before the leader. The
   proposal reaches them by `wait + δ` after the leader's entry, so each honest
-  timer must exceed `wait + 2δ`. With the leader holding QC `q`, no honest node
-  can hold `QC_{v-1}` (only `leader(v)` receives view `v-1` votes), so every
-  honest `k >= 1` and every honest timer is at least `1.5 · base`.
+  timer must exceed `wait + 2δ`. If some honest node holds `QC_{v-1}` (the
+  second collector or the proposer may form it, D-98), its relay reaches the
+  leader within `Δ + δ` and P1a proposes at once, before any honest timer of at
+  least `base >= 4Δ` expires. Otherwise every honest `k >= 1` and every honest
+  timer is at least `1.5 · base`.
   - If `δ <= Δ`: the wait is at least `2Δ >= 2δ`. When it equals `2Δ`, honest
     timers satisfy `1.5 · base >= 6Δ > 2Δ + 2δ`. When it equals `d_k / 3`, the
     leader's `k` is at most every honest `k` after P1a, so honest timers are at
@@ -248,13 +271,22 @@ The argument is on paper; it is tested in the simulator (M3), not model-checked.
     real delays of up to 5 s. If Byzantine nodes keep revealing recent
     certificates to keep `k` small, adaptation is not guaranteed; progress then
     relies on `δ <= Δ`.
-- **Commit.** Direct commit of the block from view `v` requires `leader(v+1)` to
-  form `QC_v` and propose, and `leader(v+2)` to form `QC_{v+1}` and publish it.
-  With rotating leaders this needs three consecutive honest leaders after GST.
-  This is the BeeGees limitation; the MVP accepts it and records it as a known
-  liveness cost. Under stake-weighted sampling each window of three views has
-  honest leaders with probability above `(2/3)^3 ≈ 0.30`, so commits arrive in
-  expectation rather than within a fixed worst-case number of views.
+- **Commit.** Direct commit of the block from view `v` needs the views `v` and
+  `v + 1` to have honest leaders and the QC of `v + 1` to form, which the leader
+  of `v + 2` or that of `v + 3` (the second collector) can do: the leader
+  pattern `H H H` or `H H F H` (D-98, D-101). This is the BeeGees limitation;
+  the MVP accepts it. Commits arrive in expectation rather than within a fixed
+  worst-case number of views; the simulator's bound uses `K` views for the
+  pattern to occur with probability `1 - 10^-9`.
+- **Reputation (D-105).** Views entered by a timeout certificate keep `d13(v)`,
+  and on-track views keep it whenever that validator is active, so only views of
+  inactive validators change hands, to active ones. Once every honest validator
+  that is up is active, each view's leader is honest with probability at least
+  `p`, as without reputation. Honest on-track leaders' full QCs, with the wait
+  for validators at the edge of the window, make that so within `W` views after
+  GST, so the bound becomes `(1 + W + K) · (cap + 2Δ)`. With crash faults only,
+  a down validator stops being chosen once the window passes, and its views stop
+  timing out.
 
 - **Views split by a missing QC (D-69).** An honest node can enter a view
   through a QC the others never received: the message that carried it was lost
@@ -443,6 +475,26 @@ frame    = len u32 ‖ seq u64 ‖ crc32c(len ‖ seq) u32 ‖ SafetyRecord [len
 `crc32c` is CRC-32C (Castagnoli, reflected, initial value and final XOR
 `0xFFFFFFFF`; check value `0xE3069283`). Sequences start at 1 and step by one
 within the file; a compacted journal starts at its last record's sequence.
+
+### Toy state root and checkpoints (D-99, D-100)
+
+Local and uncertified (D-19); golden vectors `exec_state_root*` and `exec_snapshot`.
+
+```text
+element    = 0x00 ‖ account [32] ‖ Bytes(key) ‖ Bytes(value)        (an entry)
+           | 0x01 ‖ account [32] ‖ nonce u64                         (a nonce, when > 0)
+lanes(e)   = BLAKE3 XOF(StateElement domain, e), 2,048 bytes as 1,024 u16 little-endian
+acc        = Σ lanes(e) over every current element, lane-wise mod 2^16 (LtHash16)
+state_root = BLAKE3(StateRoot domain, height u64 ‖ block_id [32] ‖ acc as 2,048 bytes)
+state      = 0x01 ‖ Vec(account ‖ Bytes(key) ‖ Bytes(value)) ‖ Vec(account ‖ nonce u64),
+             both in key order
+snapshot   = height u64 ‖ block_id [32] ‖ state_root [32] ‖ state
+```
+
+A write removes the old element's lanes and adds the new one's. Every 1,000
+finalized heights the node stores the snapshot in the block store (the newest two
+are kept); on restart it takes the newest whose block is the finalized block at its
+height and whose root recomputes from its contents, and replays only later blocks.
 
 ## Safety model check
 

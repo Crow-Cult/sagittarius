@@ -198,6 +198,19 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         .map(|v| u8::try_from(net.leader_index(Round::new(v))).unwrap())
         .collect();
     emit("leader_indices_v1_v32", &leaders);
+    // Leader reputation (D-104): the sample among a subset.
+    for (name, mask) in [
+        ("leader_among_without_0_v1_v32", [false, true, true, true]),
+        ("leader_among_1_3_v1_v32", [false, true, false, true]),
+    ] {
+        let among: Vec<u8> = (1..=32)
+            .map(|v| {
+                let chosen = net.genesis().leader_among(Round::new(v), &mask).unwrap();
+                u8::try_from(net.set().index_of(&chosen.id()).unwrap()).unwrap()
+            })
+            .collect();
+        emit(name, &among);
+    }
 
     // Toy executor (D-52): body, transaction, receipts, state root.
     let body = Body::new(vec![
@@ -238,8 +251,8 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     }
     let account = account_id(&Blake3Hasher, &exec_tx.sender);
     let mut state = KvState::default();
-    state.advance_nonce(account);
-    state.apply(account, body.ops);
+    state.advance_nonce(&Blake3Hasher, account);
+    state.apply(&Blake3Hasher, account, body.ops);
     let height = Height::new(1);
     emit(
         "exec_state_root_preimage",
@@ -249,6 +262,14 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         "exec_state_root",
         state.root(&Blake3Hasher, height, &block1_id).as_bytes(),
     );
+    emit("exec_state_snapshot", &state.to_bytes());
+    let snapshot = sagittarius_types::ExecutorSnapshot {
+        height,
+        block_id: block1_id,
+        state_root: state.root(&Blake3Hasher, height, &block1_id),
+        state: state.to_bytes(),
+    };
+    emit("exec_snapshot", &snapshot.to_bytes());
 
     // Transport (D-75).
     let noise_key = [0x42u8; 32];

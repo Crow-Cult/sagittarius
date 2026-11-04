@@ -10,6 +10,7 @@
 //! | `finalized` | height | block ID |
 //! | `proofs` | batch tip height | `tip_qc ‖ child Block ‖ child_qc` (D-65) |
 //! | `meta` | `"tip"` | `height u64 ‖ block ID` |
+//! | `snapshots` | height | executor snapshot bytes (D-100), newest two |
 //!
 //! A finality batch is one durable transaction; inserting a block, indexing
 //! a QC, and pruning are not forced to disk (losing them costs liveness only,
@@ -41,6 +42,9 @@ const PENDING: TableDefinition<&[u8; 32], u64> = TableDefinition::new("pending")
 const QCS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("qcs");
 const FINALIZED: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("finalized");
 const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
+const SNAPSHOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("snapshots");
+/// Executor snapshots kept: the newest, and one to fall back on.
+pub const SNAPSHOTS_KEPT: usize = 2;
 const TIP: &str = "tip";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +178,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             txn.open_table(QCS).map_err(engine)?;
             txn.open_table(FINALIZED).map_err(engine)?;
             txn.open_table(PROOFS).map_err(engine)?;
+            txn.open_table(SNAPSHOTS).map_err(engine)?;
         }
         txn.commit().map_err(engine)?;
         let genesis = ParentRef::genesis(validator.certs().genesis_id());
@@ -431,6 +436,57 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             self.failed = true;
         }
         result
+    }
+
+    /// Stores an executor snapshot taken after the finalized block at
+    /// `height` (D-100), in one durable transaction, and drops all but the
+    /// newest [`SNAPSHOTS_KEPT`]. The bytes are opaque here: whoever loads
+    /// them checks them against the finalized chain.
+    ///
+    /// # Errors
+    ///
+    /// If `height` is above the finalized tip, or the engine fails.
+    pub fn put_snapshot(&mut self, height: Height, bytes: &[u8]) -> Result<(), DbError> {
+        if height == Height::ZERO || height > self.tip.height {
+            return Err(DbError::NotRetained {
+                from: height,
+                to: height,
+            });
+        }
+        self.write(Durability::Immediate, |txn| {
+            let mut table = txn.open_table(SNAPSHOTS).map_err(engine)?;
+            table.insert(height.get(), bytes).map_err(engine)?;
+            let heights: Vec<u64> = table
+                .iter()
+                .map_err(engine)?
+                .map(|e| e.map(|(h, _)| h.value()).map_err(engine))
+                .collect::<Result<_, _>>()?;
+            for old in heights.iter().rev().skip(SNAPSHOTS_KEPT) {
+                table.remove(*old).map_err(engine)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Stored executor snapshots, newest first.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn snapshots(&self) -> Result<Vec<(Height, Vec<u8>)>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(SNAPSHOTS).map_err(engine)?;
+        let mut out = table
+            .iter()
+            .map_err(engine)?
+            .map(|e| {
+                e.map(|(h, b)| (Height::new(h.value()), b.value().to_vec()))
+                    .map_err(engine)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     pub fn is_failed(&self) -> bool {

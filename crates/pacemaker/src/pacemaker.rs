@@ -11,18 +11,45 @@ use sagittarius_types::{
 use crate::collector::{Insert, TimeoutCollector};
 use crate::timer::ViewTiming;
 
-/// `leader(epoch, view)` for the pacemaker's epoch (decision D-13).
+/// `leader(epoch, view)` for the pacemaker's epoch (decision D-13), and
+/// the reputation schedule's sampling over a subset (D-102 to D-104).
 ///
 /// The stake-weighted schedule lives in `sagittarius-crypto`, which the
 /// pacemaker must not depend on; the runtime supplies it through this trait.
-/// It must be a pure function of `view`.
+/// Both methods must be pure functions of their arguments.
 pub trait LeaderSchedule {
+    /// The D-13 leader of `view`.
     fn leader(&self, view: Round) -> ValidatorId;
+
+    /// The D-13 stake-weighted sample for `view` restricted to the
+    /// validators whose set index is `true` in `eligible`; `None` if none is.
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId>;
+
+    /// The leader of `view` as entered with `entry` (D-102): consensus
+    /// supplies the on-track leader for `Entry::Qc`; `None` when it cannot
+    /// tell yet (the certified block is not known). The default is D-13.
+    fn leader_for(&self, view: Round, entry: Entry) -> Option<ValidatorId> {
+        let _ = entry;
+        Some(self.leader(view))
+    }
+
+    /// D-102: the backup proposer of a view entered by timeout certificate,
+    /// which proposes only if the D-13 leader has not 2Δ after its own wait.
+    /// The default has none.
+    fn backup(&self, view: Round) -> Option<ValidatorId> {
+        let _ = view;
+        None
+    }
 }
 
+/// A plain function of the view: D-13 only, without reputation (tests).
 impl<F: Fn(Round) -> ValidatorId> LeaderSchedule for F {
     fn leader(&self, view: Round) -> ValidatorId {
         self(view)
+    }
+
+    fn leader_among(&self, view: Round, _eligible: &[bool]) -> Option<ValidatorId> {
+        Some(self(view))
     }
 }
 
@@ -79,6 +106,9 @@ pub enum TimerKind {
     LeaderWait { view: Round, after_ms: u64 },
     /// Resend the node's own timeout for the view (O1).
     Retransmit(Round),
+    /// D-102: as the backup proposer of a view entered by TC, propose if the
+    /// D-13 leader has not.
+    Backup(Round),
 }
 
 /// Why the pacemaker stopped. A stopped pacemaker ignores every input.
@@ -118,6 +148,9 @@ pub enum Action {
         view: Round,
         entry_tc: Option<VerifiedTc>,
     },
+    /// D-102: as the backup proposer of `view` (entered by `TC_{view-1}`),
+    /// propose unless a valid proposal for `view` was already seen.
+    ProposeAsBackup { view: Round },
     /// O1 or O2: authorize, persist, sign, and broadcast `Timeout(view)`. Once
     /// signed, consensus feeds the verified timeout back through
     /// [`Pacemaker::on_timeout`] so that it counts toward `TC_view`.
@@ -350,6 +383,10 @@ impl Pacemaker {
                 }
                 self.reevaluate_wait(&mut out);
             }
+            TimerKind::Backup(view) if view == self.current_view && !self.proposed => {
+                self.proposed = true;
+                out.push(Action::ProposeAsBackup { view });
+            }
             TimerKind::Retransmit(view) if view == self.current_view => {
                 out.push(Action::RetransmitTimeout { view });
                 self.arm(TimerKind::Retransmit(view), self.view_timer_ms, &mut out);
@@ -417,14 +454,47 @@ impl Pacemaker {
             self.arm(TimerKind::Retransmit(view), self.view_timer_ms, out);
         }
 
-        let leader = env.leaders.leader(view);
-        let is_leader = leader == self.config.self_id;
+        // D-102: after a timeout certificate the D-13 leader leads; after
+        // `QC_{v-1}` the on-track leader, which consensus may not know yet.
+        let is_leader = env.leaders.leader_for(view, entry) == Some(self.config.self_id);
         if entry == Entry::Tc && !is_leader {
+            let leader = env.leaders.leader(view);
             out.push(Action::SendNewView { view, leader });
         }
         if is_leader {
             self.start_leading(out);
+        } else if entry == Entry::Tc && env.leaders.backup(view) == Some(self.config.self_id) {
+            let k = ViewTiming::backoff_exponent(view, self.high_qc_view);
+            let delta = self.config.timing.timing().delta_ms;
+            let after = self
+                .config
+                .timing
+                .leader_wait_ms(k)
+                .saturating_add(delta.saturating_mul(2));
+            self.arm(TimerKind::Backup(view), after, out);
         }
+    }
+
+    /// D-102: consensus learned that this node is the on-track leader of the
+    /// current view only after entering it (the certified block arrived
+    /// late). Starts leading if the view was entered by QC and nothing was
+    /// proposed or waited for yet.
+    pub fn lead_on_track(&mut self, view: Round) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.stopped.is_none()
+            && view == self.current_view
+            && self.entry_tc.is_none()
+            && !self.proposed
+            && self.leader_wait.is_none()
+        {
+            self.start_leading(&mut out);
+        }
+        out
+    }
+
+    /// Whether this node proposed in the current view.
+    pub fn proposed(&self) -> bool {
+        self.proposed
     }
 
     /// P1: propose at once on `QC_{v-1}`, otherwise start the leader wait.

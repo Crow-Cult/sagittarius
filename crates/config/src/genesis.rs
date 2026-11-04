@@ -198,6 +198,12 @@ impl ValidatedGenesis {
         leader(&self.validator_set, &self.set_hash, view)
     }
 
+    /// D-104: the D-13 sample for `view` among `eligible` validators (by set
+    /// index); `None` if none is eligible.
+    pub fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<&Validator> {
+        sagittarius_crypto::leader_among(&self.validator_set, &self.set_hash, view, eligible)
+    }
+
     pub fn cert_verifier<'a, V: Verifier>(&'a self, verifier: &'a V) -> CertVerifier<'a, V> {
         CertVerifier::new(self.context, &self.validator_set, self.genesis_id, verifier)
     }

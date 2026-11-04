@@ -7,9 +7,9 @@
 //! signature verification is deterministic and happens here, signing never
 //! does (it is the `SignAuthorized` effect).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use sagittarius_pacemaker::{Action, Env, LeaderSchedule, Pacemaker, PacemakerConfig};
+use sagittarius_pacemaker::{Action, Entry, Env, LeaderSchedule, Pacemaker, PacemakerConfig};
 use sagittarius_safety::{
     Authorization, DurableIntent, HaltEvidence, Recovered, Refusal, SafetyIntent, SafetyRecord,
     SafetyRules, Signed,
@@ -23,6 +23,7 @@ use sagittarius_types::{
     VerifiedVote, Verifier,
 };
 
+use crate::reputation::{Activity, ChainMeta, Reputation, on_track_leader};
 use crate::tree::{BlockTree, TreeEvents, TreeLimits};
 use crate::votes::VoteCollector;
 
@@ -147,6 +148,11 @@ const LOCK_REFUSALS_KEPT: usize = 64;
 /// Range fetch IDs have the top bit set, so they never collide with the
 /// tree's ancestor fetch IDs.
 const RANGE_FETCH: u64 = 1 << 63;
+/// Timer IDs of QC relays (D-98) have the top bit set; the pacemaker's
+/// count up from 1 and never reach it.
+const RELAY_TIMER: u64 = 1 << 63;
+/// Timer IDs of a leader's wait for at-risk votes (D-103): bit 62.
+const GRACE_TIMER: u64 = 1 << 62;
 
 /// Result of one transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +181,9 @@ struct Proposing {
     view: Round,
     request: RequestId,
     payload: Option<InlinePayload>,
+    /// D-103: set indices whose vote for `view - 1` the leader still waits
+    /// for (until the grace timer fires).
+    waiting: BTreeSet<usize>,
 }
 
 /// One validator's consensus state. Plain data: cloning it and replaying the
@@ -213,6 +222,16 @@ pub struct ConsensusState {
     applied: Option<ExecutionResult>,
     halt: Option<HaltEvidence>,
     started: bool,
+    /// QCs this node formed as the second collector (D-98), by view, waiting
+    /// Δ to see whether the first collector moved the view on.
+    relays: BTreeMap<Round, VerifiedQc>,
+    /// D-103: the newest view each validator (by set index) sent this node a
+    /// vote for, late ones included.
+    heard: BTreeMap<usize, Round>,
+    /// D-103: the views this node last formed a QC for, newest last (two).
+    collected: Vec<Round>,
+    /// D-102: the highest round of a valid proposal seen.
+    proposal_seen: Round,
     /// Rounds of valid proposals this node refused because their justify
     /// was below its lock. After GST an honest leader's proposal must never
     /// be among them: that is what the leader wait (and D-69) guarantee.
@@ -264,7 +283,28 @@ impl ConsensusState {
             halt: None,
             started: false,
             lock_refusals: Vec::new(),
+            relays: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            collected: Vec::new(),
+            proposal_seen: Round::ZERO,
         })
+    }
+
+    /// D-103: the committed root's proposer and activity, for a node that
+    /// starts above genesis; see [`Activity::from_chain`].
+    #[must_use]
+    pub fn with_root_activity(mut self, proposer: Option<ValidatorId>, activity: Activity) -> Self {
+        self.tree.set_root_meta(proposer, activity);
+        self
+    }
+
+    /// [`ConsensusState::with_root_activity`] from the finalized blocks
+    /// ending at the committed root: its last [`crate::WINDOW`] or more, in height
+    /// order (all of them when the chain is shorter).
+    #[must_use]
+    pub fn with_recent_chain(self, recent: &[ValidatedBlock]) -> Self {
+        let proposer = recent.last().map(|b| b.header().proposer);
+        self.with_root_activity(proposer, Activity::from_chain(recent))
     }
 
     pub fn self_id(&self) -> ValidatorId {
@@ -336,6 +376,18 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         match input {
             Input::Start => self.start(st, &mut out),
             Input::Message { from, msg } => self.on_message(st, from, msg, &mut out),
+            Input::TimerExpired(timer) if timer.get() & RELAY_TIMER != 0 => {
+                Self::relay_qc(st, Round::new(timer.get() & !RELAY_TIMER), &mut out);
+            }
+            Input::TimerExpired(timer) if timer.get() & GRACE_TIMER != 0 => {
+                let view = Round::new(timer.get() & !GRACE_TIMER);
+                if let Some(p) = &mut st.proposing
+                    && p.view == view
+                {
+                    p.waiting.clear();
+                    self.try_build_proposal(st, &mut out);
+                }
+            }
             Input::TimerExpired(timer) => {
                 let actions = st.pacemaker.on_timer(timer);
                 self.pacemaker_actions(st, actions, &mut out);
@@ -368,15 +420,43 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         out
     }
 
-    fn env(&self) -> Env<'_, L, V> {
+    fn view_leaders<'s>(&'s self, tree: &'s BlockTree) -> ViewLeaders<'s, L> {
+        ViewLeaders {
+            schedule: self.leaders,
+            set: self.validator.certs().set(),
+            tree,
+        }
+    }
+
+    fn env<'s>(&'s self, leaders: &'s ViewLeaders<'s, L>) -> Env<'s, ViewLeaders<'s, L>, V> {
         Env {
-            leaders: self.leaders,
+            leaders,
             certs: self.validator.certs(),
         }
     }
 
+    fn rule(&self) -> Reputation<'_, L> {
+        Reputation {
+            schedule: self.leaders,
+            set: self.validator.certs().set(),
+        }
+    }
+
+    /// D-13: the leader of a view entered by timeout certificate.
     fn leader(&self, view: Round) -> ValidatorId {
         self.leaders.leader(view)
+    }
+
+    /// D-102: the on-track leader of `view`, whose parent is block `parent`;
+    /// `None` if the block is not known.
+    fn on_track(&self, tree: &BlockTree, view: Round, parent: &BlockId) -> Option<ValidatorId> {
+        let meta = tree.chain_meta(parent)?;
+        Some(on_track_leader(
+            self.leaders,
+            self.validator.certs().set(),
+            view,
+            &meta,
+        ))
     }
 
     fn start(&self, st: &mut ConsensusState, out: &mut Vec<Effect>) {
@@ -393,7 +473,8 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             self.tree_events(st, events, out);
         }
         let high_qc = st.tree.high_qc().clone();
-        let actions = st.pacemaker.start(&high_qc, &self.env());
+        let leaders = self.view_leaders(&st.tree);
+        let actions = st.pacemaker.start(&high_qc, &self.env(&leaders));
         self.pacemaker_actions(st, actions, out);
     }
 
@@ -415,8 +496,9 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     st.range_target = proposal.block.header.height;
                     self.range_sync(st, out);
                 }
-                let leader = self.leader(proposal.block.header.round);
-                let events = st.tree.receive_proposal(*proposal, leader, self.validator);
+                let events = st
+                    .tree
+                    .receive_proposal(*proposal, &self.rule(), self.validator);
                 self.tree_events(st, events, out);
             }
             ConsensusMsg::Vote(vote) => {
@@ -434,20 +516,24 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     self.tree_events(st, events, out);
                 }
                 if let Ok(timeout) = certs.verify_timeout(&timeout) {
-                    let actions = st.pacemaker.on_timeout(&timeout, &self.env());
+                    let leaders = self.view_leaders(&st.tree);
+                    let actions = st.pacemaker.on_timeout(&timeout, &self.env(&leaders));
                     self.pacemaker_actions(st, actions, out);
                 }
             }
             ConsensusMsg::TimeoutCertificate(tc) => {
                 if let Ok(tc) = certs.verify_tc(&tc) {
-                    let actions = st.pacemaker.on_tc(&tc, &self.env());
+                    let leaders = self.view_leaders(&st.tree);
+                    let actions = st.pacemaker.on_tc(&tc, &self.env(&leaders));
                     self.pacemaker_actions(st, actions, out);
                 }
             }
             // N1: only the view's leader uses a NewView.
+            // T1 on the certificate for every receiver: the next leader
+            // gathers `high_qc` (P1), and a relayed QC (D-98) moves the
+            // others on to the view after it.
             ConsensusMsg::NewView(new_view) => {
-                if self.leader(new_view.view) == st.self_id
-                    && let Ok(verified) = certs.verify_new_view(&new_view)
+                if let Ok(verified) = certs.verify_new_view(&new_view)
                     && let VerifiedParent::Quorum(qc) = verified.high_qc()
                 {
                     let events = st.tree.observe_qc(qc);
@@ -464,26 +550,134 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         }
     }
 
-    /// Q1: collect votes for a view this node leads next; form the QC at
-    /// quorum power and run T1 on it.
+    /// The validators a vote for `view` on `block` goes to (D-98, D-102):
+    /// the on-track leader of `view + 1` after that block, and the D-13
+    /// leader of `view + 2`, who leads that view if `view + 1` times out.
+    fn vote_targets(&self, st: &ConsensusState, view: Round, block: &BlockId) -> Vec<ValidatorId> {
+        let mut targets = Vec::with_capacity(2);
+        let Some(next) = view.checked_next() else {
+            return targets;
+        };
+        if let Some(leader) = self.on_track(&st.tree, next, block) {
+            targets.push(leader);
+        }
+        if let Some(after) = next.checked_next() {
+            let leader = self.leader(after);
+            if !targets.contains(&leader) {
+                targets.push(leader);
+            }
+        }
+        // D-102: the block's proposer, which is alive, also collects and
+        // relays, so a view whose next two leaders are down keeps its QC.
+        if let Some(proposer) = st.tree.get(block).map(|b| b.header().proposer)
+            && !targets.contains(&proposer)
+        {
+            targets.push(proposer);
+        }
+        targets
+    }
+
+    /// Q1, with D-98 and D-102: votes for views near the current one are
+    /// kept whoever leads next, since the on-track leader of `view + 1` is
+    /// known only with the voted block; [`Self::try_form_qc`] decides.
     fn collect_vote(&self, st: &mut ConsensusState, vote: VerifiedVote, out: &mut Vec<Effect>) {
         let view = vote.view();
+        let current = st.pacemaker.current_view();
+        let heard = st.heard.entry(vote.index()).or_insert(view);
+        *heard = (*heard).max(view);
+        if view.get() > current.get().saturating_add(VOTE_WINDOW)
+            || view.get().saturating_add(2) < current.get()
+        {
+            return;
+        }
+        let index = vote.index();
+        let block = vote.block_id();
+        if !st.votes.add(vote, self.validator.certs().set()) {
+            return;
+        }
+        self.try_form_qc(st, view, &block, out);
+        // D-103: a leader waiting for this vote may propose now.
+        if let Some(p) = &mut st.proposing
+            && view.checked_next() == Some(p.view)
+            && p.waiting.remove(&index)
+            && p.waiting.is_empty()
+        {
+            self.try_build_proposal(st, out);
+        }
+    }
+
+    /// Forms QC(`view`) for `block` once its votes reach quorum, if this node
+    /// collects them: as the on-track leader of `view + 1` after `block`
+    /// (from one view below its current view on), or as the D-13 leader of
+    /// `view + 2` (up to two views below), which relays it if the first
+    /// collector does not move the view on (D-98).
+    fn try_form_qc(
+        &self,
+        st: &mut ConsensusState,
+        view: Round,
+        block: &BlockId,
+        out: &mut Vec<Effect>,
+    ) {
+        if st.votes.is_formed(view) {
+            return;
+        }
         let current = st.pacemaker.current_view();
         let Some(next) = view.checked_next() else {
             return;
         };
-        if self.leader(next) != st.self_id
-            || view < current
-            || view.get() > current.get().saturating_add(VOTE_WINDOW)
-        {
+        let first = next >= current && self.on_track(&st.tree, next, block) == Some(st.self_id);
+        let second = view.get().saturating_add(2) >= current.get()
+            && next
+                .checked_next()
+                .is_some_and(|after| self.leader(after) == st.self_id);
+        let proposer = next >= current
+            && st
+                .tree
+                .get(block)
+                .is_some_and(|b| b.header().proposer == st.self_id);
+        if !(first || second || proposer) {
             return;
         }
         let certs = self.validator.certs();
-        if let Some(votes) = st.votes.add(vote, certs.set())
-            && let Ok(qc) = certs.assemble_qc(&votes)
-        {
-            let events = st.tree.observe_qc(&qc);
-            self.tree_events(st, events, out);
+        let Some(votes) = st.votes.all(view, block, certs.set()) else {
+            return;
+        };
+        let Ok(qc) = certs.assemble_qc(&votes) else {
+            return;
+        };
+        st.votes.mark_formed(view);
+        st.collected.push(view);
+        if st.collected.len() > 2 {
+            st.collected.remove(0);
+        }
+        if !first {
+            st.relays.insert(view, qc.clone());
+            out.push(Effect::ArmTimer {
+                timer: TimerId::new(RELAY_TIMER | view.get()),
+                duration_ms: st.pacemaker.config().timing().timing().delta_ms,
+            });
+        }
+        let events = st.tree.observe_qc(&qc);
+        self.tree_events(st, events, out);
+    }
+
+    /// D-98: Δ after forming QC(`view`) as the second collector, if the view
+    /// has not moved past `view + 1` (the first collector, the leader of
+    /// `view + 1`, did not propose), broadcast the QC in a `NewView` so every
+    /// node enters `view + 1` now instead of timing out `view` first.
+    fn relay_qc(st: &mut ConsensusState, view: Round, out: &mut Vec<Effect>) {
+        let Some(qc) = st.relays.remove(&view) else {
+            return;
+        };
+        st.relays = st.relays.split_off(&view);
+        let Some(next) = view.checked_next() else {
+            return;
+        };
+        if st.pacemaker.current_view() <= next && st.halt.is_none() {
+            out.push(Effect::Broadcast(ConsensusMsg::NewView(NewView {
+                view: next,
+                high_qc: ParentCertificate::Quorum(qc.qc().clone()),
+            })));
         }
     }
 
@@ -531,7 +725,9 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     .is_some_and(|b| self.validator.block_id(&b.header) == qc.block_id())
             });
         if let Some(child_qc) = child_qc {
-            let events = st.tree.receive_committed(response.blocks, self.validator);
+            let events = st
+                .tree
+                .receive_committed(response.blocks, &self.rule(), self.validator);
             self.tree_events(st, events, out);
             let events = st.tree.observe_qc(&child_qc);
             self.tree_events(st, events, out);
@@ -611,7 +807,9 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         response: SyncResponse,
         out: &mut Vec<Effect>,
     ) {
-        let events = st.tree.receive_fetched(response.blocks, self.validator);
+        let events = st
+            .tree
+            .receive_fetched(response.blocks, &self.rule(), self.validator);
         self.tree_events(st, events, out);
         if let Some(qc) = response.tip_qc
             && let Ok(qc) = self.validator.certs().verify_qc(&qc)
@@ -660,18 +858,41 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         }
         if high_qc_raised {
             let high_qc = st.tree.high_qc().clone();
-            let actions = st.pacemaker.on_qc(&high_qc, &self.env());
+            let leaders = self.view_leaders(&st.tree);
+            let actions = st.pacemaker.on_qc(&high_qc, &self.env(&leaders));
             self.pacemaker_actions(st, actions, out);
         }
         for id in certified {
             self.commit_check(st, &id, out);
         }
+        // D-102: votes that arrived before their block.
+        for id in &inserted {
+            if let Some(round) = st.tree.get(id).map(ValidatedBlock::round) {
+                self.try_form_qc(st, round, id, out);
+            }
+        }
         if !inserted.is_empty() {
+            self.lead_on_track(st, out);
             self.try_build_proposal(st, out);
         }
         for proposal in proposals {
             self.on_valid_proposal(st, &proposal, out);
         }
+    }
+
+    /// D-102: the block certified by `QC_{v-1}` arrived after this node
+    /// entered `v`, and shows that this node leads `v` on track.
+    fn lead_on_track(&self, st: &mut ConsensusState, out: &mut Vec<Effect>) {
+        let view = st.pacemaker.current_view();
+        if st.pacemaker.entry_tc().is_some() || st.pacemaker.proposed() || st.proposing.is_some() {
+            return;
+        }
+        let leaders = self.view_leaders(&st.tree);
+        if leaders.leader_for(view, Entry::Qc) != Some(st.self_id) {
+            return;
+        }
+        let actions = st.pacemaker.lead_on_track(view);
+        self.pacemaker_actions(st, actions, out);
     }
 
     /// V1 after validation: T2 on the entry TC, then V2.
@@ -682,10 +903,12 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         out: &mut Vec<Effect>,
     ) {
         if let Some(tc) = proposal.entry_tc() {
-            let actions = st.pacemaker.on_tc(tc, &self.env());
+            let leaders = self.view_leaders(&st.tree);
+            let actions = st.pacemaker.on_tc(tc, &self.env(&leaders));
             self.pacemaker_actions(st, actions, out);
         }
         let block = proposal.block();
+        st.proposal_seen = st.proposal_seen.max(block.round());
         match st.safety.authorize_vote(block, st.pacemaker.current_view()) {
             Ok(intent) => persist(st, &intent, Purpose::Vote, out),
             Err(Refusal::ConflictingCertificates(evidence)) => self.halt(st, *evidence, out),
@@ -811,7 +1034,9 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 }),
                 Action::CancelTimer(id) => out.push(Effect::CancelTimer(id)),
                 Action::EnteredView { view, .. } => {
-                    st.votes.reset_below(view);
+                    // D-98: the leader of v + 2 still collects votes for v.
+                    st.votes
+                        .reset_below(Round::new(view.get().saturating_sub(2)));
                     st.own_timeouts = st.own_timeouts.split_off(&view);
                     if st.proposing.as_ref().is_some_and(|p| p.view < view) {
                         st.proposing = None;
@@ -825,6 +1050,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     }),
                 }),
                 Action::Propose { view, .. } => self.start_proposal(st, view, out),
+                // D-102: the D-13 leader's proposal wins if it came in time.
+                Action::ProposeAsBackup { view } if st.proposal_seen < view => {
+                    self.start_proposal(st, view, out);
+                }
                 Action::SendTimeout { view } => {
                     if let Ok(intent) = st.safety.authorize_timeout(view) {
                         persist(st, &intent, Purpose::Timeout, out);
@@ -843,7 +1072,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                         tc.tc().clone(),
                     )));
                 }
-                Action::Stopped(_) => {}
+                Action::ProposeAsBackup { .. } | Action::Stopped(_) => {}
             }
         }
     }
@@ -856,10 +1085,18 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         }
         let request = st.next_request;
         st.next_request = request.checked_next().unwrap_or(request);
+        let waiting = self.at_risk_votes(st, view);
+        if !waiting.is_empty() {
+            out.push(Effect::ArmTimer {
+                timer: TimerId::new(GRACE_TIMER | view.get()),
+                duration_ms: st.pacemaker.config().timing().timing().delta_ms,
+            });
+        }
         st.proposing = Some(Proposing {
             view,
             request,
             payload: None,
+            waiting,
         });
         let limits = self.validator.limits();
         out.push(Effect::RequestBatch {
@@ -867,6 +1104,37 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             max_txs: limits.max_block_txs,
             max_bytes: limits.max_payload_bytes,
         });
+    }
+
+    /// D-103: on track, the validators whose vote for `view - 1` this
+    /// leader lacks although they voted the previous time it collected a QC
+    /// (a crashed validator did not, so no one waits for it), and who would
+    /// not be active after the new block without it (inactive already, or
+    /// at the edge of the window). Empty unless this node collected a quorum
+    /// for the `high_qc` block itself.
+    fn at_risk_votes(&self, st: &ConsensusState, view: Round) -> BTreeSet<usize> {
+        let high_qc = st.tree.high_qc();
+        if st.pacemaker.entry_tc().is_some() || high_qc.view().checked_next() != Some(view) {
+            return BTreeSet::new();
+        }
+        let block = high_qc.block_id();
+        let Some(meta) = st.tree.chain_meta(&block) else {
+            return BTreeSet::new();
+        };
+        let set = self.validator.certs().set();
+        let have = st.votes.voters(high_qc.view(), &block, set);
+        let Some(have) = have else {
+            return BTreeSet::new();
+        };
+        let next = Height::new(meta.height.get().saturating_add(1));
+        let Some(&previous) = st.collected.iter().rev().find(|v| **v < high_qc.view()) else {
+            return BTreeSet::new();
+        };
+        (0..set.len())
+            .filter(|i| !have.contains(i))
+            .filter(|i| st.heard.get(i).is_some_and(|v| *v >= previous))
+            .filter(|&i| !meta.activity.active(i, next))
+            .collect()
     }
 
     fn on_batch(
@@ -890,11 +1158,15 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let Some(Proposing {
             view,
             payload: Some(payload),
+            waiting,
             ..
         }) = st.proposing.clone()
         else {
             return;
         };
+        if !waiting.is_empty() {
+            return; // D-103: until the votes arrive or the grace timer fires.
+        }
         if view != st.pacemaker.current_view() || st.halt.is_some() {
             st.proposing = None;
             return;
@@ -903,16 +1175,31 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let Some(parent) = st.tree.parent_ref(&high_qc.block_id()) else {
             return; // The tree is fetching the high_qc block; retry on insert.
         };
-        let entry_tc = if high_qc.view().checked_next() == Some(view) {
-            None
-        } else {
-            match st.pacemaker.entry_tc() {
-                Some(tc) if tc.view().checked_next() == Some(view) => Some(tc.clone()),
-                _ => {
-                    st.proposing = None;
-                    return;
-                }
+        // D-102: a leader that entered by TC leads by D-13 and always
+        // attaches it; an on-track leader proposes on `QC_{v-1}` alone.
+        let entry_tc = match st.pacemaker.entry_tc() {
+            Some(tc) if tc.view().checked_next() == Some(view) => Some(tc.clone()),
+            None if high_qc.view().checked_next() == Some(view) => None,
+            _ => {
+                st.proposing = None;
+                return;
             }
+        };
+        // D-103: every vote this node collected for the parent goes into
+        // the justify, not only the first quorum.
+        let justify = match &high_qc {
+            VerifiedParent::Quorum(qc) => {
+                let set = self.validator.certs().set();
+                st.votes
+                    .all(qc.view(), &qc.block_id(), set)
+                    .and_then(|votes| self.validator.certs().assemble_qc(&votes).ok())
+                    .filter(|full| full.power() > qc.power())
+                    .map_or_else(
+                        || high_qc.to_raw(),
+                        |full| ParentCertificate::Quorum(full.qc().clone()),
+                    )
+            }
+            VerifiedParent::Genesis { .. } => high_qc.to_raw(),
         };
         st.proposing = None;
         let Some(height) = parent.height.checked_next() else {
@@ -927,7 +1214,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 epoch: certs.set().epoch(),
                 proposer: st.self_id,
                 payload_hash: payload.payload().hash(self.validator.hasher()),
-                justify: high_qc.to_raw(),
+                justify,
             },
             payload: payload.into_payload(),
         };
@@ -1001,19 +1288,17 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         match purpose {
             Purpose::Vote => {
                 let Some(vote) = signed.vote() else { return };
-                let Some(next) = vote.view.checked_next() else {
-                    return;
-                };
-                let leader = self.leader(next);
-                if leader == st.self_id {
-                    if let Ok(vote) = certs.verify_vote(&vote) {
-                        self.collect_vote(st, vote, out);
+                for leader in self.vote_targets(st, vote.view, &vote.block_id) {
+                    if leader == st.self_id {
+                        if let Ok(vote) = certs.verify_vote(&vote) {
+                            self.collect_vote(st, vote, out);
+                        }
+                    } else {
+                        out.push(Effect::Send {
+                            to: leader,
+                            msg: ConsensusMsg::Vote(vote),
+                        });
                     }
-                } else {
-                    out.push(Effect::Send {
-                        to: leader,
-                        msg: ConsensusMsg::Vote(vote),
-                    });
                 }
             }
             Purpose::Timeout => {
@@ -1026,7 +1311,8 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     high_qc: st.tree.high_qc().to_raw(),
                 })));
                 if let Ok(verified) = certs.verify_timeout(&timeout) {
-                    let actions = st.pacemaker.on_timeout(&verified, &self.env());
+                    let leaders = self.view_leaders(&st.tree);
+                    let actions = st.pacemaker.on_timeout(&verified, &self.env(&leaders));
                     self.pacemaker_actions(st, actions, out);
                 }
             }
@@ -1044,7 +1330,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 ))));
                 let events = st
                     .tree
-                    .receive_proposal(proposal, st.self_id, self.validator);
+                    .receive_proposal(proposal, &self.rule(), self.validator);
                 self.tree_events(st, events, out);
             }
             Purpose::Halt | Purpose::Discard => {}
@@ -1079,4 +1365,46 @@ fn persist(
         intent: intent.id(),
         record: intent.record().clone(),
     });
+}
+
+/// The pacemaker's view of the schedule (D-102): D-13, except that a view
+/// entered with `QC_{v-1}` is led by the on-track leader after the block
+/// that QC certifies, once that block is known.
+pub(crate) struct ViewLeaders<'a, L> {
+    schedule: &'a L,
+    set: &'a sagittarius_types::ValidatorSet,
+    tree: &'a BlockTree,
+}
+
+impl<L: LeaderSchedule> LeaderSchedule for ViewLeaders<'_, L> {
+    fn leader(&self, view: Round) -> ValidatorId {
+        self.schedule.leader(view)
+    }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        self.schedule.leader_among(view, eligible)
+    }
+
+    fn backup(&self, view: Round) -> Option<ValidatorId> {
+        Some(crate::reputation::backup_leader(
+            self.schedule,
+            self.set,
+            view,
+        ))
+    }
+
+    fn leader_for(&self, view: Round, entry: Entry) -> Option<ValidatorId> {
+        if entry == Entry::Tc {
+            return Some(self.schedule.leader(view));
+        }
+        let previous = Round::new(view.get().checked_sub(1)?);
+        let high_qc = self.tree.high_qc();
+        let certified = if high_qc.view() == previous {
+            high_qc.block_id()
+        } else {
+            self.tree.qc_for_view(previous)?.block_id()
+        };
+        let meta: ChainMeta = self.tree.chain_meta(&certified)?;
+        Some(on_track_leader(self.schedule, self.set, view, &meta))
+    }
 }

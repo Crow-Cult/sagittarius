@@ -7,6 +7,8 @@
 //! | `GET /status` | | `200 {...}`: the node's [`Status`] |
 //! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
+//! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
+//! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
 //!
 //! Handlers never touch the node's state: they send a request to the
 //! runtime's event loop and wait for its answer, so the mempool keeps one
@@ -55,6 +57,14 @@ pub(crate) enum ApiRequest {
     Block {
         height: u64,
         reply: oneshot::Sender<Option<BlockId>>,
+    },
+    SubmitMany {
+        txs: Vec<Vec<u8>>,
+        reply: oneshot::Sender<Vec<Submitted>>,
+    },
+    Samples {
+        drain: bool,
+        reply: oneshot::Sender<Value>,
     },
 }
 
@@ -168,6 +178,7 @@ async fn status(State(api): State<Api>) -> Response {
         "last_voted": s.last_voted.get(),
         "locked_view": s.locked_view.get(),
         "replayed": s.replayed,
+        "checkpoint": s.checkpoint,
         "peers_connected": s.peers_connected,
         "halted": s.halted,
         "journal_failed": s.journal_failed,
@@ -198,10 +209,92 @@ async fn block(State(api): State<Api>, Path(height): Path<u64>) -> Response {
     }
 }
 
+/// Most transactions accepted by one `POST /txs`.
+const MAX_BATCH: usize = 10_000;
+
+async fn submit_many(State(api): State<Api>, Json(body): Json<Value>) -> Response {
+    let Some(list) = body.get("txs").and_then(Value::as_array) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "expected {\"txs\": [\"<hex>\", ...]}",
+        );
+    };
+    if list.len() > MAX_BATCH {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "at most 10000 transactions per batch",
+        );
+    }
+    let Some(txs) = list
+        .iter()
+        .map(|v| v.as_str().and_then(unhex))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return error(StatusCode::BAD_REQUEST, "every entry must be hex");
+    };
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::SubmitMany { txs, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    let Ok(results) = answer.await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    };
+    let (mut admitted, mut known, mut rejected) = (0u64, 0u64, 0u64);
+    let mut errors = Vec::new();
+    for r in results {
+        match r {
+            Submitted::Admitted { fresh: true, .. } => admitted += 1,
+            Submitted::Admitted { fresh: false, .. } => known += 1,
+            Submitted::Rejected { reason } => {
+                rejected += 1;
+                if errors.len() < 5 {
+                    errors.push(reason);
+                }
+            }
+        }
+    }
+    Json(json!({
+        "admitted": admitted,
+        "known": known,
+        "rejected": rejected,
+        "errors": errors,
+    }))
+    .into_response()
+}
+
+async fn samples(api: Api, drain: bool) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Samples { drain, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+async fn get_samples(State(api): State<Api>) -> Response {
+    samples(api, false).await
+}
+
+async fn drain_samples(State(api): State<Api>) -> Response {
+    samples(api, true).await
+}
+
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 20] = [
+    let rows: [(&str, &str, &str, u64); 21] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -232,6 +325,12 @@ pub fn render_metrics(s: &Status) -> String {
             "counter",
             "Finality batches persisted.",
             s.commits,
+        ),
+        (
+            "checkpoints_total",
+            "counter",
+            "Executor snapshots written (D-100).",
+            s.checkpoints_written,
         ),
         (
             "txs_committed_total",
@@ -354,6 +453,10 @@ pub(crate) async fn serve(
         .route("/status", get(self::status))
         .route("/block/{height}", get(block))
         .route("/metrics", get(metrics))
+        .route("/txs", post(submit_many))
+        .route("/samples", get(get_samples))
+        .route("/samples/drain", post(drain_samples))
+        .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(Api { requests, status });
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -381,7 +484,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 20);
+        assert_eq!(text.lines().count(), 3 * 21);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

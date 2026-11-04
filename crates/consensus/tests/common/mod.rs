@@ -2,7 +2,9 @@
 
 #![allow(dead_code, unreachable_pub)]
 
-use sagittarius_consensus::{BlockTree, TreeEvents, TreeLimits};
+use sagittarius_consensus::reputation::on_track_leader;
+use sagittarius_consensus::{BlockTree, ChainMeta, ProposerRule, TreeEvents, TreeLimits};
+use sagittarius_pacemaker::LeaderSchedule;
 use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
     Block, BlockId, ParentCertificate, ParentRef, Payload, Proposal, Round, ValidatedBlock,
@@ -11,6 +13,39 @@ use sagittarius_types::{
 
 pub fn r(view: u64) -> Round {
     Round::new(view)
+}
+
+/// The genesis schedule (D-13, D-104) of a test network.
+pub struct NetLeaders<'a>(pub &'a TestNetwork);
+
+impl LeaderSchedule for NetLeaders<'_> {
+    fn leader(&self, view: Round) -> ValidatorId {
+        self.0.id(self.0.leader_index(view))
+    }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        self.0
+            .genesis()
+            .leader_among(view, eligible)
+            .map(sagittarius_types::Validator::id)
+    }
+}
+
+/// D-102 proposal validity over a test network.
+pub struct NetRule<'a>(pub &'a TestNetwork);
+
+impl ProposerRule for NetRule<'_> {
+    fn d13(&self, view: Round) -> ValidatorId {
+        NetLeaders(self.0).leader(view)
+    }
+
+    fn on_track(&self, view: Round, parent: &ChainMeta) -> ValidatorId {
+        on_track_leader(&NetLeaders(self.0), self.0.set(), view, parent)
+    }
+
+    fn backup(&self, view: Round) -> ValidatorId {
+        sagittarius_consensus::reputation::backup_leader(&NetLeaders(self.0), self.0.set(), view)
+    }
 }
 
 pub struct Fx<'a> {
@@ -76,14 +111,14 @@ impl<'a> Fx<'a> {
     pub fn propose(&self, tree: &mut BlockTree, block: &ValidatedBlock) -> TreeEvents {
         tree.receive_proposal(
             self.proposal(block),
-            self.leader(block.round()),
+            &NetRule(self.net),
             &self.net.block_validator(),
         )
     }
 
     pub fn fetched(&self, tree: &mut BlockTree, blocks: &[&ValidatedBlock]) -> TreeEvents {
         let raw: Vec<Block> = blocks.iter().map(|b| b.to_block()).collect();
-        tree.receive_fetched(raw, &self.net.block_validator())
+        tree.receive_fetched(raw, &NetRule(self.net), &self.net.block_validator())
     }
 
     pub fn qc(&self, block: &ValidatedBlock) -> VerifiedQc {

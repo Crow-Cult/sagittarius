@@ -334,3 +334,56 @@ fn a_failed_sync_stops_the_store() {
     let (tip, _) = store.finalized_tip().unwrap();
     assert!(tip == Height::new(2) || tip == Height::new(4));
 }
+
+/// D-100: executor snapshots are stored durably at finalized heights only,
+/// the newest two are kept, and they survive reopening.
+#[test]
+fn snapshots_are_kept_newest_first_at_finalized_heights() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let tmp = TempDir::new("snapshots");
+    let dir = DataDir::open(tmp.path(), net.context()).unwrap();
+    let open = || BlockDb::open(&dir.blocks_path(), net.block_validator()).unwrap();
+    let chain = net.chain(5);
+    let mut store = open();
+    assert_eq!(store.snapshots(), Ok(vec![]));
+    assert!(matches!(
+        store.put_snapshot(Height::new(1), b"early"),
+        Err(DbError::NotRetained { .. })
+    ));
+    for block in &chain {
+        store.insert_validated(block.clone()).unwrap();
+    }
+    store
+        .finalize(
+            CommitId::new(1),
+            &ids(&chain[..4]),
+            net.commit_proof(&chain, 3),
+        )
+        .unwrap();
+    assert!(store.put_snapshot(Height::ZERO, b"genesis").is_err());
+    assert!(store.put_snapshot(Height::new(5), b"above").is_err());
+    for h in 1..=3 {
+        store
+            .put_snapshot(Height::new(h), format!("s{h}").as_bytes())
+            .unwrap();
+    }
+    drop(store);
+    let mut store = open();
+    assert_eq!(
+        store.snapshots(),
+        Ok(vec![
+            (Height::new(3), b"s3".to_vec()),
+            (Height::new(2), b"s2".to_vec())
+        ])
+    );
+    store.put_snapshot(Height::new(4), b"s4").unwrap();
+    assert_eq!(
+        store
+            .snapshots()
+            .unwrap()
+            .iter()
+            .map(|(h, _)| h.get())
+            .collect::<Vec<_>>(),
+        vec![4, 3]
+    );
+}

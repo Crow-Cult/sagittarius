@@ -60,11 +60,12 @@ impl Flags {
 fn summary(e: &Entry) -> String {
     let o = &e.outcome;
     format!(
-        "{:<24} {:<16} seed {:<4} height {:<4} gst {:>6} bound {:>7} after-gst {:>6}  {:?}{}",
+        "{:<24} {:<16} seed {:<4} height {:<4} end {:>6} gst {:>6} bound {:>7} after-gst {:>6}  {:?}{}",
         e.name,
         format!("{:?}", e.verdict()),
         o.seed,
         o.honest_height,
+        o.end_ms,
         o.gst.map_or("-".into(), |v| v.to_string()),
         o.bound_ms.map_or("-".into(), |v| v.to_string()),
         o.liveness_ms.map_or("-".into(), |v| v.to_string()),
@@ -161,6 +162,7 @@ fn replay(path: &str) -> ExitCode {
     match Entry::run(&name, fixture) {
         Ok(e) => {
             println!("{}", summary(&e));
+            println!("trace {}", e.outcome.trace);
             status(e.verdict().ok())
         }
         Err(e) => fail(e),

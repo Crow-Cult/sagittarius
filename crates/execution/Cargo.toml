@@ -11,6 +11,7 @@ publish.workspace = true
 sagittarius-types.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
 sagittarius-crypto.workspace = true
 sagittarius-testkit.workspace = true
 proptest.workspace = true

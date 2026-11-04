@@ -5,7 +5,7 @@ mod harness;
 mod solo;
 
 use harness::{Cluster, Leaders, NetConfig, Stage};
-use sagittarius_consensus::{Effect, Input};
+use sagittarius_consensus::{Effect, Input, WINDOW};
 use sagittarius_safety::Authorization;
 use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
@@ -70,6 +70,102 @@ fn a_silent_validator_costs_view_changes_but_not_progress() {
     cluster.nodes[2].silent = true;
     assert!(cluster.run_to_height(8, 120_000), "{:?}", heights(&cluster));
     assert!(cluster.timeouts_signed() > 0, "its views must time out");
+    cluster.assert_prefix_compatible();
+    cluster.assert_no_double_signing();
+}
+
+/// D-102 to D-104: a silent validator stops signing QCs, so once the
+/// activity window has passed it is no longer active and its D-13 views are
+/// led on track by a replacement. Only views it led before that time out.
+#[test]
+fn a_silent_validator_is_replaced_once_the_window_passes() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let mut cluster = Cluster::new(&net, &validator, &leaders, net_config(10));
+    let silent = 2;
+    cluster.nodes[silent].silent = true;
+    assert!(
+        cluster.run_to_height(120, 600_000),
+        "{:?}",
+        heights(&cluster)
+    );
+    let timed_out: std::collections::BTreeSet<u64> = cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != silent)
+        .flat_map(|(_, n)| &n.signed)
+        .filter_map(|a| match a {
+            Authorization::Timeout(t) => Some(t.view.get()),
+            _ => None,
+        })
+        .collect();
+    let led = |v: u64| net.leader_index(Round::new(v)) == silent;
+    assert!(!timed_out.is_empty(), "its first views fail");
+    assert!(
+        timed_out.iter().all(|&v| led(v) && v <= WINDOW + 3),
+        "only its own views, and only before the window passed: {timed_out:?}"
+    );
+    // The schedule gave it views later on, and they were led by others.
+    let ledger = &cluster.nodes[0].ledger;
+    let silent_id = net.id(silent);
+    let replaced = ledger
+        .iter()
+        .filter(|b| led(b.round().get()) && b.round().get() > WINDOW + 3)
+        .count();
+    assert!(replaced > 10, "{replaced} of its D-13 views were replaced");
+    assert!(ledger.iter().all(|b| b.header().proposer != silent_id));
+    // One block per view after the window: nothing else timed out.
+    let tip = ledger.last().unwrap();
+    assert!(tip.round().get() - tip.height().get() <= timed_out.len() as u64);
+    cluster.assert_prefix_compatible();
+    cluster.assert_no_double_signing();
+}
+
+/// D-102: a validator that goes down mid-run is still active for a while.
+/// Its on-track views time out once each; a view entered by the resulting
+/// timeout certificate whose D-13 leader is the same validator is proposed
+/// by the backup, so no two views in a row time out.
+#[test]
+fn a_backup_proposes_when_the_d13_leader_of_a_tc_view_is_down() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let mut cluster = Cluster::new(&net, &validator, &leaders, net_config(1));
+    assert!(cluster.run_to_height(60, 600_000));
+    let down = 3;
+    cluster.nodes[down].silent = true;
+    let limit = cluster.now + 120_000;
+    assert!(cluster.run_to_height(160, limit), "{:?}", heights(&cluster));
+    let timed_out: std::collections::BTreeSet<u64> = cluster.nodes[0]
+        .signed
+        .iter()
+        .filter_map(|a| match a {
+            Authorization::Timeout(t) => Some(t.view.get()),
+            _ => None,
+        })
+        .collect();
+    assert!(!timed_out.is_empty());
+    assert!(
+        timed_out.iter().all(|v| !timed_out.contains(&(v + 1))),
+        "consecutive timeouts: {timed_out:?}"
+    );
+    let rule = sagittarius_consensus::Reputation {
+        schedule: &leaders,
+        set: net.set(),
+    };
+    let by_backup = cluster.nodes[0]
+        .ledger
+        .iter()
+        .filter(|b| {
+            let r = b.round();
+            b.header().proposer != net.id(net.leader_index(r))
+                && b.header().proposer == sagittarius_consensus::ProposerRule::backup(&rule, r)
+                && net.leader_index(r) == down
+        })
+        .count();
+    assert!(by_backup > 0, "a backup proposed for the down validator");
     cluster.assert_prefix_compatible();
     cluster.assert_no_double_signing();
 }

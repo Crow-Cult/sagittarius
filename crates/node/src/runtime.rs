@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use sagittarius_config::ValidatedGenesis;
 use sagittarius_consensus::{
-    ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits, serve_committed,
+    ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits, WINDOW, serve_committed,
 };
 use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
 use sagittarius_execution::{BodyLimits, KvExecutor};
@@ -30,9 +30,10 @@ use sagittarius_safety::{SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_storage::journal::COMPACT_AT;
 use sagittarius_storage::{BlockDb, DataDir, DbError, DirError, Journal, JournalError};
 use sagittarius_types::{
-    BlockId, BlockStore, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor, FetchId,
-    Height, InlinePayload, ParentRef, Payload, RequestId, Round, SafetyJournal, SyncKind,
-    SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId, account_id,
+    BlockId, BlockStore, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
+    ExecutorSnapshot, FetchId, Height, InlinePayload, ParentRef, Payload, RequestId, Round,
+    SafetyJournal, SyncKind, SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId,
+    account_id,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -45,6 +46,8 @@ use crate::fetch::Fetches;
 const REPLAY_CHUNK: u64 = 64;
 /// Committed transactions remembered for `GET /tx/{id}` (D-88).
 const COMMIT_INDEX: usize = 100_000;
+/// Finalized blocks between executor checkpoints (D-100).
+pub const CHECKPOINT_EVERY: u64 = 1_000;
 
 /// What a node needs to run. None of it is consensus data except the genesis.
 #[derive(Clone)]
@@ -64,6 +67,9 @@ pub struct NodeSpec {
     /// Where the submission endpoint listens (D-88); `None` disables it.
     pub api: Option<SocketAddr>,
     pub mempool: MempoolLimits,
+    /// Write an executor snapshot after every finalized height divisible by
+    /// this (D-100); 0 disables checkpoints.
+    pub checkpoint_every: u64,
 }
 
 impl fmt::Debug for NodeSpec {
@@ -95,6 +101,7 @@ impl NodeSpec {
             backoff: (Duration::from_millis(50), Duration::from_secs(5)),
             api: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
             mempool: MempoolLimits::DEFAULT,
+            checkpoint_every: CHECKPOINT_EVERY,
         }
     }
 }
@@ -162,6 +169,11 @@ pub struct Status {
     pub journal_failed: bool,
     /// Finalized blocks replayed into the executor at start-up (D-85).
     pub replayed: u64,
+    /// Height of the executor snapshot restored at start-up, 0 if none
+    /// (D-100); replay began above it.
+    pub checkpoint: u64,
+    /// Executor snapshots written since start.
+    pub checkpoints_written: u64,
     pub range_fetches: u64,
     pub ranges_served: u64,
     pub fetches_failed: u64,
@@ -287,6 +299,12 @@ impl LeaderSchedule for GenesisLeaders<'_> {
     fn leader(&self, view: Round) -> ValidatorId {
         self.0.leader(view).id()
     }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        self.0
+            .leader_among(view, eligible)
+            .map(sagittarius_types::Validator::id)
+    }
 }
 
 type Validator<'a> = sagittarius_types::BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
@@ -309,14 +327,16 @@ impl CommitIndex {
         block: &ValidatedBlock,
         result: &ExecutionResult,
         genesis: &ValidatedGenesis,
-    ) -> BTreeSet<sagittarius_types::AccountId> {
+    ) -> (BTreeSet<sagittarius_types::AccountId>, Vec<TxId>) {
         let mut senders = BTreeSet::new();
+        let mut ids = Vec::new();
         for (entry, receipt) in block.payload().transactions().iter().zip(&result.receipts) {
             let Ok(tx) = Transaction::decode_entry(entry, genesis.limits()) else {
                 continue;
             };
             let id = tx.id(&Blake3Hasher, genesis.context());
             senders.insert(account_id(&Blake3Hasher, &tx.sender));
+            ids.push(id);
             if self
                 .txs
                 .insert(id, (block.height().get(), receipt.clone()))
@@ -330,7 +350,7 @@ impl CommitIndex {
                 self.txs.remove(&old);
             }
         }
-        senders
+        (senders, ids)
     }
 }
 
@@ -343,6 +363,7 @@ struct Boot<'a> {
     state: ConsensusState,
     last_result: Option<ExecutionResult>,
     replayed: u64,
+    checkpoint: Height,
 }
 
 fn boot<'a>(
@@ -374,7 +395,13 @@ fn boot<'a>(
     let mut index = CommitIndex::default();
     let mut last_result = None;
     let mut replayed = 0;
-    let mut from = 1;
+    let checkpoint = restore_checkpoint(&store, &mut executor, tip)?;
+    if let Some((block, result)) = &checkpoint {
+        committed = block.as_parent();
+        last_result = Some(result.clone());
+    }
+    let checkpoint = checkpoint.map_or(Height::ZERO, |(b, _)| b.height());
+    let mut from = checkpoint.get() + 1;
     while from <= tip.get() {
         let to = (from + REPLAY_CHUNK - 1).min(tip.get());
         let blocks = store
@@ -403,6 +430,15 @@ fn boot<'a>(
             "replay did not reach the store's tip".into(),
         ));
     }
+    // D-103: the root's activity, from the last finalized blocks.
+    let recent = if tip.get() == 0 {
+        Vec::new()
+    } else {
+        let from = tip.get().saturating_sub(WINDOW - 1).max(1);
+        store
+            .finalized_range(Height::new(from), tip)?
+            .ok_or_else(|| NodeError::Recovery(format!("finalized blocks {from}..={tip}")))?
+    };
     let state = ConsensusState::new(
         recovered,
         genesis.genesis_id(),
@@ -410,7 +446,8 @@ fn boot<'a>(
         *genesis.timing(),
         TreeLimits::for_protocol(genesis.limits()),
     )
-    .map_err(|e| NodeError::Recovery(e.to_string()))?;
+    .map_err(|e| NodeError::Recovery(e.to_string()))?
+    .with_recent_chain(&recent);
     Ok(Boot {
         index,
         dir,
@@ -420,7 +457,53 @@ fn boot<'a>(
         state,
         last_result,
         replayed,
+        checkpoint,
     })
+}
+
+/// D-100: restores the newest stored executor snapshot that is for the
+/// finalized block at its height and whose root recomputes; a snapshot that
+/// fails is logged and the next older one tried. `None` means replay from
+/// genesis.
+fn restore_checkpoint(
+    store: &BlockDb<'_, Blake3Hasher, Ed25519Verifier>,
+    executor: &mut Exec,
+    tip: Height,
+) -> Result<Option<(ValidatedBlock, ExecutionResult)>, NodeError> {
+    for (height, bytes) in store.snapshots()? {
+        let refuse = |why: &str| {
+            tracing::warn!(
+                height = height.get(),
+                reason = why,
+                "executor snapshot refused"
+            );
+        };
+        let Ok(snapshot) = ExecutorSnapshot::from_bytes(&bytes) else {
+            refuse("does not decode");
+            continue;
+        };
+        if snapshot.height != height || height > tip {
+            refuse("not at a finalized height");
+            continue;
+        }
+        let Some(block) = store
+            .finalized_range(height, height)?
+            .and_then(|mut b| b.pop())
+            .filter(|b| b.id() == snapshot.block_id)
+        else {
+            refuse("not the finalized block at its height");
+            continue;
+        };
+        if let Err(e) = executor.restore(&snapshot) {
+            refuse(&e.to_string());
+            continue;
+        }
+        let result = executor
+            .apply_committed(&block)
+            .map_err(|e| NodeError::Execution(e.to_string()))?;
+        return Ok(Some((block, result)));
+    }
+    Ok(None)
 }
 
 /// The authenticated transport for validator `me` (D-75, D-77).
@@ -512,8 +595,11 @@ async fn run(
         outgoing: Vec::new(),
         gossip_at: None,
         committed: boot.index,
+        samples: crate::samples::Samples::default(),
+        checkpoint_every: spec.checkpoint_every,
         status: Status {
             replayed: boot.replayed,
+            checkpoint: boot.checkpoint.get(),
             state_root: boot.last_result.map(|r| r.state_root),
             ..Status::default()
         },
@@ -525,6 +611,7 @@ async fn run(
         api = %api.as_ref().map_or_else(|| "off".to_owned(), |(a, _)| a.to_string()),
         finalized = rt.state.committed().height.get(),
         replayed = rt.status.replayed,
+        checkpoint = rt.status.checkpoint,
         last_voted = rt.state.safety().durable().last_voted_view().get(),
         locked = rt.state.safety().durable().locked_qc().view().get(),
         "recovered and started"
@@ -565,7 +652,11 @@ struct Runtime<'a> {
     gossip_at: Option<Instant>,
     /// Recently committed transactions, also those replayed at start.
     committed: CommitIndex,
+    /// Latency samples for the baseline (D-97).
+    samples: crate::samples::Samples,
     status: Status,
+    /// D-100: checkpoint interval in finalized blocks; 0 disables.
+    checkpoint_every: u64,
     /// Held for the node's lifetime: the lock on the data directory.
     _dir: DataDir,
 }
@@ -634,8 +725,13 @@ impl Runtime<'_> {
         s.peers_connected = connected;
         s.queue_dropped = dropped;
         let view = self.state.current_view();
+        self.samples.in_view(view);
         if view != s.view {
-            tracing::debug!(view = view.get(), "entered view");
+            tracing::debug!(
+                view = view.get(),
+                leader = %self.genesis.leader(view).id(),
+                "entered view"
+            );
         }
         s.view = view;
         status.send_replace(s.clone());
@@ -710,6 +806,7 @@ impl Runtime<'_> {
                 if a.fresh {
                     if from_client {
                         self.status.txs_submitted += 1;
+                        self.samples.admitted(a.id);
                         self.outgoing.push(bytes.to_vec());
                         if self.gossip_at.is_none() {
                             self.gossip_at = Some(Instant::now() + self.delta() / 2);
@@ -733,6 +830,16 @@ impl Runtime<'_> {
         match request {
             ApiRequest::Submit { bytes, reply } => {
                 let _ = reply.send(self.admit(&bytes, true));
+            }
+            ApiRequest::SubmitMany { txs, reply } => {
+                let results = txs.iter().map(|tx| self.admit(tx, true)).collect();
+                let _ = reply.send(results);
+            }
+            ApiRequest::Samples { drain, reply } => {
+                let _ = reply.send(self.samples.to_json());
+                if drain {
+                    self.samples.drain();
+                }
             }
             ApiRequest::Block { height, reply } => {
                 let _ = reply.send(self.store.finalized_at(Height::new(height)).ok().flatten());
@@ -758,11 +865,40 @@ impl Runtime<'_> {
     /// After execution: index the block's transactions and their receipts,
     /// and advance their senders' nonces in the mempool.
     fn record_committed(&mut self, block: &ValidatedBlock, result: &ExecutionResult) {
-        let senders = self.committed.add(block, result, self.genesis);
+        let (senders, ids) = self.committed.add(block, result, self.genesis);
+        for id in &ids {
+            self.samples.executed(id);
+        }
         self.status.txs_committed += block.payload().transactions().len() as u64;
         let executor = &self.executor;
         self.mempool
             .committed(senders.into_iter().map(|a| (a, executor.nonce(&a))));
+    }
+
+    /// D-100: after the finalized block at a multiple of the checkpoint
+    /// interval, stores the executor's snapshot in one durable transaction.
+    /// A store failure stops the node, as for finality.
+    fn checkpoint(&mut self, height: Height) -> Result<(), NodeError> {
+        let every = self.checkpoint_every;
+        if every == 0 || !height.get().is_multiple_of(every) {
+            return Ok(());
+        }
+        let Some(snapshot) = self.executor.snapshot() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        if let Err(e) = self.store.put_snapshot(height, &snapshot.to_bytes()) {
+            tracing::error!(error = %e, "block store failed writing a checkpoint: stopping");
+            return Err(e.into());
+        }
+        self.status.checkpoints_written += 1;
+        tracing::info!(
+            height = height.get(),
+            bytes = snapshot.state.len(),
+            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "checkpoint written"
+        );
+        Ok(())
     }
 
     /// D-84: a sync answer reaches the reducer only from the peer asked.
@@ -834,10 +970,13 @@ impl Runtime<'_> {
         match msg {
             ConsensusMsg::Timeout(t) => {
                 self.status.timeouts_sent += 1;
+                self.samples.timed_out(t.timeout.view);
                 tracing::info!(view = t.timeout.view.get(), "timed out");
             }
             ConsensusMsg::Proposal(p) => {
                 self.status.proposals_sent += 1;
+                let id = p.block.header.id(&Blake3Hasher, self.genesis.context());
+                self.samples.proposed(id);
                 tracing::debug!(
                     round = p.block.header.round.get(),
                     height = p.block.header.height.get(),
@@ -864,6 +1003,9 @@ impl Runtime<'_> {
             return Err(e.into());
         }
         self.status.commits += 1;
+        for block in &record.blocks {
+            self.samples.finalized(&block.id());
+        }
         if let Some(tip) = record.blocks.last() {
             tracing::info!(
                 height = tip.height().get(),
@@ -956,6 +1098,7 @@ impl Runtime<'_> {
                         .map_err(|e| NodeError::Execution(e.to_string()))?;
                     self.status.state_root = Some(result.state_root);
                     self.record_committed(block, &result);
+                    self.checkpoint(block.height())?;
                     last = Some(result);
                 }
                 if let Some(result) = last {

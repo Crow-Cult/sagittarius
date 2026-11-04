@@ -24,6 +24,14 @@ fn the_scenario_matrix_passes_and_renders_the_report() {
         "all but the experiment are asserted"
     );
 
+    // D-101: with one validator down, at least half the healthy rate.
+    let (healthy, crashed) =
+        sagittarius_sim::scenarios::report::crash_rates(&catalog).expect("both scenarios ran");
+    assert!(
+        crashed >= healthy * sagittarius_sim::scenarios::report::MIN_CRASH_SHARE,
+        "{crashed:.1} blocks/s against {healthy:.1}"
+    );
+
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
     let regressions = run_dir(&dir).unwrap();
     let report = render(&catalog, &regressions);

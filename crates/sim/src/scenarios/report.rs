@@ -100,10 +100,29 @@ fn short(trace: &str) -> &str {
 }
 
 /// Renders the report for catalog scenarios and regression fixtures.
+/// D-101: the share of the healthy finality rate (`healthy`) that the
+/// network keeps with one validator down (`crashed-validator`), in blocks
+/// per virtual second; `None` unless both ran.
+pub fn crash_rates(catalog: &[Entry]) -> Option<(f64, f64)> {
+    let rate = |name: &str| {
+        catalog.iter().find(|e| e.name == name).map(|e| {
+            #[allow(clippy::cast_precision_loss)]
+            let r = e.outcome.honest_height as f64 * 1000.0 / e.outcome.end_ms.max(1) as f64;
+            r
+        })
+    };
+    Some((rate("healthy")?, rate("crashed-validator")?))
+}
+
+/// D-101's assertion: at least half the healthy rate with one validator down.
+pub const MIN_CRASH_SHARE: f64 = 0.5;
+
 pub fn render(catalog: &[Entry], regressions: &[Entry]) -> String {
     let mut s = String::new();
     let all = catalog.iter().chain(regressions);
-    let failed = all.clone().filter(|e| !e.verdict().ok()).count();
+    let rates = crash_rates(catalog);
+    let slow_crash = rates.is_some_and(|(h, c)| c < h * MIN_CRASH_SHARE);
+    let failed = all.clone().filter(|e| !e.verdict().ok()).count() + usize::from(slow_crash);
     let passed = catalog
         .iter()
         .filter(|e| e.verdict() == Verdict::Pass)
@@ -140,7 +159,8 @@ pub fn render(catalog: &[Entry], regressions: &[Entry]) -> String {
          attribution, cursors that never go back, no halt, and after GST no honest leader's\n\
          proposal refused for the lock (D-71). After GST (and after the last restart) every\n\
          honest node that is up must commit within the D-70 bound\n\
-         `(1 + K) · (cap + 2Δ)`. Timing: Δ = 20 ms, base = 100 ms, cap = 2 s (D-72).\n\n\
+         `(1 + W + K) · (cap + 2Δ)`, with `W` the leader-reputation window (D-105).\n\
+         Timing: Δ = 20 ms, base = 100 ms, cap = 2 s (D-72).\n\n\
          Columns: GST and the bound in ms of virtual time; *after GST* is the time until every\n\
          honest node had committed a new block; *height* is the lowest honest ledger height at\n\
          the end; *txs* are transactions that node applied.\n"
@@ -164,6 +184,17 @@ pub fn render(catalog: &[Entry], regressions: &[Entry]) -> String {
             o.txs,
             o.events,
             e.verdict().label(),
+        );
+    }
+    if let Some((healthy, crashed)) = rates {
+        let _ = writeln!(
+            s,
+            "\nWith one validator of four down from the start (`crashed-validator`) the others\n\
+             finalize {crashed:.1} blocks/s against {healthy:.1} when all are up (`healthy`): {:.0}%,\n\
+             against at least {:.0}% required (D-101). Leader reputation (D-102 to D-104)\n\
+             replaces the down validator as leader once the activity window passes.",
+            100.0 * crashed / healthy,
+            100.0 * MIN_CRASH_SHARE,
         );
     }
     fault_programs(&mut s, catalog);

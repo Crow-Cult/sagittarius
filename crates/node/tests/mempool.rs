@@ -169,3 +169,59 @@ async fn the_endpoint_reports_rejections_duplicates_and_unknowns() {
         node.stop().await.unwrap();
     }
 }
+
+/// D-95, D-97: the load generator's batches commit, and the nodes record
+/// latency samples that a drain clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_load_generator_feeds_batches_and_nodes_record_samples() {
+    let cluster = Cluster::new(4, "load");
+    let mut nodes = Vec::new();
+    for i in 0..4 {
+        nodes.push(cluster.start(i).await);
+    }
+    reach(&mut nodes[0], 2).await;
+    let genesis = cluster.dirs[0].0.with_extension("genesis.hex");
+    std::fs::write(&genesis, hex(&cluster.net.genesis().config().to_bytes())).unwrap();
+    let apis: Vec<String> = nodes
+        .iter()
+        .map(|n| n.api_addr.unwrap().to_string())
+        .collect();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_sagittarius-node"))
+        .args([
+            "load",
+            "--genesis",
+            genesis.to_str().unwrap(),
+            "--api",
+            &apis.join(","),
+        ])
+        .args(["--rate", "200", "--duration", "2", "--accounts", "16"])
+        .output()
+        .await
+        .unwrap();
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sent = summary["sent"].as_u64().unwrap();
+    assert!(sent >= 380, "{summary}");
+    assert_eq!(summary["admitted"].as_u64(), Some(sent), "{summary}");
+    let mut finality = 0;
+    for node in &mut nodes {
+        let s = node
+            .wait_for(WAIT, |s| s.txs_committed >= sent)
+            .await
+            .unwrap_or_else(|s| panic!("{s:?}"));
+        assert_eq!(s.txs_committed, sent);
+        let (code, samples) = http(node.api_addr.unwrap(), "GET", "/samples", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(samples["unit"], "us");
+        assert!(!samples["inclusion"].as_array().unwrap().is_empty());
+        finality += samples["finality"].as_array().unwrap().len();
+        let (code, _) = http(node.api_addr.unwrap(), "POST", "/samples/drain", None).await;
+        assert_eq!(code, 200);
+        let (_, after) = http(node.api_addr.unwrap(), "GET", "/samples", None).await;
+        assert!(after["inclusion"].as_array().unwrap().is_empty());
+    }
+    assert!(finality > 0, "leaders measure proposal to finality");
+    let _ = std::fs::remove_file(&genesis);
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+}

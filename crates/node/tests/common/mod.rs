@@ -54,6 +54,8 @@ pub struct Cluster {
     pub addrs: BTreeMap<sagittarius_types::ValidatorId, SocketAddr>,
     pub keys: Vec<NoiseKeys>,
     pub dirs: Vec<TempDir>,
+    /// D-100 checkpoint interval given to every node.
+    pub checkpoint_every: u64,
 }
 
 impl Cluster {
@@ -71,6 +73,7 @@ impl Cluster {
             addrs,
             keys,
             dirs,
+            checkpoint_every: sagittarius_node::runtime::CHECKPOINT_EVERY,
         }
     }
 
@@ -84,6 +87,7 @@ impl Cluster {
         );
         spec.peers = self.addrs.clone();
         spec.backoff = (Duration::from_millis(10), Duration::from_millis(200));
+        spec.checkpoint_every = self.checkpoint_every;
         spec
     }
 

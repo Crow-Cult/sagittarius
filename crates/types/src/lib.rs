@@ -36,7 +36,9 @@ pub use cert::{
 pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact};
 pub use context::{PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
-pub use interfaces::{BlockStore, CommitProof, ExecutionResult, Executor, SafetyJournal};
+pub use interfaces::{
+    BlockStore, CommitProof, ExecutionResult, Executor, ExecutorSnapshot, SafetyJournal,
+};
 pub use message::{
     ConsensusMsg, NewView, NewViewError, Proposal, ProposalError, SignedProposal, SyncKind,
     SyncRequest, SyncResponse, TimeoutMsg, ValidatedProposal, VerifiedNewView,
