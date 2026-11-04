@@ -15,11 +15,12 @@ use sagittarius_safety::{
     SafetyRules, Signed,
 };
 use sagittarius_types::{
-    Block, BlockHeader, BlockId, BlockValidator, CommitId, ConsensusMsg, ExecutionResult, FetchId,
-    Hasher, Height, InlinePayload, IntentId, JournalSequence, NewView, ParentRef, Proposal,
-    QuorumCertificate, RequestId, Round, SignatureBytes, SyncKind, SyncRequest, SyncResponse,
-    Timeout, TimerId, Timing, TimingError, ValidatedBlock, ValidatedProposal, ValidatorId,
-    VerifiedParent, VerifiedQc, VerifiedTc, VerifiedVote, Verifier,
+    Block, BlockHeader, BlockId, BlockValidator, CommitId, CommitProof, ConsensusMsg,
+    ExecutionResult, FetchId, Hasher, Height, InlinePayload, IntentId, JournalSequence, NewView,
+    ParentCertificate, ParentRef, Proposal, QuorumCertificate, RequestId, Round, SignatureBytes,
+    SyncKind, SyncRequest, SyncResponse, Timeout, TimeoutMsg, TimerId, Timing, TimingError,
+    ValidatedBlock, ValidatedProposal, ValidatorId, VerifiedParent, VerifiedQc, VerifiedTc,
+    VerifiedVote, Verifier,
 };
 
 use crate::tree::{BlockTree, TreeEvents, TreeLimits};
@@ -71,6 +72,21 @@ pub enum Effect {
         block_id: BlockId,
         max: u32,
     },
+    /// Send `SyncRequest { request_id: fetch, Committed { from_height, max } }`
+    /// to a peer (D-60); the range comes back as a `SyncResponse`. The runtime
+    /// reports `FetchFailed` if no response arrives in time (D-68).
+    FetchCommitted {
+        fetch: FetchId,
+        from_height: Height,
+        max: u32,
+    },
+    /// Answer a committed-range request from storage (D-66): blocks from
+    /// `from_height` to a batch tip, then the tip's child, with the child's
+    /// QC as `tip_qc`.
+    ServeCommitted {
+        to: ValidatorId,
+        request: SyncRequest,
+    },
     /// Ask the mempool for a payload; it comes back as `BatchReady`.
     RequestBatch {
         request: RequestId,
@@ -103,16 +119,34 @@ pub enum Effect {
     Halted(HaltEvidence),
 }
 
-/// What a finality batch stores: the blocks, in ascending height, and the two
-/// certificates of the commit rule (C1): `tip_qc` certifies the last block in
-/// view `v`, `child_qc` certifies its child in view `v + 1`.
+/// What a finality batch stores: the blocks, in ascending height, and the
+/// commit rule's evidence (C1): `tip_qc` certifies the last block in view
+/// `v`, `child` extends it in round `v + 1`, and `child_qc` certifies `child`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalityRecord {
     pub blocks: Vec<ValidatedBlock>,
     pub tip_qc: VerifiedQc,
-    pub child: BlockId,
+    pub child: Box<ValidatedBlock>,
     pub child_qc: VerifiedQc,
 }
+
+impl FinalityRecord {
+    /// The proof storage keeps with the batch (D-65).
+    pub fn proof(&self) -> CommitProof {
+        CommitProof {
+            tip_qc: self.tip_qc.clone(),
+            child: (*self.child).clone(),
+            child_qc: self.child_qc.clone(),
+        }
+    }
+}
+
+/// Lock refusals kept for inspection (the most recent ones).
+const LOCK_REFUSALS_KEPT: usize = 64;
+
+/// Range fetch IDs have the top bit set, so they never collide with the
+/// tree's ancestor fetch IDs.
+const RANGE_FETCH: u64 = 1 << 63;
 
 /// Result of one transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +194,15 @@ pub struct ConsensusState {
     own_timeouts: BTreeMap<Round, Timeout>,
     /// Outstanding fetches and their target blocks.
     fetches: BTreeMap<FetchId, BlockId>,
+    /// The committed-range fetch in flight (D-60), at most one.
+    range: Option<FetchId>,
+    next_range: u64,
+    /// The highest proposal height seen; range sync runs while it is more
+    /// than half a sync window above the finality tip (D-67).
+    range_target: Height,
+    /// After a range that committed nothing, range sync waits for a
+    /// proposal above this height.
+    range_paused: Height,
     /// Finality batches handed to storage, in order.
     finality: BTreeMap<CommitId, (BlockId, Vec<ValidatedBlock>)>,
     /// The tip of the last batch handed to storage (or the committed tip).
@@ -170,6 +213,10 @@ pub struct ConsensusState {
     applied: Option<ExecutionResult>,
     halt: Option<HaltEvidence>,
     started: bool,
+    /// Rounds of valid proposals this node refused because their justify
+    /// was below its lock. After GST an honest leader's proposal must never
+    /// be among them: that is what the leader wait (and D-69) guarantee.
+    lock_refusals: Vec<Round>,
 }
 
 impl ConsensusState {
@@ -205,6 +252,10 @@ impl ConsensusState {
             proposing: None,
             own_timeouts: BTreeMap::new(),
             fetches: BTreeMap::new(),
+            range: None,
+            next_range: 0,
+            range_target: committed.height,
+            range_paused: committed.height,
             finality: BTreeMap::new(),
             finality_tip: committed,
             next_commit: CommitId::new(1),
@@ -212,6 +263,7 @@ impl ConsensusState {
             applied: None,
             halt: None,
             started: false,
+            lock_refusals: Vec::new(),
         })
     }
 
@@ -246,6 +298,12 @@ impl ConsensusState {
 
     pub fn last_applied(&self) -> Option<&ExecutionResult> {
         self.applied.as_ref()
+    }
+
+    /// Rounds whose valid proposal was refused for being below the lock
+    /// (the most recent 64), in the order refused.
+    pub fn lock_refusals(&self) -> &[Round] {
+        &self.lock_refusals
     }
 
     /// Buffered votes, for resource checks.
@@ -294,6 +352,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             }
             Input::SignatureReady(intent, signature) => {
                 self.on_signature(st, intent, signature, &mut out);
+            }
+            Input::FetchFailed(fetch) if st.range == Some(fetch) => {
+                st.range = None;
+                self.range_sync(st, &mut out);
             }
             Input::FetchFailed(fetch) => {
                 st.fetches.remove(&fetch);
@@ -347,6 +409,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let certs = self.validator.certs();
         match msg {
             ConsensusMsg::Proposal(proposal) => {
+                if proposal.block.header.height > st.range_target {
+                    st.range_target = proposal.block.header.height;
+                    self.range_sync(st, out);
+                }
                 let leader = self.leader(proposal.block.header.round);
                 let events = st.tree.receive_proposal(*proposal, leader, self.validator);
                 self.tree_events(st, events, out);
@@ -356,7 +422,15 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     self.collect_vote(st, vote, out);
                 }
             }
-            ConsensusMsg::Timeout(timeout) => {
+            ConsensusMsg::Timeout(TimeoutMsg { timeout, high_qc }) => {
+                // D-69: T1 on the sender's highest QC first, so a node that
+                // missed it (lost before GST) catches up to the sender's view.
+                if let ParentCertificate::Quorum(qc) = &high_qc
+                    && let Ok(qc) = certs.verify_qc(qc)
+                {
+                    let events = st.tree.observe_qc(&qc);
+                    self.tree_events(st, events, out);
+                }
                 if let Ok(timeout) = certs.verify_timeout(&timeout) {
                     let actions = st.pacemaker.on_timeout(&timeout, &self.env());
                     self.pacemaker_actions(st, actions, out);
@@ -379,6 +453,11 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 }
             }
             ConsensusMsg::SyncRequest(request) => self.answer_sync(st, from, &request, out),
+            ConsensusMsg::SyncResponse(response)
+                if st.range == Some(FetchId::new(response.request_id.get())) =>
+            {
+                self.on_range(st, response, out);
+            }
             ConsensusMsg::SyncResponse(response) => self.on_sync_response(st, response, out),
         }
     }
@@ -406,6 +485,62 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         }
     }
 
+    /// D-67: while the newest proposal seen is more than half a sync window
+    /// above the finality tip, keep one committed-range fetch in flight.
+    fn range_sync(&self, st: &mut ConsensusState, out: &mut Vec<Effect>) {
+        let max = self.validator.limits().max_sync_blocks;
+        let tip = st.finality_tip.height;
+        if st.range.is_some()
+            || st.halt.is_some()
+            || st.range_target <= st.range_paused
+            || st.range_target.get() <= tip.get().saturating_add(u64::from(max / 2))
+        {
+            return;
+        }
+        let Some(from_height) = tip.checked_next() else {
+            return;
+        };
+        let fetch = FetchId::new(RANGE_FETCH | st.next_range);
+        st.next_range = (st.next_range + 1) & !RANGE_FETCH;
+        st.range = Some(fetch);
+        out.push(Effect::FetchCommitted {
+            fetch,
+            from_height,
+            max,
+        });
+    }
+
+    /// D-60: a committed range ends with the batch tip's child, and `tip_qc`
+    /// is the child's QC. Verified blocks enter the tree and the child's QC
+    /// is observed, so the ordinary C1 check decides what commits. A range
+    /// that commits nothing stops range sync until a higher proposal.
+    fn on_range(&self, st: &mut ConsensusState, response: SyncResponse, out: &mut Vec<Effect>) {
+        st.range = None;
+        let before = st.finality_tip.height;
+        let child_qc = response
+            .tip_qc
+            .as_ref()
+            .and_then(|qc| self.validator.certs().verify_qc(qc).ok())
+            .filter(|qc| {
+                response
+                    .blocks
+                    .iter()
+                    .max_by_key(|b| b.header.height)
+                    .is_some_and(|b| self.validator.block_id(&b.header) == qc.block_id())
+            });
+        if let Some(child_qc) = child_qc {
+            let events = st.tree.receive_committed(response.blocks, self.validator);
+            self.tree_events(st, events, out);
+            let events = st.tree.observe_qc(&child_qc);
+            self.tree_events(st, events, out);
+        }
+        if st.finality_tip.height == before {
+            st.range_paused = st.range_target;
+        } else {
+            self.range_sync(st, out);
+        }
+    }
+
     fn answer_sync(
         &self,
         st: &ConsensusState,
@@ -413,6 +548,15 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         request: &SyncRequest,
         out: &mut Vec<Effect>,
     ) {
+        // D-66: committed ranges must end in a commit proof, which storage
+        // keeps for every batch; the tree only has a recent window.
+        if let SyncKind::Committed { .. } = request.kind {
+            out.push(Effect::ServeCommitted {
+                to: from,
+                request: *request,
+            });
+            return;
+        }
         let max = usize::try_from(
             request
                 .kind
@@ -532,6 +676,12 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         match st.safety.authorize_vote(block, st.pacemaker.current_view()) {
             Ok(intent) => persist(st, &intent, Purpose::Vote, out),
             Err(Refusal::ConflictingCertificates(evidence)) => self.halt(st, *evidence, out),
+            Err(Refusal::BelowLock { .. }) => {
+                if st.lock_refusals.len() == LOCK_REFUSALS_KEPT {
+                    st.lock_refusals.remove(0);
+                }
+                st.lock_refusals.push(block.round());
+            }
             Err(_) => {}
         }
     }
@@ -551,6 +701,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let Some(child_qc) = st.tree.certificate(child).cloned() else {
             return;
         };
+        let child_block = child_block.clone();
         let tip = tip_qc.block_id();
         let finalized = st.finality_tip;
         if st.tree.is_ancestor(&tip, &finalized.id) == Some(true) {
@@ -583,7 +734,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             record: FinalityRecord {
                 blocks,
                 tip_qc,
-                child: *child,
+                child: Box::new(child_block),
                 child_qc,
             },
         });
@@ -614,6 +765,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             return;
         }
         out.push(Effect::ApplyCommitted { commit, blocks });
+        self.range_sync(st, out);
         // Keep a sync window of committed blocks, plus the lock and high_qc blocks.
         let committed = st.tree.committed().height;
         let retain = Height::new(
@@ -667,7 +819,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 }
                 Action::RetransmitTimeout { view } => {
                     if let Some(timeout) = st.own_timeouts.get(&view) {
-                        out.push(Effect::Broadcast(ConsensusMsg::Timeout(*timeout)));
+                        out.push(Effect::Broadcast(ConsensusMsg::Timeout(TimeoutMsg {
+                            timeout: *timeout,
+                            high_qc: st.tree.high_qc().to_raw(),
+                        })));
                     }
                 }
                 Action::BroadcastTc(tc) => {
@@ -853,7 +1008,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                     return;
                 };
                 st.own_timeouts.insert(timeout.view, timeout);
-                out.push(Effect::Broadcast(ConsensusMsg::Timeout(timeout)));
+                out.push(Effect::Broadcast(ConsensusMsg::Timeout(TimeoutMsg {
+                    timeout,
+                    high_qc: st.tree.high_qc().to_raw(),
+                })));
                 if let Ok(verified) = certs.verify_timeout(&timeout) {
                     let actions = st.pacemaker.on_timeout(&verified, &self.env());
                     self.pacemaker_actions(st, actions, out);

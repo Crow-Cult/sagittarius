@@ -472,6 +472,40 @@ impl BlockTree {
         events
     }
 
+    /// A committed range from sync (D-60): blocks that must chain, in height
+    /// order, from a stored block or the root. They are stored as requested
+    /// blocks; the first that does not attach or validate ends the range. The
+    /// caller has verified the child's QC, and C1 decides what commits.
+    pub fn receive_committed<H: Hasher, V: Verifier>(
+        &mut self,
+        mut blocks: Vec<Block>,
+        validator: &BlockValidator<'_, H, V>,
+    ) -> TreeEvents {
+        let mut events = TreeEvents::default();
+        blocks.sort_by_key(|b| b.header.height);
+        for block in blocks {
+            let id = validator.block_id(&block.header);
+            if self.blocks.contains_key(&id) {
+                continue;
+            }
+            let Some(parent) = self.parent_ref(&block.header.parent_id) else {
+                events.rejected.push((id, Rejection::Unrequested));
+                break;
+            };
+            match validator.validate_block(block, &parent) {
+                Ok(valid) => self.store(valid, None, false, validator, &mut events),
+                Err(e) => {
+                    events.rejected.push((id, Rejection::InvalidBlock(e)));
+                    break;
+                }
+            }
+            if !self.blocks.contains_key(&id) {
+                break;
+            }
+        }
+        events
+    }
+
     /// T1 for a certificate observed outside a block (vote collection,
     /// `NewView`, sync): index it, raise `high_qc`, detect a conflicting QC
     /// for the same view, and want its block if it is not stored.

@@ -391,6 +391,9 @@ impl<'a> Cluster<'a> {
                 }
             }
             Effect::Halted(_) => self.nodes[i].halted = true,
+            // Committed-range sync needs a block store; `sagittarius-sim`
+            // exercises it (D-60).
+            Effect::FetchCommitted { .. } | Effect::ServeCommitted { .. } => {}
         }
     }
 

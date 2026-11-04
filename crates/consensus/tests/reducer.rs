@@ -385,13 +385,22 @@ fn sync_requests_are_answered_from_the_tree() {
     solo.input(Input::FinalityPersisted(sagittarius_types::CommitId::new(
         2,
     )));
-    let committed = answer(solo.deliver(ask(SyncKind::Committed {
-        from_height: Height::new(1),
-        max: 10,
-    })));
-    assert_eq!(
-        committed.blocks,
-        vec![chain[0].to_block(), chain[1].to_block()]
+    // D-66: committed ranges must end in a commit proof, which only storage
+    // keeps, so the reducer hands them to the runtime.
+    let request = SyncRequest {
+        request_id: RequestId::new(7),
+        kind: SyncKind::Committed {
+            from_height: Height::new(1),
+            max: 10,
+        },
+    };
+    let effects = solo.deliver(ConsensusMsg::SyncRequest(request));
+    assert!(
+        matches!(
+            &effects[..],
+            [Effect::ServeCommitted { request: r, .. }] if *r == request
+        ),
+        "{effects:?}"
     );
 }
 
@@ -483,4 +492,48 @@ fn finality_acknowledged_out_of_order_waits_for_the_earlier_batch() {
         applied(solo.input(Input::FinalityPersisted(commits[1].0))),
         vec![chain[1].id()]
     );
+}
+
+/// D-69: a timeout carries its sender's `high_qc`, outside the signature.
+/// A node that never saw that QC (its carrier was lost before GST) runs T1
+/// on it and enters the next view, so it can join the sender's timeout.
+#[test]
+fn a_timeout_carrying_a_higher_qc_pulls_a_lagging_node_forward() {
+    use sagittarius_types::{ParentCertificate, TimeoutMsg};
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let chain = net.chain(5);
+    let me = follower(&net);
+    let sender = (me + 1) % net.len();
+    let mut solo = Solo::new(&net, &validator, &leaders, me);
+    assert_eq!(solo.state.current_view(), Round::new(1));
+
+    // Without a QC, a single timeout for a later view moves nothing.
+    solo.deliver(ConsensusMsg::Timeout(TimeoutMsg {
+        timeout: net.timeout(sender, Round::new(5)),
+        high_qc: ParentCertificate::Genesis,
+    }));
+    assert_eq!(solo.state.current_view(), Round::new(1));
+
+    // A forged QC is ignored too.
+    let mut forged = net.full_qc(chain[3].round(), chain[3].id());
+    forged.block_id = chain[2].id();
+    solo.deliver(ConsensusMsg::Timeout(TimeoutMsg {
+        timeout: net.timeout(sender, Round::new(5)),
+        high_qc: ParentCertificate::Quorum(forged),
+    }));
+    assert_eq!(solo.state.current_view(), Round::new(1));
+
+    let qc4 = net.full_qc(chain[3].round(), chain[3].id());
+    let effects = solo.deliver(ConsensusMsg::Timeout(TimeoutMsg {
+        timeout: net.timeout(sender, Round::new(5)),
+        high_qc: ParentCertificate::Quorum(qc4),
+    }));
+    assert_eq!(solo.state.current_view(), Round::new(5));
+    assert_eq!(solo.state.pacemaker().high_qc_view(), Round::new(4));
+    // The certified block is unknown, so it is fetched.
+    assert!(effects.iter().any(
+        |e| matches!(e, Effect::FetchAncestors { block_id, .. } if *block_id == chain[3].id())
+    ));
 }

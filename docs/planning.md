@@ -63,7 +63,8 @@ In order, the work that unblocks the most:
 5. ~~E3.1 virtual scheduler.~~ Done: `sagittarius-sim`.
 6. ~~E3.2 network, journal, and store mocks; seeded clients.~~ Done.
 7. ~~E3.3 Byzantine actors and E3.4 toy executor.~~ Done.
-8. E3.5 scenarios and assertions, including verified committed-range sync (D-60); then E3.6.
+8. ~~E3.5 scenarios and assertions, including verified committed-range sync (D-60).~~ Done.
+9. E3.6 demo command and generated M3 acceptance report (D-55).
 
 ---
 
@@ -359,7 +360,7 @@ Done when: the M2 exit gate in the implementation plan passes. Met; evidence in 
 
 ## M3 — Adversarial simulator: consensus MVP
 
-Design decisions for M3: D-48 to D-64.
+Design decisions for M3: D-48 to D-73.
 
 ### E3.1 Virtual scheduler (SIM-01) — done
 
@@ -414,18 +415,23 @@ Crate: `sagittarius-execution` (new). Depends on M1 only.
 - [x] Wired into the simulator: every node executes, the reducer receives `ExecutionApplied`, and
       state roots must match at equal heights. Clients send real bodies (D-62).
 
-### E3.5 Scenarios and assertions
+### E3.5 Scenarios and assertions — done
 
-- [ ] Per-event assertions: prefix-compatible commits, one authorized block per honest slot, equal roots at equal heights, cursors never regress.
-- [ ] Scenarios from the verification strategy: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods.
-- [ ] The Twins two-phase livelessness schedule; the leader wait must defeat it.
-- [ ] Minimize failing traces (shrink the fault program and schedule) before saving them as fixtures.
-- [ ] Verified committed-range sync (D-60): request committed ranges beyond the sync window, serve
-      them from the block store with the C1 commit proof, verify and re-root; the lagging-recovery
-      scenario puts a node hundreds of blocks behind.
-- [ ] Liveness: progress within the derived bound after GST (D-50: timer convergence plus `K`
-      view durations, `K` from the stake distribution).
-- [ ] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound.
+- [x] Per-event assertions (`scenarios::Monitor`): prefix-compatible commits, one authorized block per
+      honest slot, equal roots at equal heights, cursors never regress, no forged attribution, no
+      halt, and after GST no honest leader's proposal refused for the lock.
+- [x] Scenarios from the verification strategy, in `scenarios::catalog`: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods (`flood=`).
+- [x] The two-phase livelessness schedule (`lock-split`, and `twins-livelessness` with Twins): a
+      Byzantine leader shows its proposal, and so its QC, to one honest node only. Without D-69 the
+      chain never commits again; with it, it does, and no honest leader is refused for the lock.
+- [x] Minimize failing traces (`sagittarius_sim::minimize`): shrinks the fault program and schedule;
+      the beyond-the-bound fork is saved minimized as a regression fixture.
+- [x] Verified committed-range sync (D-60, D-65 to D-68): a node hundreds of blocks behind catches up,
+      also when a peer withholds sync and the network loses messages.
+- [x] Liveness: progress within the derived bound after GST (D-50): `(1 + K) · (cap + 2Δ)`, `K` for
+      a 10⁻⁹ chance of no three consecutive honest leaders, from the stake that is honest and up.
+- [x] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound (it forks).
+- Found and fixed: honest nodes split across views by a QC only some received (D-69).
 
 ### E3.6 MVP demonstration (MVP-01)
 

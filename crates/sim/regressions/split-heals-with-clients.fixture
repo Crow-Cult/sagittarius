@@ -17,4 +17,4 @@ phase.1 = 2000..3000 loss=300 dup=200 delay=1..120
 stale = 50
 submit_ms = 5..20
 validators = 1,1,1,1
-trace = 13f0426b3012cf6b704fe88f580a48555e6f80db0b488259c2215897f775549f
+trace = 8b440caa02585e95aff2587473dbfbcd575940ccfad380911fcdfa8cf7753674

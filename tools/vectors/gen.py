@@ -225,7 +225,8 @@ def build():
         [
             ("proposal", proposal),
             ("vote", vote),
-            ("timeout", timeout),
+            # D-69: a timeout message carries the sender's high_qc, unsigned.
+            ("timeout", timeout + b"\x01" + qc1),
             ("timeout_certificate", tc2),
             ("new_view", new_view),
             ("sync_request", sync_committed),

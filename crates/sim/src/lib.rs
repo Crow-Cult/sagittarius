@@ -17,6 +17,7 @@
 
 pub mod cluster;
 pub mod fixture;
+pub mod minimize;
 pub mod network;
 pub mod node;
 pub mod queue;
@@ -29,6 +30,7 @@ pub mod scenarios;
 
 pub use cluster::{Cluster, DEFAULT_LANE_CAPACITY, NetStats, Overflow, Slot, Source, Stop, View};
 pub use fixture::{Fixture, FixtureError};
+pub use minimize::minimize;
 pub use network::{FixedDelay, Network, Phase, Timeline};
 pub use node::{Ctx, NodeEvent, NodeIndex, SimNode, TimerHandle};
 pub use queue::BoundedQueue;

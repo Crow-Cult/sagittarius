@@ -16,6 +16,7 @@
 //! replay=200                        per mille: also resend an old message
 //! corrupt=100                       per mille: flip a byte in the encoding
 //! impersonate                       also send votes relabeled as others'
+//! flood=50                          send every message 50 times
 //! ```
 //!
 //! Words combine left to right: `withhold=votes replay=300`.
@@ -171,6 +172,8 @@ pub enum Step {
     Corrupt(u32),
     /// Also send each own vote relabeled with another validator's ID.
     Impersonate,
+    /// Send every message this many times (a resource flood, D-58).
+    Flood(u32),
 }
 
 /// A Byzantine program: steps applied left to right, with counters.
@@ -190,6 +193,7 @@ pub struct Stats {
     pub corrupted: u64,
     pub undecodable: u64,
     pub forged: u64,
+    pub flooded: u64,
 }
 
 /// Messages a replaying node remembers.
@@ -274,6 +278,11 @@ impl Program {
                 out.push((delay, msg));
                 out
             }
+            Step::Flood(copies) => {
+                let copies = (*copies).max(1);
+                self.stats.flooded += u64::from(copies - 1);
+                (0..copies).map(|_| (delay, msg.clone())).collect()
+            }
             _ => vec![(delay, msg)],
         }
     }
@@ -341,6 +350,13 @@ impl std::str::FromStr for Program {
                 "replay" => Step::Replay(permille(key, value)?),
                 "corrupt" => Step::Corrupt(permille(key, value)?),
                 "impersonate" => Step::Impersonate,
+                "flood" => Step::Flood(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=10_000).contains(n))
+                        .ok_or_else(|| format!("bad flood `{value}`"))?,
+                ),
                 _ => return Err(format!("unknown behavior `{word}`")),
             });
         }
@@ -373,6 +389,7 @@ impl fmt::Display for Program {
                 Step::Replay(p) => format!("replay={p}"),
                 Step::Corrupt(p) => format!("corrupt={p}"),
                 Step::Impersonate => "impersonate".to_string(),
+                Step::Flood(n) => format!("flood={n}"),
             })
             .collect();
         f.write_str(&words.join(" "))
@@ -390,6 +407,7 @@ mod tests {
             "withhold=proposals,votes",
             "delay=proposals,newviews:300 replay=200",
             "split=1,2 corrupt=100 impersonate",
+            "flood=50",
         ] {
             let p: Program = text.parse().unwrap();
             assert_eq!(p.to_string(), text);
@@ -402,6 +420,7 @@ mod tests {
             "delay=votes:x",
             "replay=1001",
             "split=a",
+            "flood=0",
         ] {
             assert!(bad.parse::<Program>().is_err(), "{bad}");
         }

@@ -270,6 +270,33 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
     }
 }
 
+/// `timeout ‖ high_qc`: a signed timeout plus the sender's highest QC
+/// (D-69). The signature covers only the timeout statement, so timeout
+/// certificates aggregate as before; the QC authenticates itself, and
+/// receivers run T1 on it, which pulls lagging nodes forward even when the
+/// message that carried that QC was lost before GST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeoutMsg {
+    pub timeout: Timeout,
+    pub high_qc: ParentCertificate,
+}
+
+impl Encode for TimeoutMsg {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.timeout.encode(out);
+        self.high_qc.encode(out);
+    }
+}
+
+impl Decode for TimeoutMsg {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            timeout: Timeout::decode(reader)?,
+            high_qc: ParentCertificate::decode(reader)?,
+        })
+    }
+}
+
 /// `view ‖ high_qc`: sent to `leader(view)` on entering `view`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewView {
@@ -465,7 +492,7 @@ impl DecodeWith for SyncResponse {
 pub enum ConsensusMsg {
     Proposal(Box<Proposal>),
     Vote(Vote),
-    Timeout(Timeout),
+    Timeout(TimeoutMsg),
     TimeoutCertificate(TimeoutCertificate),
     NewView(NewView),
     SyncRequest(SyncRequest),
@@ -512,7 +539,7 @@ impl DecodeWith for ConsensusMsg {
         Ok(match u8::decode(reader)? {
             0 => Self::Proposal(Box::new(Proposal::decode_with(reader, limits)?)),
             1 => Self::Vote(Vote::decode(reader)?),
-            2 => Self::Timeout(Timeout::decode(reader)?),
+            2 => Self::Timeout(TimeoutMsg::decode(reader)?),
             3 => Self::TimeoutCertificate(TimeoutCertificate::decode(reader)?),
             4 => Self::NewView(NewView::decode(reader)?),
             5 => Self::SyncRequest(SyncRequest::decode_with(reader, limits)?),
@@ -856,7 +883,10 @@ mod tests {
         let messages = [
             ConsensusMsg::Proposal(Box::new(net.propose(net.block(3), Some(net.tc(2))))),
             ConsensusMsg::Vote(vote),
-            ConsensusMsg::Timeout(timeout),
+            ConsensusMsg::Timeout(TimeoutMsg {
+                timeout,
+                high_qc: ParentCertificate::Quorum(qc.clone()),
+            }),
             ConsensusMsg::TimeoutCertificate(net.tc(2)),
             ConsensusMsg::NewView(NewView {
                 view: Round::new(2),

@@ -1,0 +1,19 @@
+# sagittarius-sim fixture v0
+# Counterexample beyond the fault bound, minimized from the catalog's
+# `beyond-the-bound` experiment: two Byzantine validators of four (3B >= W),
+# both twinned, and one 750 ms partition that puts each twin pair with a
+# different honest node. Honest nodes finalize different blocks at height 1.
+# This is the expected failure outside the claimed model, not a bug.
+scenario = network
+seed = 18
+delta = 15
+expect = fork
+height = 1
+limit_ms = 120000
+liveness = off
+name = beyond-the-bound
+phase.0 = 0..750 partition=0,1,2|4,5,3
+timing = 20,100,2000
+twins = 0,1
+validators = 1,1,1,1
+trace = 0c9b796b62bd3a960c3682a5705ae4962eddd979fa06e83f1cdb2f121d7da186

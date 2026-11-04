@@ -304,6 +304,76 @@ view *and* a second proposal per round in the tree fails the Twins test with
 honest `DoubleSign`s. Disabling the vote rule alone passes, because the tree
 keeps only one proposal per round, so a second proposal never reaches the vote.
 
+### Committed-range sync (D-60, D-65 to D-68)
+
+| Property | Tests |
+| --- | --- |
+| Stores keep a commit proof per batch tip, refuse proofs that do not prove the batch, and prune them with the chain (D-65) | `testkit/mocks::store_finalizes_atomically_and_prunes_forks`, `commit_proofs_check_every_link` |
+| A proposal more than half a window ahead starts range sync; ranges commit through C1 until the node is back within half a window (D-67) | `consensus/range_sync::a_far_proposal_starts_range_sync_and_ranges_commit_until_caught_up` |
+| A range without a valid proof (no QC, a gap, a QC for another block) commits nothing and pauses range sync until a higher proposal; a shorter but fully certified chain still commits | `consensus/range_sync::a_range_without_a_valid_proof_commits_nothing_and_stops` |
+| A failed range fetch is retried with a new fetch (another peer); committed-range requests go to storage (D-66, D-68) | `consensus/range_sync::a_failed_range_fetch_is_retried_with_a_new_fetch`, `committed_range_requests_go_to_storage` |
+| A node more than two windows behind catches up and replays execution with matching roots | `sim/sync::a_node_hundreds_of_blocks_behind_catches_up_through_ranges` |
+| The same while a validator withholds every sync answer and the network loses a fifth of messages | `sim/sync::ranges_survive_peers_that_withhold_sync_and_a_lossy_network` |
+
+Negative controls: without the range-sync trigger the lagging node never
+catches up; without the 4Δ fetch timeout, a request to the withholding peer
+stalls it.
+
+### Timeouts carry `high_qc` (D-69)
+
+| Property | Tests |
+| --- | --- |
+| A timeout with a valid higher QC moves a lagging node into the next view; no QC or a forged QC moves nothing | `consensus/reducer::a_timeout_carrying_a_higher_qc_pulls_a_lagging_node_forward` |
+| The encoding matches the independent Python vectors (`msg_timeout`) | `testkit/vectors` |
+| Honest nodes split across views by a lost or selectively shown QC reunite | `sim/byzantine::everything_at_once_with_clients_and_a_lossy_start`; catalog `lock-split`, `twins-livelessness` |
+
+Negative control: with D-69 disabled, `everything_at_once…` deadlocks in
+views 13, 20, and 21 after GST, and `lock-split` never commits again (with or
+without the leader wait). With D-69 on and the leader wait disabled, the
+catalog still passes: attaching `high_qc` to timeouts also delivers it to the
+next leader, so in these schedules D-69 subsumes the wait.
+
+### Scenario matrix and assertions (E3.5)
+
+`scenarios::Monitor` checks, after every event, over honest nodes: one block
+per height across all ledgers, equal roots at equal heights, one signed vote
+per view and proposal per round, no forged attribution, ledger, store, and
+committed tip never regressing, no halt, runtime checks, and after GST no
+honest leader's proposal refused for the lock. A run stops at the first
+violation, which is reported with its time and event number.
+
+`scenarios::catalog` holds the matrix. Every entry runs with clients sending
+every kind of transaction and must reach its height and meet the D-50 bound
+`(1 + K) · (cap + 2Δ)` after GST, where GST also waits for every restarting
+node. `K` is the number of views for a 10⁻⁹ chance of no three consecutive
+honest leaders, from the stake that is honest and up.
+
+| Scenario | Configuration | Faults |
+| --- | --- | --- |
+| healthy, healthy-seven | 4 and 7 equal | none |
+| unequal-stake | 1, 2, 3, 4 | the power-3 validator silent |
+| faulty-leader | 4 equal | one silent |
+| seven-two-faulty | 7 equal | one silent, one twinned and forging |
+| delayed-qc | 4 equal | QC-carrying messages held 300 ms (15Δ) |
+| isolated-minority, no-quorum-split, partition-healing | 4 equal | partitions until GST |
+| repeated-view-changes | 4 equal | 40% loss until GST |
+| lagging-recovery | 1, 10, 10, 10 | the low-stake node down for 7.7 s, then over 128 blocks behind |
+| crash-boundaries | 4 equal | each node crashes once, for 1 to 400 ms |
+| competing-forks | 4 equal + twin | Twins moved between partitions |
+| duplicate-traffic | 4 equal | 50% duplication, one node replaying |
+| payload-withholding, lock-split | 4 equal | proposals shown to one node only |
+| twins-livelessness | 4 equal + twin | each twin shows proposals to a different node |
+| resource-flood | 4 equal | one node sends everything 200 times; lanes of 64 |
+| beyond-the-bound (experiment) | 4 equal + 2 twins | two Byzantine of four: it forks |
+
+| Property | Tests |
+| --- | --- |
+| Every scenario passes, within the liveness bound | `sim/catalog::the_scenario_matrix_passes` |
+| Beyond the bound the run forks; the first violation is exact (one millisecond earlier finds none); the minimizer keeps the fork with one partition and two twins | `sim/catalog::beyond_the_bound_forks_and_minimizes`; `regressions/beyond-the-bound-minimized.fixture` |
+| A run that cannot progress reports the missed bound | `sim/catalog::a_missed_liveness_bound_is_reported` |
+| `K` matches exact counting; the bound scales with the cap | `liveness::k_matches_the_closed_cases_and_grows_as_honesty_falls`, `the_bound_scales_with_the_timer_cap` |
+| The minimizer reduces to the fault that matters and is idempotent | `minimize::shrinks_to_the_fault_that_matters`, `halving_keeps_ranges_non_empty` |
+
 ## Simulator contract
 
 ```text

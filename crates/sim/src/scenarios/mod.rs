@@ -3,14 +3,18 @@
 //! crates.
 
 mod byzantine;
+pub mod catalog;
 mod clients;
 mod consensus;
+pub mod liveness;
+mod monitor;
 
 pub use byzantine::{Behavior, Env, Kind, Program, Roles, Stats, Step};
 pub use clients::{ClientConfig, Clients, TxKind, client_signer};
 pub use consensus::{
     ConsensusNode, DEFAULT_TX_QUEUE, Exec, Leaders, Local, Parts, Setup, Violation,
 };
+pub use monitor::{FirstViolation, Monitor};
 
 use sagittarius_types::{ConsensusMsg, Timing};
 
@@ -26,7 +30,8 @@ pub struct Outcome {
     pub seed: u64,
     pub stop: Stop,
     pub end_ms: u64,
-    /// When the network stabilized, if it did.
+    /// When the network stabilized and every crashed node that restarts
+    /// was back, if that happened.
     pub gst: Option<u64>,
     pub heights: Vec<usize>,
     pub violations: Vec<Violation>,
@@ -40,6 +45,13 @@ pub struct Outcome {
     pub txs: usize,
     /// Client submissions refused by full queues, all nodes.
     pub rejected: u64,
+    /// The liveness bound after GST (D-50), when the scenario checks one.
+    pub bound_ms: Option<u64>,
+    /// Time from GST until every honest node that was up had committed a
+    /// new block.
+    pub liveness_ms: Option<u64>,
+    /// The first event at which an invariant broke, if any.
+    pub first: Option<FirstViolation>,
 }
 
 impl Outcome {
@@ -112,6 +124,10 @@ where
 /// - `twins = v,...`: a second node for each listed validator (D-49);
 /// - `byzantine.N = <program>`: node `N` runs a [`Program`]; its validator
 ///   becomes Byzantine.
+/// - `crash.N = node@down..up` (or `node@down..` to stay down): node crash
+///   and restart times in ms;
+/// - `lanes = n`: per-sender lane capacity (D-58);
+/// - `liveness = off`: skip the D-50 bound (for experiments).
 ///
 /// Scenarios:
 /// - `healthy`: fixed `delay_ms`.
@@ -145,6 +161,12 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
         limit: fixture.parse("limit_ms")?,
         clients: ClientConfig::from_fixture(fixture)?,
         programs,
+        crashes: crashes_from_fixture(fixture, roles.layout.len())?,
+        lanes: match fixture.get("lanes") {
+            Some(_) => Some(fixture.parse("lanes")?),
+            None => None,
+        },
+        liveness: fixture.get("liveness") != Some("off"),
     };
     let parts = setup.parts_with(roles);
     match run.scenario.as_str() {
@@ -204,6 +226,33 @@ fn roles_from_fixture(
     Ok((roles, programs))
 }
 
+/// A node's crash and optional restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crash {
+    pub node: NodeIndex,
+    pub down: u64,
+    pub up: Option<u64>,
+}
+
+fn crashes_from_fixture(fixture: &Fixture, nodes: usize) -> Result<Vec<Crash>, FixtureError> {
+    let mut out = Vec::new();
+    for (key, value) in fixture.entries_with_prefix("crash.") {
+        let parsed = (|| {
+            let (node, range) = value.split_once('@')?;
+            let (down, up) = range.split_once("..")?;
+            let node: NodeIndex = node.trim().parse().ok().filter(|&n| n < nodes)?;
+            let down: u64 = down.trim().parse().ok()?;
+            let up = match up.trim() {
+                "" => None,
+                u => Some(u.parse::<u64>().ok().filter(|&u| u > down)?),
+            };
+            Some(Crash { node, down, up })
+        })();
+        out.push(parsed.ok_or_else(|| invalid(key, value))?);
+    }
+    Ok(out)
+}
+
 struct Run {
     scenario: String,
     seed: u64,
@@ -211,37 +260,154 @@ struct Run {
     limit: u64,
     clients: Option<ClientConfig>,
     programs: Programs,
+    crashes: Vec<Crash>,
+    lanes: Option<usize>,
+    liveness: bool,
 }
 
 impl Run {
+    /// Honest stake that is up after `gst`, as a share of all stake.
+    fn honest_share(&self, parts: &Parts<'_>, gst: u64) -> f64 {
+        let net = parts.net;
+        let roles = &parts.roles;
+        let faulty: std::collections::BTreeSet<usize> = roles
+            .byzantine
+            .iter()
+            .copied()
+            .chain(
+                self.crashes
+                    .iter()
+                    .filter(|c| c.up.is_none_or(|u| u > gst))
+                    .map(|c| roles.layout[c.node]),
+            )
+            .collect();
+        let total: u64 = (0..net.len()).map(|v| net.power(v)).sum();
+        let honest: u64 = (0..net.len())
+            .filter(|v| !faulty.contains(v))
+            .map(|v| net.power(v))
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let share = honest as f64 / total as f64;
+        share
+    }
+
+    /// Runs until the target height (and, with a bound, progress after GST),
+    /// the limit, or the first violation, applying crashes and restarts on
+    /// schedule and checking invariants after every event.
+    fn drive<Net: Network<ConsensusMsg>>(
+        &self,
+        cluster: &mut Cluster<ConsensusNode<'_>, Net>,
+        gst: Option<u64>,
+        bound: Option<u64>,
+    ) -> (Stop, Monitor, Option<u64>) {
+        let mut steps: Vec<(u64, NodeIndex, bool)> = self
+            .crashes
+            .iter()
+            .flat_map(|c| {
+                std::iter::once((c.down, c.node, false)).chain(c.up.map(|u| (u, c.node, true)))
+            })
+            .collect();
+        steps.sort_unstable();
+        let mut steps = steps.into_iter().peekable();
+        let height = self.height;
+        let mut monitor = Monitor::new().with_gst(gst.filter(|_| self.liveness));
+        let mut base: Option<Vec<usize>> = None;
+        let mut liveness_ms = None;
+        let stop = loop {
+            let gst_pending = bound.is_some() && base.is_none();
+            let mut until = self.limit;
+            if let Some(&(t, ..)) = steps.peek() {
+                until = until.min(t);
+            }
+            if gst_pending && let Some(g) = gst {
+                until = until.min(g);
+            }
+            let stop = cluster.run_while(until, |c| {
+                if monitor.observe(c) {
+                    return true;
+                }
+                if let (Some(base), None, Some(g)) = (&base, liveness_ms, gst)
+                    && c.nodes()
+                        .all(|n| n.byzantine || !c.is_up(n.index) || n.ledger.len() > base[n.index])
+                {
+                    liveness_ms = Some(c.now().saturating_sub(g));
+                }
+                (bound.is_none() || liveness_ms.is_some()) && honest_reach(c, height)
+            });
+            if stop != Stop::Horizon || cluster.now() >= self.limit {
+                break stop;
+            }
+            let now = cluster.now();
+            if gst_pending && gst.is_some_and(|g| now >= g) {
+                base = Some(cluster.nodes().map(|n| n.ledger.len()).collect());
+            }
+            while let Some(&(t, node, up)) = steps.peek() {
+                if t > now {
+                    break;
+                }
+                steps.next();
+                if up {
+                    cluster.start(node);
+                } else if cluster.is_up(node) {
+                    cluster.crash(node);
+                }
+            }
+        };
+        (stop, monitor, liveness_ms)
+    }
+
     fn execute<Net: Network<ConsensusMsg>>(
-        self,
+        mut self,
         parts: &Parts<'_>,
         network: Net,
         gst: Option<u64>,
     ) -> Outcome {
         let mut cluster = parts.cluster(network, self.seed);
+        if let Some(lanes) = self.lanes {
+            cluster = cluster.with_lane_capacity(lanes);
+        }
         if let Some(config) = self.clients {
             cluster = cluster.with_source(Clients::new(config, *parts.net.context()));
         }
-        for (node, program) in self.programs {
+        // The bound runs from the later of GST and the last restart; nodes
+        // that never restart count as faulty (D-50).
+        let gst = gst.map(|g| self.crashes.iter().filter_map(|c| c.up).fold(g, u64::max));
+        let bound = match gst {
+            Some(gst) if self.liveness => {
+                liveness::bound_ms(parts.net.genesis().timing(), self.honest_share(parts, gst))
+            }
+            _ => None,
+        };
+        for (node, program) in std::mem::take(&mut self.programs) {
             cluster.node_mut(node).set_program(program);
         }
         for i in 0..cluster.len() {
             cluster.start(i);
         }
-        let height = self.height;
-        let stop = cluster.run_while(self.limit, |c| honest_reach(c, height));
+        let (stop, monitor, liveness_ms) = self.drive(&mut cluster, gst, bound);
         let heights: Vec<usize> = cluster.nodes().map(|n| n.ledger.len()).collect();
-        let mut violations = check(&cluster);
+        let mut violations = monitor.violations.clone();
+        for v in check(&cluster) {
+            if !violations.contains(&v) {
+                violations.push(v);
+            }
+        }
         if let Some(gst) = gst {
             violations.extend(overflow_violations(&cluster, gst).into_iter().filter(
                 |v| !matches!(v, Violation::Overflow { node, .. } if cluster.node(*node).byzantine),
             ));
         }
-        if stop != Stop::Done {
+        if let Some(bound_ms) = bound
+            && liveness_ms.is_none_or(|m| m > bound_ms)
+        {
+            violations.push(Violation::SlowLiveness {
+                bound_ms,
+                measured_ms: liveness_ms,
+            });
+        }
+        if monitor.first.is_none() && !honest_reach(&cluster, self.height) {
             violations.push(Violation::NoProgress {
-                wanted: height,
+                wanted: self.height,
                 heights: heights.clone(),
             });
         }
@@ -263,6 +429,9 @@ impl Run {
             net: cluster.net_stats(),
             txs: shortest.map_or(0, ConsensusNode::applied_txs),
             rejected: cluster.nodes().map(|n| n.queue.rejected()).sum(),
+            bound_ms: bound,
+            liveness_ms,
+            first: monitor.first,
         }
     }
 }

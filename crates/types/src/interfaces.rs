@@ -4,7 +4,7 @@
 //! mocks are in `sagittarius-testkit`.
 
 use crate::block::ValidatedBlock;
-use crate::cert::VerifiedQc;
+use crate::cert::{VerifiedParent, VerifiedQc};
 use crate::primitives::{BlockId, CommitId, Digest, Height, JournalSequence};
 
 /// Outcome of applying one committed block.
@@ -49,6 +49,35 @@ pub trait SafetyJournal {
     fn recover(&self) -> Result<Vec<(JournalSequence, Self::Record)>, Self::Error>;
 }
 
+/// Why a finalized batch is final (commit rule C1): `tip_qc` certifies the
+/// batch's last block in view `v`; `child` extends it in round `v + 1` with
+/// `tip_qc` as its justify, and `child_qc` certifies `child`. Served with
+/// committed ranges so a lagging node can verify them (D-60, D-65).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitProof {
+    pub tip_qc: VerifiedQc,
+    pub child: ValidatedBlock,
+    pub child_qc: VerifiedQc,
+}
+
+impl CommitProof {
+    /// Whether this proof finalizes `tip`: the certificates are already
+    /// verified (they are `VerifiedQc`s), so only their links are checked.
+    pub fn proves(&self, tip: &BlockId) -> bool {
+        let child = &self.child;
+        let justified = matches!(
+            child.justify(),
+            VerifiedParent::Quorum(qc) if qc.block_id() == *tip && qc.view() == self.tip_qc.view()
+        );
+        self.tip_qc.block_id() == *tip
+            && child.header().parent_id == *tip
+            && justified
+            && self.tip_qc.view().checked_next() == Some(child.round())
+            && self.child_qc.block_id() == child.id()
+            && self.child_qc.view() == child.round()
+    }
+}
+
 /// Validated blocks, their certificates, and the finalized chain.
 pub trait BlockStore {
     type Error;
@@ -64,16 +93,26 @@ pub trait BlockStore {
     fn qc_for(&self, id: &BlockId) -> Result<Option<VerifiedQc>, Self::Error>;
 
     /// Atomically extends the finalized chain by `blocks`, in ascending height,
-    /// the first being a child of the current finalized tip. All or none.
-    fn finalize(&mut self, commit: CommitId, blocks: &[BlockId]) -> Result<(), Self::Error>;
+    /// the first being a child of the current finalized tip, and keeps
+    /// `proof`, which must prove the last block. All or none.
+    fn finalize(
+        &mut self,
+        commit: CommitId,
+        blocks: &[BlockId],
+        proof: CommitProof,
+    ) -> Result<(), Self::Error>;
+
+    /// The proof kept for the batch whose last block is at `height`, if a
+    /// batch ended there (and it was not pruned).
+    fn commit_proof(&self, height: Height) -> Result<Option<CommitProof>, Self::Error>;
 
     /// Height and ID of the last finalized block; genesis before any commit.
     fn finalized_tip(&self) -> Result<(Height, BlockId), Self::Error>;
 
     fn finalized_at(&self, height: Height) -> Result<Option<BlockId>, Self::Error>;
 
-    /// Drops blocks that conflict with the finalized chain and finalized
-    /// blocks below `retain_from`, which must not exceed the finalized tip.
-    /// Returns the number of blocks removed.
+    /// Drops blocks that conflict with the finalized chain, and finalized
+    /// blocks and commit proofs below `retain_from`, which must not exceed the
+    /// finalized tip. Returns the number of blocks removed.
     fn prune(&mut self, retain_from: Height) -> Result<usize, Self::Error>;
 }

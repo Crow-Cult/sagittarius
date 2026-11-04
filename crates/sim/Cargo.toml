@@ -47,3 +47,11 @@ required-features = ["scenarios"]
 [[test]]
 name = "byzantine"
 required-features = ["scenarios"]
+
+[[test]]
+name = "sync"
+required-features = ["scenarios"]
+
+[[test]]
+name = "catalog"
+required-features = ["scenarios"]

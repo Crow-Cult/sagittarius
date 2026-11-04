@@ -86,6 +86,15 @@ fn regression_fixtures_replay() {
         let outcome = run_fixture(&fixture).unwrap_or_else(|e| panic!("{name}: {e}"));
         match fixture.require("expect").unwrap() {
             "pass" => assert!(outcome.passed(), "{name}: {:?}", outcome.violations),
+            // A saved counterexample (beyond the fault bound): it must still fork.
+            "fork" => assert!(
+                outcome
+                    .violations
+                    .iter()
+                    .any(|v| matches!(v, Violation::Fork { .. })),
+                "{name}: {:?}",
+                outcome.violations
+            ),
             other => panic!("{name}: unknown expectation {other}"),
         }
         // A pinned trace head detects any change in behavior. If the change is

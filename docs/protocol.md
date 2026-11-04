@@ -108,7 +108,7 @@ Derived for Sagittarius (each needs reviewer sign-off):
 | --- | --- | --- |
 | `Proposal { block, entry_tc: Option<TC>, signature }` | `(context, epoch, round, block_id)` | Broadcast by `leader(round)` |
 | `Vote { epoch, view, block_id, voter, signature }` | `(context, epoch, view, block_id)` | To `leader(view + 1)` |
-| `Timeout { epoch, view, sender, signature }` | `(context, epoch, view)` | Broadcast |
+| `Timeout { epoch, view, sender, signature }` plus the sender's `high_qc` (D-69) | `(context, epoch, view)`; `high_qc` is outside the signature and authenticates itself | Broadcast |
 | `TimeoutCert(TC)` | Carries the timeout signatures | Broadcast; forwarded on first receipt |
 | `NewView { view, high_qc }` | None; the QC authenticates itself | To `leader(view)` |
 | `SyncRequest` / `SyncResponse` | None; all returned objects are validated | Point to point |
@@ -137,8 +137,8 @@ acknowledgment, emit `SignAuthorized`, wait for the signature, then send.
 | V1 | Valid proposal for `B` in round `v` | `proposer == leader(v)`; entry evidence valid (`B.justify.view == v - 1` or `entry_tc` is `TC_{v-1}`); ancestry and payload available (else emit fetch and buffer) | — | Run T1 on `B.justify` and T2 on `entry_tc`, then V2. |
 | V2 | Vote decision | not `halted`; `v == current_view`; `v > last_voted_view`; `B.justify.view >= locked_qc.view` | Intent: `last_voted_view := v`, `locked_qc := B.justify`. | Persist, then sign, then send `Vote` to `leader(v + 1)`. |
 | Q1 | Valid vote for `(v, block_id)` | self is `leader(v + 1)`; no duplicate voter | Add to the collector. | On reaching quorum power: form `QC_v`, then T1. |
-| O1 | `ViewTimer(v)` fires | not `halted`; `v == current_view` | Intent: `last_voted_view := max(last_voted_view, v)`. | Persist, then sign, then broadcast `Timeout(v)`. Re-arm a retransmission timer. |
-| O2 | Valid `Timeout(w)` from another validator | `w >= current_view`; no duplicate sender | Add to the collector for `w`. | At weak-quorum power with no own timeout for `w`: send own `Timeout(w)` as in O1. At quorum power: form `TC_w`, then T2. |
+| O1 | `ViewTimer(v)` fires | not `halted`; `v == current_view` | Intent: `last_voted_view := max(last_voted_view, v)`. | Persist, then sign, then broadcast `Timeout(v)` with the current `high_qc` attached. Re-arm a retransmission timer; retransmissions attach the `high_qc` current at the time. |
+| O2 | Valid `Timeout(w)` from another validator | First, for any `w`: if the attached `high_qc` is a valid QC, T1 on it (D-69). Then: `w >= current_view`; no duplicate sender | Add to the collector for `w`. | At weak-quorum power with no own timeout for `w`: send own `Timeout(w)` as in O1. At quorum power: form `TC_w`, then T2. |
 | N1 | Valid `NewView(v, qc)` | self is `leader(v)` | — | T1 on `qc`. |
 | C1 | Commit check on certified block `B'` with parent `B` | `B'.round == B.round + 1`, i.e. `B'.justify.view + 1 == B'.round` | — | If `B` is above `committed_tip`: emit `PersistFinality` for `B` and every uncommitted ancestor, in height order. Missing ancestors produce fetch effects; commit waits for them. If `B` does not extend `committed_tip`: H1. |
 | H1 | Two valid QCs with equal `(epoch, view)` and different `block_id`, or a commit that does not extend `committed_tip` | — | `halted := true`. | Persist the evidence and the flag atomically. Stop voting, proposing, and timing out; keep committed history and keep answering sync requests. Leaving this state requires operator action. |
@@ -256,6 +256,15 @@ The argument is on paper; it is tested in the simulator (M3), not model-checked.
   honest leaders with probability above `(2/3)^3 ≈ 0.30`, so commits arrive in
   expectation rather than within a fixed worst-case number of views.
 
+- **Views split by a missing QC (D-69).** An honest node can enter a view
+  through a QC the others never received: the message that carried it was lost
+  before GST, or a Byzantine leader showed its proposal to that node alone (the
+  simulator's `lock-split` scenario, which without this rule never commits
+  again). Timeouts only sign the view, so on their own they cannot reunite the
+  views. Each timeout therefore carries the sender's `high_qc`, and receivers
+  run T1 on it, so one timeout from the advanced node moves every honest node
+  into its view within `δ`, and the TC argument above applies from there.
+
 Timers are re-aligned at every view entry by the broadcast timeout certificate,
 which is the mitigation for the timer-doubling desynchronization attacks reported
 against HotStuff pacemakers. The simulator must include that attack schedule.
@@ -297,6 +306,7 @@ payload_hash = BLAKE3(Payload domain, Payload)
 Proposal    = BlockHeader ‖ Payload ‖ entry_tc Option<TimeoutCertificate> ‖ signature [64]
 Vote        = epoch u64 ‖ view u64 ‖ block_id [32] ‖ voter [32] ‖ signature [64]
 Timeout     = epoch u64 ‖ view u64 ‖ sender [32] ‖ signature [64]
+TimeoutMsg  = Timeout ‖ high_qc ParentCertificate          (D-69; sent as 0x02)
 NewView     = view u64 ‖ high_qc ParentCertificate
 ```
 
@@ -361,16 +371,23 @@ SyncRequest  = request_id u64 ‖ (0x00 ‖ block_id [32] ‖ max u32       ance
 SyncResponse = request_id u64 ‖ blocks Vec<Block> ‖ tip_qc Option<QuorumCertificate>
 Block        = BlockHeader ‖ Payload
 
-ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 Timeout | 0x03 TimeoutCertificate
+ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 TimeoutMsg | 0x03 TimeoutCertificate
              | 0x04 NewView | 0x05 SyncRequest | 0x06 SyncResponse
 ```
 
 An ancestors request asks for `block_id` and up to `max - 1` of its ancestors,
-newest first, for a node missing a parent. A committed-range request asks for up
-to `max` committed blocks in ascending height from `from_height`, for catch-up;
-`tip_qc` certifies the last returned block so the receiver can check the commit
-rule on it (decision D-29). `max` and the response length are at most
-`max_sync_blocks`. Every returned block is validated like any untrusted block.
+newest first, for a node missing a parent. A committed-range request asks for committed
+blocks in ascending height from `from_height`, for catch-up (D-60). Storage
+answers it (D-66): the blocks up to a batch tip whose commit proof it keeps
+(D-65), then the tip's child, with the child's QC as `tip_qc`; at most `max`
+blocks in all. The receiver validates every block in order from its finalized
+tip, verifies `tip_qc` against the last block, and the ordinary C1 check then
+commits the tip: the child's `justify` certifies the tip in the view before
+the child's round. A node requests ranges, one at a time from rotating peers,
+while it has seen a proposal more than `max_sync_blocks / 2` above its finality
+tip (D-67); a range that commits nothing pauses this until a higher proposal.
+The runtime reports `FetchFailed` for any fetch without a response in 4Δ
+(D-68). `max` and the response length are at most `max_sync_blocks`.
 
 Decoding applies the genesis limits before allocating: payload entry count, entry
 length, and total payload bytes; sync block count; and the signature count, which

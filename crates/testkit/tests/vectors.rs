@@ -7,7 +7,7 @@ use sagittarius_testkit::{TestNetwork, signer};
 use sagittarius_types::{
     ConsensusMsg, Domain, Encode, EpochNumber, Height, NewView, ParentCertificate, Payload,
     ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest, SyncResponse,
-    Transaction, account_id, decode_exact_with, genesis_header,
+    TimeoutMsg, Transaction, account_id, decode_exact_with, genesis_header,
 };
 
 const VECTORS: &str = include_str!("vectors/v0.txt");
@@ -144,7 +144,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     let sync_response = SyncResponse {
         request_id: RequestId::new(7),
         blocks: vec![block1],
-        tip_qc: Some(qc1),
+        tip_qc: Some(qc1.clone()),
     };
     emit("new_view", &new_view.to_canonical_bytes());
     emit(
@@ -160,7 +160,13 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     let messages = [
         ("msg_proposal", ConsensusMsg::Proposal(Box::new(proposal))),
         ("msg_vote", ConsensusMsg::Vote(vote)),
-        ("msg_timeout", ConsensusMsg::Timeout(timeout)),
+        (
+            "msg_timeout",
+            ConsensusMsg::Timeout(TimeoutMsg {
+                timeout,
+                high_qc: ParentCertificate::Quorum(qc1),
+            }),
+        ),
         (
             "msg_timeout_certificate",
             ConsensusMsg::TimeoutCertificate(tc2),
