@@ -214,3 +214,55 @@ fn committed_range_requests_go_to_storage() {
         "{effects:?}"
     );
 }
+
+/// D-76: an ancestors answer stops before it would pass the byte cap.
+#[test]
+fn sync_answers_fit_under_the_byte_cap() {
+    use sagittarius_types::Encode;
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let limits = *net.genesis().limits();
+    // Five blocks of nearly 4 MiB each: 20 MiB, over the 16 MiB cap.
+    let entry = vec![7u8; usize::try_from(limits.max_tx_bytes).unwrap() - 64];
+    let per_block = usize::try_from(limits.max_payload_bytes / limits.max_tx_bytes).unwrap();
+    let chain = net.chain_of((0..5).map(|_| vec![entry.clone(); per_block]));
+    let mut solo = Solo::new(&net, &validator, &leaders, follower(&net));
+    for block in &chain {
+        solo.propose(block);
+    }
+    let effects = solo.deliver(ConsensusMsg::SyncRequest(SyncRequest {
+        request_id: RequestId::new(1),
+        kind: SyncKind::Ancestors {
+            block_id: chain[4].id(),
+            max: 5,
+        },
+    }));
+    let response = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Send {
+                msg: ConsensusMsg::SyncResponse(r),
+                ..
+            } => Some(r.clone()),
+            _ => None,
+        })
+        .expect("an answer");
+    // Newest first, as many whole blocks as fit.
+    let cap = limits.max_sync_response_bytes();
+    let sizes: Vec<u64> = chain
+        .iter()
+        .rev()
+        .map(|b| b.to_block().to_canonical_bytes().len() as u64)
+        .collect();
+    let fit = (1..=sizes.len())
+        .take_while(|&k| sizes[..k].iter().sum::<u64>() <= cap)
+        .last()
+        .unwrap();
+    assert!(fit < 5, "the cap binds");
+    assert_eq!(response.blocks.len(), fit);
+    let size = ConsensusMsg::SyncResponse(response)
+        .to_canonical_bytes()
+        .len() as u64;
+    assert!(size <= limits.max_sync_response_bytes(), "{size}");
+}

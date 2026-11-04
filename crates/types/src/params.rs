@@ -68,6 +68,26 @@ impl ProtocolLimits {
         Ok(())
     }
 
+    /// Largest encoded quorum certificate: epoch, view, block ID, the
+    /// 16-byte signer bitmap, the proof tag, and one signature per validator.
+    pub const MAX_QC_BYTES: u64 = 8 + 8 + 32 + 16 + 1 + 64 * MAX_VALIDATORS as u64;
+
+    /// Largest encoded block: the header with a QC justify, and the payload
+    /// with every entry's length prefix.
+    pub fn max_block_bytes(&self) -> u64 {
+        let header = 32 + 8 + 8 + 8 + 32 + 32 + 1 + Self::MAX_QC_BYTES;
+        let payload = 4 + 4 * u64::from(self.max_block_txs) + u64::from(self.max_payload_bytes);
+        header + payload
+    }
+
+    /// Cap on one encoded sync response (D-76): 16 MiB, or two maximal
+    /// blocks and a QC if that is more, so a committed range (a tip and its
+    /// child) always fits. Responders return fewer blocks to stay under it.
+    pub fn max_sync_response_bytes(&self) -> u64 {
+        let envelope = 8 + 4 + 1 + Self::MAX_QC_BYTES;
+        (16 * 1024 * 1024).max(2 * self.max_block_bytes() + envelope)
+    }
+
     /// Codec-level bounds for readers of consensus messages. Message decoders
     /// apply the tighter per-field limits on top.
     pub fn decode_limits(&self) -> DecodeLimits {
@@ -265,6 +285,14 @@ mod tests {
         assert_eq!(ProtocolLimits::DEFAULT.validate(), Ok(()));
         assert_eq!(ProtocolLimits::MAXIMA.validate(), Ok(()));
         assert_eq!(Timing::DEFAULT.validate(), Ok(()));
+        // D-76: the default cap is 16 MiB; at the protocol maxima it grows to
+        // hold two maximal blocks.
+        assert_eq!(
+            ProtocolLimits::DEFAULT.max_sync_response_bytes(),
+            16 * 1024 * 1024
+        );
+        let max = ProtocolLimits::MAXIMA;
+        assert!(max.max_sync_response_bytes() >= 2 * max.max_block_bytes());
     }
 
     #[test]

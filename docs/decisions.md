@@ -1,14 +1,15 @@
 # Decisions and open questions
 
 Status: updated 2026-11-04. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-73 were selected by the user
+on-chain order-book core later. Decisions D-08 to D-77 were selected by the user
 (D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02; D-36 to D-39, the
 safety-journal choices from E2.2, D-40 to D-43, the block-tree choices from
 E2.3, D-44 to D-47, the reducer choices from E2.4, and D-48 to D-55, the M3
 simulator choices, on 2026-11-03; D-56 to D-64, the RNG, the E3.2 mock
 choices, lagging catch-up, the E3.3 and E3.4 choices, the
 D-60 design, the timeout fix D-69, and
-the E3.5 choices D-70 to D-73, on 2026-11-04); D-01 to D-07 are working scope directions.
+the E3.5 choices D-70 to D-73, on 2026-11-04; D-74 to D-77, the E4.1 transport
+choices, on 2026-11-04); D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -92,6 +93,10 @@ the E3.5 choices D-70 to D-73, on 2026-11-04); D-01 to D-07 are working scope di
 | D-71 | Per-event checks: after every event the monitor checks the safety invariants over honest nodes and stops at the first violation, reporting its time and event number. It also checks the leader-wait guarantee: after GST, no honest node refuses an honest leader's proposal because of its lock. That uses a read-only log of the last 64 lock refusals in the reducer state | Failures are pinned to the event that caused them, and the livelessness attack is visible directly instead of only as a slowdown. |
 | D-72 | The M3 acceptance set is `scenarios::catalog`: 19 fixtures with short timers (Δ 20 ms, cap 2 s) and clients sending every transaction kind. They cover 4 equal with 1 faulty, 7 with 2 faulty, unequal stake, and a beyond-the-bound experiment that is expected to fork. The default timing stays covered by the regression fixtures | The whole matrix runs in seconds on every CI run, and each entry maps to a required scenario. |
 | D-73 | Minimizer: greedy one-step shrinking of the fixture text (drop a fault, then a program or phase word, then halve phases and crashes, then halve the target height) while a caller-supplied predicate still sees the same failure | Saved counterexamples are small and readable; schedule-level shrinking is not needed while runs are seed-determined. |
+| D-74 | Runtime for M4 adapters and the node: Tokio, one major version, checked by `cargo-deny`. Core crates stay free of it (CI core-deps check) | One runtime for transport, timers, the submission endpoint, and the node loop; the reducer is unchanged. |
+| D-75 | Peer authentication: Noise `XX_25519_ChaChaPoly_BLAKE2s` (`snow`) with a per-node X25519 network key; the prologue binds the protocol context. In the handshake each side sends its validator's Ed25519 consensus key and that key's signature over `(context, Noise static key)` under a new `NetworkIdentity` hash domain; only members of the validator set are accepted. The authenticated validator is the `from` of every inbound message | Encrypted, integrity-protected sessions; the consensus key never touches the session (remote signers still work); keys of another chain cannot connect. |
+| D-76 | Frames: `u32` length plus one canonical `ConsensusMsg`, checked against a per-kind cap derived from genesis limits before reading the body. Sync responses are capped at `max(16 MiB, two maximal blocks plus a QC)` encoded; responders return fewer blocks to fit (committed ranges still end at a commit proof) | A peer cannot make a node buffer a 256 MiB response; the requester already handles short responses. |
+| D-77 | Delivery: ordered TCP sessions; the lower validator ID dials. Each peer has a bounded outbound queue that survives reconnects (tail drop, counted, as D-58) and a bounded inbound lane (a full lane pauses that peer's reader, so TCP pushes back on it alone); dials retry with capped exponential backoff and jitter. Messages in flight on a dying socket are lost; timeouts, D-69, and range sync recover. No acknowledgments | Matches the simulator's delivery model: loss before GST, prompt delivery after; a slow or flooding peer cannot starve the others. |
 
 ## Unresolved choices
 

@@ -246,6 +246,19 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         "exec_state_root",
         state.root(&Blake3Hasher, height, &block1_id).as_bytes(),
     );
+
+    // Transport (D-75).
+    let noise_key = [0x42u8; 32];
+    emit(
+        "net_prologue",
+        &sagittarius_network::identity::prologue(context),
+    );
+    emit(
+        "net_identity_statement",
+        &sagittarius_network::identity::statement(context, &noise_key),
+    );
+    let identity = sagittarius_network::Identity::sign(&signer(1), context, &noise_key);
+    emit("net_identity", &identity.to_bytes());
     out
 }
 

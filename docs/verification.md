@@ -397,6 +397,31 @@ honest leaders, from the stake that is honest and up.
 Outside the claimed model, two Byzantine validators of four fork honest
 nodes (`beyond-the-bound`); the minimized counterexample is a saved fixture.
 
+## M4 coverage
+
+### Transport (E4.1)
+
+| Property | Tests |
+| --- | --- |
+| Every message kind round-trips through frames fed one byte at a time; real messages fit their caps | `network/frame::every_kind_round_trips_byte_by_byte_within_its_cap` |
+| Empty frames, unknown tags, oversized lengths (from the first five bytes), and undecodable bodies are errors | `network/frame::caps_unknown_tags_and_garbage_are_errors` |
+| An identity verifies only for its Noise key, chain, and validator set | `network/identity::identities_verify_only_for_their_key_chain_and_set` |
+| Prologue, identity statement, and identity bytes match the independent generator | `testkit/vectors` (`net_prologue`, `net_identity_statement`, `net_identity`) |
+| A mesh delivers every message in order with the authenticated sender | `network/transport::a_mesh_delivers_every_message_in_order_from_authenticated_senders` |
+| A multi-megabyte proposal crosses many Noise messages | `a_multi_megabyte_proposal_crosses_many_noise_messages` |
+| Impostor keys, another chain, and a dialer that should accept are refused (exact count) | `impostors_other_chains_and_wrong_dialers_are_refused` |
+| Only the lower ID dials | `only_the_lower_id_dials` |
+| Oversized and garbage frames close the session, which then reconnects | `oversized_and_garbage_frames_close_the_session` |
+| Outbound queues outlive sessions and peer restarts; overflow is counted | `queues_outlive_sessions_and_overflow_is_counted` |
+| A full inbound lane pauses only its peer | `a_full_lane_pauses_only_its_peer` |
+| Sync answers fit under the byte cap (D-76) | `consensus/range_sync::sync_answers_fit_under_the_byte_cap` |
+
+Negative controls: skipping `Identity::verify` fails the impostor test
+(refused count 4); reading a peer regardless of its lane fails the lane test.
+Keeping the writer half alive after a protocol error left the socket half open,
+so the peer never saw the close; the garbage-frame test caught it. The
+transport tests run on loopback and were stable across 20 repeated runs.
+
 ## Simulator contract
 
 ```text

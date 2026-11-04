@@ -18,9 +18,9 @@ use sagittarius_safety::{Authorization, DurableIntent, SafetyConfig, SafetyRecor
 use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::{JournalFault, MemoryBlockStore, MemoryJournal};
 use sagittarius_types::{
-    BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
-    FetchId, Height, IntentId, Payload, ProtocolLimits, RequestId, Round, SafetyJournal, SyncKind,
-    SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock, ValidatorId,
+    BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, Encode, ExecutionResult,
+    Executor, FetchId, Height, IntentId, Payload, ProtocolLimits, RequestId, Round, SafetyJournal,
+    SyncKind, SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock, ValidatorId,
 };
 
 use crate::cluster::Cluster;
@@ -601,7 +601,12 @@ impl<'a> ConsensusNode<'a> {
         let Some((last, proof)) = found else {
             return empty;
         };
+        // D-76: shorten the range until it fits under the byte cap; it must
+        // still end at a batch tip with a proof.
+        let cap = limits.max_sync_response_bytes();
         let mut blocks = Vec::new();
+        let mut used = proof.child.to_block().to_canonical_bytes().len() as u64;
+        let mut fitted = None;
         for h in from..=last {
             let block = self
                 .store
@@ -612,8 +617,20 @@ impl<'a> ConsensusNode<'a> {
             let Some(block) = block else {
                 return empty;
             };
-            blocks.push(block.to_block());
+            let block = block.to_block();
+            used += block.to_canonical_bytes().len() as u64;
+            if used > cap {
+                break;
+            }
+            blocks.push(block);
+            if let Ok(Some(p)) = self.store.commit_proof(Height::new(h)) {
+                fitted = Some((blocks.len(), p));
+            }
         }
+        let Some((count, proof)) = fitted else {
+            return empty;
+        };
+        blocks.truncate(count);
         blocks.push(proof.child.to_block());
         SyncResponse {
             request_id: request.request_id,

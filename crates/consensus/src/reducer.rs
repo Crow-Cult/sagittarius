@@ -15,7 +15,7 @@ use sagittarius_safety::{
     SafetyRules, Signed,
 };
 use sagittarius_types::{
-    Block, BlockHeader, BlockId, BlockValidator, CommitId, CommitProof, ConsensusMsg,
+    Block, BlockHeader, BlockId, BlockValidator, CommitId, CommitProof, ConsensusMsg, Encode,
     ExecutionResult, FetchId, Hasher, Height, InlinePayload, IntentId, JournalSequence, NewView,
     ParentCertificate, ParentRef, Proposal, QuorumCertificate, RequestId, Round, SignatureBytes,
     SyncKind, SyncRequest, SyncResponse, Timeout, TimeoutMsg, TimerId, Timing, TimingError,
@@ -566,7 +566,18 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         .unwrap_or(0);
         let blocks: Vec<&ValidatedBlock> = match request.kind {
             SyncKind::Ancestors { block_id, .. } => {
-                st.tree.ancestors(&block_id).into_iter().take(max).collect()
+                // D-76: newest first, as many as fit under the byte cap.
+                let cap = self.validator.limits().max_sync_response_bytes();
+                let mut used = 0u64;
+                st.tree
+                    .ancestors(&block_id)
+                    .into_iter()
+                    .take(max)
+                    .take_while(|b| {
+                        used += b.to_block().to_canonical_bytes().len() as u64;
+                        used <= cap
+                    })
+                    .collect()
             }
             SyncKind::Committed { from_height, .. } => {
                 let mut chain = st.tree.ancestors(&st.tree.committed().id);

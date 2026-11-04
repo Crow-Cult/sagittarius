@@ -387,12 +387,46 @@ the child's round. A node requests ranges, one at a time from rotating peers,
 while it has seen a proposal more than `max_sync_blocks / 2` above its finality
 tip (D-67); a range that commits nothing pauses this until a higher proposal.
 The runtime reports `FetchFailed` for any fetch without a response in 4Δ
-(D-68). `max` and the response length are at most `max_sync_blocks`.
+(D-68). `max` and the response length are at most `max_sync_blocks`, and the
+encoded `ConsensusMsg` is at most `max(16 MiB, 2 × max_block_bytes + 8 + 4 + 1 +
+MAX_QC_BYTES)` bytes (D-76): responders return fewer whole blocks to fit, and a
+committed range still ends at a commit proof.
 
 Decoding applies the genesis limits before allocating: payload entry count, entry
 length, and total payload bytes; sync block count; and the signature count, which
-is the bitmap's popcount and so at most 128. Authenticating the sender and
-binding the envelope to a chain are transport concerns (M4).
+is the bitmap's popcount and so at most 128. The transport below authenticates
+the sender and binds each session to the chain.
+
+### Transport (D-75 to D-77)
+
+```text
+prologue   = "sagittarius v0 noise" ‖ ProtocolContext
+handshake  = Noise_XX_25519_ChaChaPoly_BLAKE2s, prologue as above
+  -> e
+  <- e, ee, s, es, Identity(responder)
+  -> s, se, Identity(initiator)
+Identity   = consensus_key [32] ‖ signature [64]
+signature  = Ed25519(BLAKE3(NetworkIdentity domain, ProtocolContext ‖ noise_static_key [32]))
+transport  = (u16 length ‖ Noise ciphertext)*, at most 65 535 bytes each; plaintexts
+             concatenate into the frame stream
+frame      = u32 length (big-endian) ‖ ConsensusMsg
+```
+
+A peer is accepted only if its consensus key is in the validator set and the
+signature covers the Noise static key it proved in the handshake; that
+validator is the sender of every message on the session. Each frame's length
+is checked against the cap for its tag (the first body byte) before the body is
+read: a proposal is bounded by `max_block_bytes` plus an entry TC, a sync
+response by the cap above, and the other kinds by their fixed worst case at 128
+validators. An unknown tag, an oversized frame, or a body that does not decode
+exactly closes the session.
+
+Delivery is per-session ordered and best effort. The lower validator ID dials.
+Each peer has a bounded outbound queue that outlives sessions (a send into a
+full queue is dropped and counted) and a bounded inbound lane (a peer whose
+lane is full is not read, so TCP pushes back on it alone). Frames being written
+when a session dies are lost; the protocol recovers through timeouts, D-69, and
+range sync, as in the simulator's model before GST.
 
 ## Safety model check
 

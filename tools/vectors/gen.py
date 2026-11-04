@@ -35,6 +35,7 @@ CONTEXTS = {
     "account-id": "sagittarius 2026-10-31 v0 account-id",
     "transaction-signature": "sagittarius 2026-10-31 v0 transaction-signature",
     "state-root": "sagittarius 2026-11-04 v0 state-root",
+    "network-identity": "sagittarius 2026-11-04 v0 network-identity",
 }
 
 
@@ -260,6 +261,15 @@ def build():
     root_preimage = u64(1) + block1_id + sequence(entries) + sequence(nonces)
     emit("exec_state_root_preimage", root_preimage)
     emit("exec_state_root", h("state-root", root_preimage))
+
+    # Transport (decision D-75): the Noise prologue, and validator seed 1's
+    # binding of the Noise static key [0x42] * 32.
+    emit("net_prologue", b"sagittarius v0 noise" + context)
+    noise_key = bytes([0x42]) * 32
+    identity_statement = context + noise_key
+    sk1, pk1 = keypair(1)
+    emit("net_identity_statement", identity_statement)
+    emit("net_identity", pk1 + sign(sk1, "network-identity", identity_statement))
     return out
 
 

@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-04. M0 to M3 are complete; M4 is next. This document
+Status: updated 2026-11-04. M0 to M3 are complete; M4 is in progress (E4.1 done). This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -27,8 +27,8 @@ decisions log.
 | M0 | Protocol contract frozen | Done | Reviewed protocol, transition table, signed bytes, TLC safety check |
 | M1 | Domain types and contracts | Done | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
 | M2 | Deterministic consensus reducer and safety journal | Done | Deterministic traces, healthy commits, crash-safe signing |
-| M3 | Adversarial simulator: **consensus MVP** | Not started | Verification scenarios pass, prefix-compatible commits, progress after GST |
-| M4 | Durable multi-process devnet | Not started | Real crashes stay safe, lagging nodes catch up, measured baseline |
+| M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
+| M4 | Durable multi-process devnet | In progress | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
 | Later | Perpetuals, epoch reconfiguration, certified state, scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -65,8 +65,10 @@ In order, the work that unblocks the most:
 7. ~~E3.3 Byzantine actors and E3.4 toy executor.~~ Done.
 8. ~~E3.5 scenarios and assertions, including verified committed-range sync (D-60).~~ Done.
 9. ~~E3.6 demo command and generated M3 acceptance report (D-55).~~ Done: M3 complete.
-10. M4: E4.2 durable storage implementing the `BlockStore` contract with commit proofs (D-65) and
-    the safety journal, and E4.1 transport with the retransmission the simulator assumes.
+10. ~~E4.1 transport: framing, authenticated peers, bounded queues (D-74 to D-77).~~ Done:
+    `sagittarius-network`.
+11. E4.2 durable storage implementing the `BlockStore` contract with commit proofs (D-65) and
+    the safety journal.
 
 ---
 
@@ -451,13 +453,26 @@ Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deplo
 
 ## M4 — Durable multi-process devnet
 
-### E4.1 Transport
+Design decisions for M4: D-74 onward.
 
-Crate: `sagittarius-network` (new).
+### E4.1 Transport (done)
 
-- [ ] Length-framed messages with per-kind size limits; authenticated peers.
-- [ ] Bounded per-peer queues and backpressure.
-- [ ] Retransmission matching the simulator's delivery assumptions.
+Crate: `sagittarius-network` (new). Runtime: Tokio (D-74); core crates stay free of it.
+
+- [x] Length-framed messages with per-kind size limits (D-76): `u32` length plus one canonical
+      `ConsensusMsg`; the cap for the message tag is checked from the first five bytes, before
+      the body is buffered. Sync responses are capped at `max(16 MiB, two maximal blocks plus a
+      QC)`; the reducer and the simulator's storage return fewer blocks to fit.
+- [x] Authenticated peers (D-75): Noise `XX_25519_ChaChaPoly_BLAKE2s` with the protocol
+      context in the prologue; each side proves its validator by a consensus-key signature
+      over `context ‖ Noise static key` under the new `NetworkIdentity` domain. Golden vectors
+      from the Python generator.
+- [x] Bounded per-peer queues and backpressure (D-77): outbound queues that outlive sessions
+      (tail drop, counted); per-peer inbound lanes, so a full lane pauses only that peer's
+      reader; dials with capped exponential backoff and jitter; the lower ID dials.
+- [x] Retransmission matching the simulator's delivery assumptions (D-77): queued frames go
+      out on reconnect; frames on a dying socket are lost, as before GST in the simulator, and
+      timeouts, D-69, and range sync recover. No acknowledgments.
 
 ### E4.2 Durable storage
 
