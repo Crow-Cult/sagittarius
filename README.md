@@ -5,7 +5,7 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order-book specification](docs/orderbook.md) is done**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
@@ -30,6 +30,7 @@ compatibility or equivalent performance.
 6. [Verification strategy](docs/verification.md) — invariant tests, simulation, and failure scenarios.
 7. [Decisions and open questions](docs/decisions.md) — selected stack, unresolved choices, and sources.
 8. [Roadmap and task breakdown](docs/planning.md) — epics, tasks, and subtasks per milestone.
+9. [Spot order book](docs/orderbook.md) — M5 specification: units, orders, matching, fees, and state.
 
 ## Workspace
 

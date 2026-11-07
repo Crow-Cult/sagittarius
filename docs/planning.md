@@ -29,7 +29,7 @@ decisions log.
 | M2 | Deterministic consensus reducer and safety journal | Done | Deterministic traces, healthy commits, crash-safe signing |
 | M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
-| M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
+| M5 | Spot order-book core on the execution interface | In progress | Replay equivalence, conservation, deterministic matching |
 | Later | Perpetuals, epoch reconfiguration, certified state, scale-out | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
@@ -87,8 +87,9 @@ In order, the work that unblocks the most:
     overload. 8,000 tx/s needs at least 8 host cores; the 2-core container reaches 4,000.
 19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109),
     CI as a required check (E1.1), and batch signature verification as its own decision.
-20. E5.1 order-book specification: put the M5 design decisions (numbers, order types,
-    self-trade, fees, deposits, state root) to review before any code.
+20. ~~E5.1 order-book specification (D-111 to D-118).~~ Done: [`orderbook.md`](orderbook.md).
+21. E5.2 matching engine: the `sagittarius-orderbook` crate, golden vectors from the Python
+    generator, and property tests for conservation, priority, and an uncrossed book.
 
 ---
 
@@ -627,12 +628,19 @@ container; the 8,000 tx/s step itself is still to be run on an 8-core host.
 
 ## M5 — Spot order-book core (D-21)
 
-### E5.1 Specification
+### E5.1 Specification (done)
 
-- [ ] Accounts, assets, and deposits for the devnet.
-- [ ] Fixed-point prices and quantities with defined rounding.
-- [ ] Order types (limit, cancel; others listed explicitly), price-time priority keyed by `(height, transaction_index, operation_index)`.
-- [ ] Partial fills, self-trade policy, fees (replacing the no-fee rule of D-17), deterministic rejection.
+Decisions D-111 to D-118; the specification is [`orderbook.md`](orderbook.md).
+
+- [x] Accounts, assets, and deposits for the devnet: genesis balances, a faucet key for `Mint`,
+      `Transfer` between accounts, conservation of supply (D-116); markets fixed in genesis (D-117).
+- [x] Fixed-point prices and quantities with defined rounding: `u64` ticks and lots, exact notional
+      through a per-lot tick value, fees the only rounding, up (D-111).
+- [x] Order types: GTC limit, IOC, post-only, cancel; price-time priority keyed by
+      `(height, transaction_index, operation_index)`, which is also the order ID (D-113); phases
+      inside a block: cancels, then post-only, then takers (D-112).
+- [x] Partial fills, self-trade policy (cancel resting, D-114), maker and taker fees replacing the
+      no-fee rule of D-17 (D-115), deterministic rejection reasons, collateral and caps (D-118).
 
 ### E5.2 Matching engine
 

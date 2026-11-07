@@ -1,0 +1,212 @@
+# Spot order book: specification (E5.1)
+
+Status: specification for M5, decisions D-111 to D-118 (selected 2026-11-07). The
+order book is an `Executor` (architecture, "Future order-book integration"): it
+applies finalized blocks only, in height order, and nothing in it reads a clock,
+uses floating point, calls out, or iterates an unordered map. Consensus is
+unchanged. Golden vectors for every encoding below come from the Python generator
+with E5.2.
+
+## Units and arithmetic (D-111)
+
+Every amount is an integer. There are no decimals on the result path.
+
+```text
+asset      = id u32 ‖ symbol Bytes (1 to 16 bytes) ‖ decimals u8     (decimals: display only)
+amount     = u64 in the asset's base units
+market     = id u32 ‖ base asset u32 ‖ quote asset u32
+             ‖ lot_size u64      base units per lot            (> 0)
+             ‖ tick_value u64    quote units per lot per tick  (> 0)
+             ‖ min_lots u64      smallest order                (> 0)
+             ‖ maker_fee_bps u16 ‖ taker_fee_bps u16           (each <= 1,000)
+price      = u64 ticks (>= 1);   size = u64 lots (>= 1)
+base(q)    = q · lot_size
+quote(p,q) = p · q · tick_value
+```
+
+`base` and `quote` are computed in `u128`; an order whose amounts do not fit in
+`u64` is rejected (`Overflow`). Notional is exact by construction: a tick is
+defined per lot, so no division happens when trading. The only rounding is in
+fees.
+
+Example: BTC with 8 decimals, USDC with 6. `lot_size` 10,000 (0.0001 BTC) and
+`tick_value` 1 (one micro-USDC per lot) give a price step of 0.01 USDC per BTC. A
+bid for 2 lots at 6,500,000 ticks (65,000.00 USDC per BTC) locks
+`6,500,000 · 2 · 1` = 13,000,000 micro-USDC, which is 13 USDC for 0.0002 BTC.
+
+## Accounts, assets and deposits (D-116)
+
+An account is `account_id = BLAKE3(AccountId domain, public key)`, as in D-17.
+Each account holds, per asset, `available` and `locked` balances. Every asset has
+a total `supply`; for every asset at every height:
+
+```text
+Σ over accounts (available + locked) = supply          (conservation)
+```
+
+Because `supply <= u64::MAX`, no balance can overflow. Funds enter in two ways:
+
+- **Genesis balances**, listed in the application genesis below.
+- **Mint**, signed only by the genesis-named faucet key (devnet). A mint that
+  would push `supply` past `u64::MAX` is rejected. A bridge replaces the faucet
+  later.
+
+`Transfer` moves available funds between accounts; the recipient need not exist
+yet.
+
+## Markets (D-117)
+
+Markets are fixed in the application genesis, with the parameters above.
+Changing them needs a new genesis until epoch reconfiguration exists.
+
+## Transactions
+
+The envelope is D-17's (sender, nonce, body, signature). The body is a
+canonical list of at most 16 actions:
+
+```text
+Body   = u32 count ‖ Action × count
+Action = 0x00 Place    ‖ market u32 ‖ side u8 ‖ price u64 ‖ size u64 ‖ tif u8
+       | 0x01 Cancel   ‖ market u32 ‖ order_id OrderId
+       | 0x02 Transfer ‖ asset u32 ‖ to [32] ‖ amount u64
+       | 0x03 Mint     ‖ asset u32 ‖ to [32] ‖ amount u64
+side   = 0x00 bid | 0x01 ask
+tif    = 0x00 good-till-cancel | 0x01 immediate-or-cancel | 0x02 post-only
+OrderId = height u64 ‖ tx_index u32 ‖ action_index u16
+```
+
+Any other tag, a trailing byte, or more than 16 actions makes the body
+`Malformed` (D-61: the nonce still advances). Each action succeeds or fails on
+its own; a transaction is not atomic across its actions.
+
+An order's ID is the position of the action that placed it. It is also its time
+priority (D-21): lower is older.
+
+## Order types (D-113)
+
+| Type | Behavior |
+| --- | --- |
+| Good-till-cancel (GTC) | Matches what it crosses; the remainder rests on the book |
+| Immediate-or-cancel (IOC) | Matches what it crosses; the remainder is cancelled. A market order is an IOC with a worst acceptable price |
+| Post-only | Rejected (`WouldTake`) if it would cross the best opposite order; otherwise rests whole |
+| Cancel | Removes a resting order of the sender's; unknown order: `UnknownOrder`, someone else's: `NotOwner` |
+
+## Block execution (D-112)
+
+The leader chooses the order of a block's transactions. To limit what that buys
+it, execution runs in phases.
+
+1. **Admission, in block order.** For each payload entry: decode, signature,
+   nonce, body (D-61). Failures get their receipt and no actions run. Valid
+   transactions advance their nonce and contribute their actions, each tagged
+   with its `(tx_index, action_index)`.
+2. **Phase A, in block order:** `Mint`, `Transfer` and `Cancel`.
+3. **Phase B, in block order:** post-only `Place`.
+4. **Phase C, in block order:** GTC and IOC `Place`.
+
+So makers can always withdraw or refresh quotes before a taker in the same block
+reaches them. A cancel of an order placed in the same block runs before that
+order exists and gets `UnknownOrder`. Front-running is reduced, not removed: the
+leader still orders takers among themselves. A per-block batch auction remains
+an option for a later protocol version.
+
+## Placing and matching
+
+A `Place` is checked in this order; the first failure is its result and changes
+nothing:
+
+1. Market exists (`UnknownMarket`); `price >= 1`, `size >= min_lots`
+   (`TooSmall`); amounts fit `u64` (`Overflow`).
+2. For GTC and post-only: the account has fewer than 1,000 open orders and the
+   side fewer than 100,000 (`TooManyOrders`, `BookFull`; D-118).
+3. Post-only only: it would not cross (`WouldTake`).
+4. Lock: a bid locks `quote(price, size)`, an ask locks `base(size)`, from
+   `available` (`InsufficientBalance`).
+
+Matching then takes resting orders on the other side whose price crosses
+(asks at or below a bid's price, bids at or above an ask's), best price first,
+then lowest order ID. Each fill trades at the **resting order's price**.
+
+- **Self-trade (D-114):** a resting order of the same account is cancelled (its
+  lock released) and matching continues; it is not a fill.
+- **Match limit:** an order touches at most 1,000 resting orders, fills and
+  self-trade cancels together. Past that its remainder is cancelled
+  (`MatchLimit`), even for GTC, so the book never rests crossed.
+- **Remainder:** GTC rests at its price; IOC is cancelled; post-only never
+  reaches matching.
+
+### Settlement of one fill (D-115)
+
+For `f` lots at the resting price `m`, with `B = base(f)` and `Q = quote(m, f)`,
+and `fee(x, bps) = ceil(x · bps / 10,000)`:
+
+| | Taker bids at `p` | Taker asks |
+| --- | --- | --- |
+| Taker gives | `Q` from locked, and `quote(p, f) − Q` returns to available | `B` from locked |
+| Taker gets | `B − fee(B, taker_bps)` base | `Q − fee(Q, taker_bps)` quote |
+| Maker gives | `B` from its locked base | `Q` from its locked quote |
+| Maker gets | `Q − fee(Q, maker_bps)` quote | `B − fee(B, maker_bps)` base |
+
+Fees are paid in the asset received, rounded up, and credited to the
+genesis-named fee account. Locks are exact: a resting order locks
+`remaining · lot_size` (ask) or `quote(price, remaining)` (bid), so cancelling
+releases exactly that. No per-transaction fee is charged; spam is bounded by the
+D-86 sender lanes and the D-118 caps.
+
+## Receipts
+
+Each transaction keeps its D-61 status. An applied transaction also lists one
+result per action, in action order:
+
+```text
+ActionResult = 0x00 Done                                        (mint, transfer, cancel)
+             | 0x01 Placed ‖ order_id ‖ filled u64 ‖ rested u64 ‖ Vec<Fill> ‖ end u8
+             | 0x02 Rejected ‖ reason u8
+Fill  = maker OrderId ‖ maker [32] ‖ price u64 ‖ size u64 ‖ taker_fee u64 ‖ maker_fee u64
+end   = 0x00 rested or filled | 0x01 IOC remainder cancelled | 0x02 MatchLimit
+reason = UnknownMarket | TooSmall | Overflow | TooManyOrders | BookFull | WouldTake
+       | InsufficientBalance | UnknownOrder | NotOwner | Unauthorized | ZeroAmount
+```
+
+Self-trade cancels appear in the fill list with `size` 0 so a client sees why
+its order disappeared.
+
+## State, root and snapshot
+
+The executor's state is nonces, balances, supplies and resting orders, all in
+ordered maps. The LtHash16 accumulator (D-99) covers one element per item:
+
+```text
+0x01 ‖ account [32] ‖ nonce u64                                         (nonce > 0)
+0x02 ‖ account [32] ‖ asset u32 ‖ available u64 ‖ locked u64            (non-zero balance)
+0x03 ‖ asset u32 ‖ supply u64                                           (supply > 0)
+0x04 ‖ market u32 ‖ OrderId ‖ owner [32] ‖ side u8 ‖ price u64 ‖ remaining u64
+```
+
+The root stays local and uncertified until E5.4 decides between executing before
+the vote and a lagged, indexed root. The snapshot (D-100) gains version 2:
+nonces, balances, supplies and orders, each `u32`-counted in key order; markets
+and assets come from genesis.
+
+## Application genesis
+
+`GenesisConfig` (protocol) gains a trailing application section in a new
+protocol version, so the chain ID covers it:
+
+```text
+AppGenesis = 0x01 (spot exchange)
+           ‖ Vec<asset> ‖ Vec<market>                  (IDs strictly ascending)
+           ‖ Vec<account [32] ‖ asset u32 ‖ amount u64> (strictly ascending)
+           ‖ fee_account [32] ‖ faucet Option<public key [32]>
+```
+
+Version 0 genesis keeps the toy key-value executor, so the existing simulator
+scenarios and vectors stay valid.
+
+## Invariants to test (E5.2)
+
+- Conservation of every asset at every height.
+- No negative balance; `locked` equals the sum of the account's resting locks.
+- The book never rests crossed; each side is sorted by price, then order ID.
+- Same blocks, same state: replay and restore from a snapshot give the same root.
+- No fill between orders of one account.
