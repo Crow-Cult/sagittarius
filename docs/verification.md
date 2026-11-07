@@ -569,6 +569,22 @@ that follows it passes. Restart takes 3.4 to 5.4 s at about 12,000 to 15,000 blo
 with several hundred thousand state entries, which leaves the catch-up target (6.9 to
 9.7 s) with little margin: restoring a snapshot rehashes every entry (D-100).
 
+## M5 coverage
+
+### Matching engine (E5.2)
+
+| Property | Tests |
+| --- | --- |
+| Each rule of `orderbook.md` on hand-checked numbers: settlement and fees for both taker sides, price-time priority, phases (post-only before takers, cancels first), self-trade, match limit, caps, rejections that change nothing, mint and transfer, snapshot round trip and refusal of non-canonical bytes, one encoding per body | `orderbook/tests/engine` |
+| Engine and a naive model agree on every result and the canonical state for random blocks; invariants (conservation, exact locks, open counts, depth, uncrossed book) and the accumulator hold after every block; snapshots restore exactly | `orderbook/tests/model::engine_and_naive_model_agree` (proptest, 256 cases; every result kind occurs) |
+| Encodings, state elements, accumulator and a block worked by hand match the independent Python generator | `orderbook/tests/vectors`, `tools/vectors/gen.py --check` |
+| At least 100,000 actions per second on one core against a 10,000-order book (D-122) | `cargo test -p sagittarius-orderbook --release --test throughput -- --ignored --nocapture` |
+
+Negative controls: rounding fees down, running takers before post-only orders,
+ranking bids lowest first, and ignoring the match limit each make the model test
+fail. Measured on the 2-core container: about 360,000 actions per second with
+about 26,000 fills in 200,000 actions, the accumulator commit included.
+
 ## Simulator contract
 
 ```text

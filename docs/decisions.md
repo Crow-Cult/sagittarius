@@ -1,7 +1,7 @@
 # Decisions and open questions
 
 Status: updated 2026-11-07. User direction establishes consensus first and an
-on-chain order-book core later. Decisions D-08 to D-118 were selected by the user
+on-chain order-book core later. Decisions D-08 to D-122 were selected by the user
 (D-32 to D-35, the pacemaker choices from E2.1, on 2026-11-02; D-36 to D-39, the
 safety-journal choices from E2.2, D-40 to D-43, the block-tree choices from
 E2.3, D-44 to D-47, the reducer choices from E2.4, and D-48 to D-55, the M3
@@ -9,7 +9,7 @@ simulator choices, on 2026-11-03; D-56 to D-64, the RNG, the E3.2 mock
 choices, lagging catch-up, the E3.3 and E3.4 choices, the
 D-60 design, the timeout fix D-69, and
 the E3.5 choices D-70 to D-73, on 2026-11-04; D-74 to D-77, the E4.1 transport
-choices, D-78 to D-81, the E4.2 storage choices, D-82 to D-85, the E4.3 sync and recovery choices, D-86 to D-89, the E4.4 mempool choices, D-90 to D-93, the E4.5 node binary and operations choices, D-94 to D-97, the E4.6 baseline choices, and D-98 to D-101, the E4.7 fixes for the baseline misses, on 2026-11-04; D-102 to D-105, the E4.8 leader-reputation choices, and D-106 to D-110, the E4.9 throughput choices, on 2026-11-05; D-111 to D-118, the M5 order-book specification choices, on 2026-11-07); D-01 to D-07 are working scope directions.
+choices, D-78 to D-81, the E4.2 storage choices, D-82 to D-85, the E4.3 sync and recovery choices, D-86 to D-89, the E4.4 mempool choices, D-90 to D-93, the E4.5 node binary and operations choices, D-94 to D-97, the E4.6 baseline choices, and D-98 to D-101, the E4.7 fixes for the baseline misses, on 2026-11-04; D-102 to D-105, the E4.8 leader-reputation choices, and D-106 to D-110, the E4.9 throughput choices, on 2026-11-05; D-111 to D-118, the M5 order-book specification choices, and D-119 to D-122, the E5.2 engine choices, on 2026-11-07); D-01 to D-07 are working scope directions.
 
 ## Working scope decisions
 
@@ -138,6 +138,10 @@ choices, D-78 to D-81, the E4.2 storage choices, D-82 to D-85, the E4.3 sync and
 | D-116 | Assets and deposits: assets and initial balances in the application genesis; on the devnet one genesis-named faucet key may sign `Mint`; any account may `Transfer` available funds | Funds for tests and the bench without a bridge; the faucet is the only minting privilege and a bridge replaces it later. |
 | D-117 | Markets are fixed in the application genesis (base, quote, lot, tick value, minimum size, fees); the application genesis is a trailing section of the genesis config in a new protocol version, so the chain ID covers it, while version 0 keeps the toy executor | No governance rules in M5; existing vectors and simulator scenarios stay valid. |
 | D-118 | Bounds: orders are fully collateralized (funds locked on placement, released exactly on fill or cancel); at most 1,000 open orders per account and 100,000 per market side, and a per-market minimum size; one order touches at most 1,000 resting orders, after which its remainder is cancelled | State per node grows only with locked funds and capped order counts; a single taker cannot make one block's execution or receipt unbounded, and the book never rests crossed. |
+| D-119 | Crate scope: `sagittarius-orderbook` is a core crate (no I/O, no clock; checked in CI) owning market configuration, balances and supply, the books, the D-112 phases over a block's admitted actions, the body and receipt encodings, the state elements and accumulator, and the snapshot; E5.3 only adds envelopes, nonces, genesis and the `Executor` trait | Conservation, fees and phases are tested where they are enforced; the executor stays thin. |
+| D-120 | Book structure: per market side an ordered map keyed by `(price, order ID)` (bids by descending price), an order index by ID, and per-price depth totals | O(log n) placement, cancel and best-price access with deterministic iteration and a direct snapshot order; far above the consensus rate without an arena. |
+| D-121 | Verification of the engine: property tests drive random action streams through the engine and a deliberately naive model (linear scans over a vector of orders) and require identical results and state, plus the invariants of [`orderbook.md`](orderbook.md); the Python generator adds golden vectors for the body, receipts, state elements, accumulator and hand-built matching scenarios | Two implementations agreeing on random input catches priority and settlement mistakes that invariants alone miss; the vectors pin every byte for E5.3 and other clients. |
+| D-122 | Engine performance target: at least 100,000 actions per second on one core in release, on random places, cancels and takers against a book of 10,000 orders | More than ten times the consensus rate, so execution never becomes the bottleneck. |
 
 ## Unresolved choices
 

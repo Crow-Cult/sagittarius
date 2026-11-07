@@ -5,7 +5,7 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order-book specification](docs/orderbook.md) is done**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order-book specification](docs/orderbook.md) and its matching engine are done**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
@@ -48,6 +48,7 @@ compatibility or equivalent performance.
 | `sagittarius-network` | Validator transport (M4): length-framed messages with per-kind caps from genesis limits, Noise XX sessions bound to validator identities by a consensus-key signature, ordered per-peer sessions (the lower ID dials), bounded outbound queues that outlive reconnects, per-peer inbound lanes, and dial backoff with jitter. Tokio; not a core crate |
 | `sagittarius-storage` | Durable storage (M4): a locked data directory bound to its chain; the safety journal (CRC-32C frames, synced before acknowledgment, torn tails cut, corruption refused, fail-closed on any I/O error, compaction); the `BlockStore` on `redb` with one durable transaction per finality batch and blocks read back only by anchored validation to a commit proof. A test-only `faults` feature adds crash points and disks that lose, tear, and corrupt writes. Not a core crate |
 | `sagittarius-node` | The validator runtime (M4): recovery from the data directory (journal, block store, the newest executor checkpoint and replay above it), then one reducer on a Tokio task executing its effects over the transport, journal, store, toy executor, and timers; committed ranges served by the shared server; fetches routed to connected peers, accepting only the asked peer's answer; the mempool fed by gossip and an HTTP endpoint (`POST /tx`, `GET /tx/{id}`, `GET /status`). Also the `sagittarius-node` binary (`keygen`, `genesis`, `tx`, `run`), TOML configuration, 0600 key files, `tracing` logs, and Prometheus metrics at `GET /metrics` |
+| `sagittarius-orderbook` | The spot order-book engine (M5, core): markets and assets from genesis, balances and supply, books in price-time priority, the in-block phases, matching with fees and self-trade prevention, mint and transfer, state elements with a per-block `LtHash16` commit, and the version 2 snapshot; specified in [`docs/orderbook.md`](docs/orderbook.md) |
 | `sagittarius-testkit` | Test-only: deterministic keys, weighted networks, fixtures, in-memory mocks, golden-vector tests |
 
 ```sh
@@ -55,6 +56,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 python3 scripts/check_core_deps.py               # core crates free of I/O dependencies
 python3 tools/vectors/gen.py --check             # independent golden vectors; pip install -r tools/vectors/requirements.txt
+cargo test -p sagittarius-orderbook --release --test throughput -- --ignored --nocapture   # order-book engine speed (D-122)
 spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour for all configurations
 cargo run -p sagittarius-sim --release -- all      # the M3 demo: every scenario and saved fault trace
 cargo run -p sagittarius-sim --release -- list     # scenarios; also: run NAME [--seed N] [--save PATH],

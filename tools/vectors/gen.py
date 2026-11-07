@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Golden vectors for Sagittarius protocol version 0.
+"""Golden vectors for Sagittarius protocol version 0 and the order book.
 
-An independent implementation of the encodings in docs/protocol.md, written
-from the spec rather than from the Rust code. It writes
-crates/testkit/tests/vectors/v0.txt as `name hex` lines; the Rust test
-crates/testkit/tests/vectors.rs recomputes every entry.
+An independent implementation of the encodings in docs/protocol.md and
+docs/orderbook.md, written from the specs rather than from the Rust code. It
+writes crates/testkit/tests/vectors/v0.txt and
+crates/orderbook/tests/vectors/orderbook.txt as `name hex` lines; the Rust
+tests crates/testkit/tests/vectors.rs and crates/orderbook/tests/vectors.rs
+recompute every entry.
 
     python3 tools/vectors/gen.py          # regenerate the file
     python3 tools/vectors/gen.py --check  # fail if the file differs
@@ -19,7 +21,9 @@ from pathlib import Path
 import blake3
 from nacl.signing import SigningKey
 
-OUTPUT = Path(__file__).resolve().parents[2] / "crates/testkit/tests/vectors/v0.txt"
+ROOT = Path(__file__).resolve().parents[2]
+OUTPUT = ROOT / "crates/testkit/tests/vectors/v0.txt"
+ORDERBOOK_OUTPUT = ROOT / "crates/orderbook/tests/vectors/orderbook.txt"
 
 CONTEXTS = {
     "validator-id": "sagittarius 2026-10-30 v0 validator-id",
@@ -345,6 +349,118 @@ def build():
     return out
 
 
+def build_orderbook():
+    """docs/orderbook.md (D-111 to D-118): encodings, state elements, and one
+    block worked by hand: two asks, one of them post-only, swept by a bid
+    whose remainder rests."""
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    def order_id(height, tx_index, action_index):
+        return u64(height) + u32(tx_index) + u16(action_index)
+
+    a, b, fees = bytes([0x0A]) * 32, bytes([0x0B]) * 32, bytes([0x0F]) * 32
+    btc, usdc = 0, 1
+    # Assets and the BTC/USDC market: 0.0001 BTC lots, tick value 1 (0.01
+    # USDC per BTC), minimum 1 lot, maker 10 bps, taker 20 bps.
+    emit("ob_asset_btc", u32(btc) + byte_string(b"BTC") + u8(8))
+    emit("ob_asset_usdc", u32(usdc) + byte_string(b"USDC") + u8(6))
+    emit(
+        "ob_market",
+        u32(0) + u32(btc) + u32(usdc) + u64(10_000) + u64(1) + u64(1) + u16(10) + u16(20),
+    )
+
+    def place(side, price, size, tif):
+        return u8(0) + u32(0) + u8(side) + u64(price) + u64(size) + u8(tif)
+
+    body = sequence(
+        [
+            place(1, 6_500_000, 2, 2),
+            u8(1) + u32(0) + order_id(7, 3, 1),
+            u8(2) + u32(usdc) + b + u64(5),
+            u8(3) + u32(btc) + a + u64(6),
+        ]
+    )
+    emit("ob_body", body)
+
+    emit("ob_result_done", u8(0))
+    emit("ob_result_reasons", b"".join(u8(2) + u8(code) for code in range(12)))
+
+    emit("ob_element_nonce", u8(1) + a + u64(1))
+    emit("ob_element_balance", u8(2) + a + u32(btc) + u64(970_000) + u64(0))
+    emit("ob_element_supply", u8(3) + u32(btc) + u64(1_000_000))
+    emit(
+        "ob_element_order",
+        u8(4) + u32(0) + order_id(1, 2, 0) + b + u8(0) + u64(6_520_000) + u64(1),
+    )
+
+    # Genesis: A holds 1,000,000 BTC units, B 100,000,000 USDC units. Block 1
+    # (each sender's nonce advanced once): tx 0 from A: a post-only ask, 2
+    # lots at 6,500,000, and a GTC ask, 1 lot at 6,510,000; tx 2 from B: a
+    # GTC bid, 4 lots at 6,520,000. Post-only runs first, then the GTC
+    # orders in block order: A's second ask rests (no bids yet), B's bid
+    # takes 2 lots at 6,500,000 and 1 at 6,510,000, and 1 lot rests.
+    emit(
+        "ob_scenario_body_a",
+        sequence([place(1, 6_500_000, 2, 2), place(1, 6_510_000, 1, 0)]),
+    )
+    emit("ob_scenario_body_b", sequence([place(0, 6_520_000, 4, 0)]))
+
+    def fill(maker_order, maker, price, size, taker_fee, maker_fee):
+        return maker_order + maker + u64(price) + u64(size) + u64(taker_fee) + u64(maker_fee)
+
+    def fee(amount, bps):
+        return -(-amount * bps // 10_000)
+
+    # Fill 1: base 20,000, quote 13,000,000; fill 2: base 10,000, quote 6,510,000.
+    f1 = fill(order_id(1, 0, 0), a, 6_500_000, 2, fee(20_000, 20), fee(13_000_000, 10))
+    f2 = fill(order_id(1, 0, 1), a, 6_510_000, 1, fee(10_000, 20), fee(6_510_000, 10))
+    assert (fee(20_000, 20), fee(13_000_000, 10), fee(10_000, 20), fee(6_510_000, 10)) == (
+        40,
+        13_000,
+        20,
+        6_510,
+    )
+
+    def placed(oid, filled, rested, fills, end):
+        return u8(1) + oid + u64(filled) + u64(rested) + sequence(fills) + u8(end)
+
+    results_a = sequence(
+        [placed(order_id(1, 0, 0), 0, 2, [], 0), placed(order_id(1, 0, 1), 0, 1, [], 0)]
+    )
+    results_b = sequence([placed(order_id(1, 2, 0), 3, 1, [f1, f2], 0)])
+    emit("ob_scenario_results", results_a + results_b)
+
+    nonces = [a + u64(1), b + u64(1)]
+    balances = [
+        a + u32(btc) + u64(970_000) + u64(0),
+        a + u32(usdc) + u64(19_490_490) + u64(0),
+        b + u32(btc) + u64(29_940) + u64(0),
+        b + u32(usdc) + u64(73_970_000) + u64(6_520_000),
+        fees + u32(btc) + u64(60) + u64(0),
+        fees + u32(usdc) + u64(19_510) + u64(0),
+    ]
+    supplies = [u32(btc) + u64(1_000_000), u32(usdc) + u64(100_000_000)]
+    orders = [u32(0) + order_id(1, 2, 0) + b + u8(0) + u64(6_520_000) + u64(1)]
+    # Conservation, checked here rather than trusted.
+    assert 970_000 + 29_940 + 60 == 1_000_000
+    assert 19_490_490 + 73_970_000 + 6_520_000 + 19_510 == 100_000_000
+    emit(
+        "ob_scenario_state",
+        u8(2) + sequence(nonces) + sequence(balances) + sequence(supplies) + sequence(orders),
+    )
+    elements = (
+        [u8(1) + n for n in nonces]
+        + [u8(2) + x for x in balances]
+        + [u8(3) + x for x in supplies]
+        + [u8(4) + x for x in orders]
+    )
+    emit("ob_scenario_accumulator", lthash16(elements))
+    return out
+
+
 def render(vectors):
     lines = ["# Generated by tools/vectors/gen.py. Do not edit."]
     lines += [f"{name} {value.hex()}" for name, value in vectors]
@@ -356,25 +472,27 @@ def main():
     parser.add_argument("--check", action="store_true", help="diff instead of writing")
     args = parser.parse_args()
 
-    text = render(build())
-    if not args.check:
-        OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-        OUTPUT.write_text(text)
-        print(f"wrote {OUTPUT}")
-        return 0
-
-    current = OUTPUT.read_text() if OUTPUT.exists() else ""
-    if current == text:
-        print(f"{OUTPUT} is up to date")
-        return 0
-    diff = difflib.unified_diff(
-        current.splitlines(keepends=True),
-        text.splitlines(keepends=True),
-        "checked-in",
-        "generated",
-    )
-    sys.stdout.writelines(diff)
-    return 1
+    failed = 0
+    for output, vectors in ((OUTPUT, build()), (ORDERBOOK_OUTPUT, build_orderbook())):
+        text = render(vectors)
+        if not args.check:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text)
+            print(f"wrote {output}")
+            continue
+        current = output.read_text() if output.exists() else ""
+        if current == text:
+            print(f"{output} is up to date")
+            continue
+        diff = difflib.unified_diff(
+            current.splitlines(keepends=True),
+            text.splitlines(keepends=True),
+            "checked-in",
+            "generated",
+        )
+        sys.stdout.writelines(diff)
+        failed = 1
+    return failed
 
 
 if __name__ == "__main__":

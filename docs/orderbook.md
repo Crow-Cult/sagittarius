@@ -4,8 +4,9 @@ Status: specification for M5, decisions D-111 to D-118 (selected 2026-11-07). Th
 order book is an `Executor` (architecture, "Future order-book integration"): it
 applies finalized blocks only, in height order, and nothing in it reads a clock,
 uses floating point, calls out, or iterates an unordered map. Consensus is
-unchanged. Golden vectors for every encoding below come from the Python generator
-with E5.2.
+unchanged. Golden vectors for every encoding below, and one block worked by hand,
+come from the Python generator (`crates/orderbook/tests/vectors/orderbook.txt`).
+The engine is the `sagittarius-orderbook` crate (E5.2, D-119 to D-122).
 
 ## Units and arithmetic (D-111)
 
@@ -164,9 +165,16 @@ ActionResult = 0x00 Done                                        (mint, transfer,
              | 0x02 Rejected ‖ reason u8
 Fill  = maker OrderId ‖ maker [32] ‖ price u64 ‖ size u64 ‖ taker_fee u64 ‖ maker_fee u64
 end   = 0x00 rested or filled | 0x01 IOC remainder cancelled | 0x02 MatchLimit
-reason = UnknownMarket | TooSmall | Overflow | TooManyOrders | BookFull | WouldTake
-       | InsufficientBalance | UnknownOrder | NotOwner | Unauthorized | ZeroAmount
+reason = 0 UnknownMarket | 1 UnknownAsset | 2 TooSmall | 3 Overflow | 4 TooManyOrders
+       | 5 BookFull | 6 WouldTake | 7 InsufficientBalance | 8 UnknownOrder | 9 NotOwner
+       | 10 Unauthorized | 11 ZeroAmount
 ```
+
+`Transfer` and `Mint` check, in order: the faucet (mint only, `Unauthorized`), a
+known asset (`UnknownAsset`), a positive amount (`ZeroAmount`), then funds
+(`InsufficientBalance`) or the supply cap (`Overflow`). A transfer to oneself
+succeeds and changes nothing. A cancel of an order in another market is
+`UnknownOrder`.
 
 Self-trade cancels appear in the fill list with `size` 0 so a client sees why
 its order disappeared.
@@ -203,7 +211,9 @@ AppGenesis = 0x01 (spot exchange)
 Version 0 genesis keeps the toy key-value executor, so the existing simulator
 scenarios and vectors stay valid.
 
-## Invariants to test (E5.2)
+## Invariants (E5.2)
+
+`Exchange::audit` checks all of these; snapshot loading runs it too.
 
 - Conservation of every asset at every height.
 - No negative balance; `locked` equals the sum of the account's resting locks.

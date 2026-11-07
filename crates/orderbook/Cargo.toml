@@ -1,0 +1,20 @@
+[package]
+name = "sagittarius-orderbook"
+description = "Spot order-book engine for Sagittarius: markets, balances, matching, fees, and state (M5, D-111 to D-122)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+# LtHash16, the D-99 multiset hash the state root is built on.
+sagittarius-execution.workspace = true
+
+[dev-dependencies]
+sagittarius-crypto.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

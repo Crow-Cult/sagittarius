@@ -23,6 +23,7 @@ CORE_CRATES = [
     "sagittarius-consensus",
     "sagittarius-execution",
     "sagittarius-mempool",
+    "sagittarius-orderbook",
 ]
 
 DENIED = {

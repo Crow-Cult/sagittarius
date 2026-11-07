@@ -8,6 +8,7 @@ members = [
     "crates/execution",
     "crates/mempool",
     "crates/network",
+    "crates/orderbook",
     "crates/node",
     "crates/pacemaker",
     "crates/safety",
@@ -31,6 +32,7 @@ sagittarius-consensus = { path = "crates/consensus" }
 sagittarius-execution = { path = "crates/execution" }
 sagittarius-mempool = { path = "crates/mempool" }
 sagittarius-network = { path = "crates/network" }
+sagittarius-orderbook = { path = "crates/orderbook" }
 sagittarius-node = { path = "crates/node" }
 sagittarius-pacemaker = { path = "crates/pacemaker" }
 sagittarius-safety = { path = "crates/safety" }

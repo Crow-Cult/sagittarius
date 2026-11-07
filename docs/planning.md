@@ -88,8 +88,10 @@ In order, the work that unblocks the most:
 19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109),
     CI as a required check (E1.1), and batch signature verification as its own decision.
 20. ~~E5.1 order-book specification (D-111 to D-118).~~ Done: [`orderbook.md`](orderbook.md).
-21. E5.2 matching engine: the `sagittarius-orderbook` crate, golden vectors from the Python
-    generator, and property tests for conservation, priority, and an uncrossed book.
+21. ~~E5.2 matching engine (D-119 to D-122).~~ Done: `sagittarius-orderbook`, a naive-model
+    property test, golden vectors, and about 360,000 actions per second on one core.
+22. E5.3 executor integration: the application genesis, the order-book `Executor`, replay
+    and snapshot restore, and agreement in the simulator and on the devnet.
 
 ---
 
@@ -642,13 +644,26 @@ Decisions D-111 to D-118; the specification is [`orderbook.md`](orderbook.md).
 - [x] Partial fills, self-trade policy (cancel resting, D-114), maker and taker fees replacing the
       no-fee rule of D-17 (D-115), deterministic rejection reasons, collateral and caps (D-118).
 
-### E5.2 Matching engine
+### E5.2 Matching engine (done)
 
-Crate: `sagittarius-orderbook` (new).
+Crate: `sagittarius-orderbook` (new, core: no I/O, no clock; D-119). Decisions D-119 to D-122.
 
-- [ ] Book data structure with deterministic iteration (no unordered maps on the result path).
-- [ ] Matching, balances, and fee accounting.
-- [ ] Property tests: conservation of assets, priority order, no negative balances.
+- [x] Book data structure with deterministic iteration (no unordered maps on the result path):
+      an ordered map per side keyed by `(price rank, order ID)`, an order index, and depth totals
+      per price (D-120).
+- [x] Matching, balances, and fee accounting: the D-112 phases, price-time priority at the
+      resting price, self-trade cancels, IOC and post-only, the match limit and caps, exact locks,
+      maker and taker fees to the fee account; mint, transfer and cancel; nonces, state elements,
+      a per-block accumulator commit, and the version 2 snapshot with every invariant checked on
+      load.
+- [x] Property tests: random blocks through the engine and a naive model must agree on every
+      result and on the canonical state, with conservation, exact locks, priority, an uncrossed
+      book and the accumulator checked after every block (D-121); four injected bugs (fee
+      rounding, phase order, bid priority, the match limit) each fail it.
+- [x] Golden vectors from the Python generator for the encodings, state elements and a block
+      worked by hand (`crates/orderbook/tests/vectors/orderbook.txt`).
+- [x] Throughput (D-122): about 360,000 actions per second on one core of the 2-core container
+      against a 10,000-order book, accumulator included (target 100,000).
 
 ### E5.3 Executor integration
 
