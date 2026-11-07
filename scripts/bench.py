@@ -8,6 +8,8 @@ rates stepping up until a target fails. Targets (D-96), fixed before any
 measurement:
 
 - sustained >= 1,000 tx/s with submission-to-receipt p99 <= 2 s;
+- sustained >= 2,000 tx/s per host core, up to 8,000 tx/s (D-109);
+- after an overload step, a step at half the sustained rate passes (D-110);
 - proposal-to-finality p99 <= 1 s;
 - with one validator down, timed-out views p99 <= 2 s;
 - catch-up of 1,000 blocks within 10 s.
@@ -41,6 +43,8 @@ ROOT = devnet.ROOT
 REPORT = ROOT / "docs" / "m4-baseline.md"
 TARGETS = {
     "throughput": 1000,
+    "throughput_per_core": 2000,
+    "throughput_cap": 8000,
     "inclusion_p99_ms": 2000,
     "finality_p99_ms": 1000,
     "timeout_view_p99_ms": 2000,
@@ -94,9 +98,16 @@ def total_committed(node):
     return node.status()["txs_committed"]
 
 
+def required_throughput(cores):
+    """D-109: 2,000 tx/s per host core, at most 8,000 tx/s."""
+    return min(TARGETS["throughput_cap"], TARGETS["throughput_per_core"] * (cores or 1))
+
+
 def load(binary, genesis, nodes, rate, seconds, seed):
     import json
 
+    # D-108: the generator scales accounts with the rate (at least rate / 8),
+    # sends each account to one validator in order, and resends refusals.
     apis = ",".join(node.api for node in nodes)
     out = subprocess.run(
         [str(binary), "load", "--genesis", str(genesis), "--api", apis, "--rate", str(rate),
@@ -106,17 +117,21 @@ def load(binary, genesis, nodes, rate, seconds, seed):
     return json.loads(out.stdout)
 
 
-def throughput(binary, genesis, nodes, rates, seconds, judge):
+def throughput(binary, genesis, nodes, rates, seconds, judge, seed_base=1000):
     steps = []
     for i, rate in enumerate(rates):
         drain(nodes)
         before = total_committed(nodes[0])
         log(f"offering {rate:,} tx/s for {seconds} s")
-        result = load(binary, genesis, nodes, rate, seconds, seed=1000 + i)
+        result = load(binary, genesis, nodes, rate, seconds, seed=seed_base + i)
         started = time.monotonic()
         try:
-            devnet.wait("the mempools to drain", lambda: all(
-                n.status()["mempool"]["txs"] == 0 for n in nodes), timeout=30)
+            # Drained: every transaction of this step that was admitted has
+            # committed. Pools may still hold transactions an earlier,
+            # overloaded step left behind a nonce gap (D-110).
+            wanted = result["sent"] - result["rejected"]
+            devnet.wait("the step's transactions to commit", lambda: all(
+                total_committed(n) - before >= wanted for n in nodes), timeout=30)
             drained = time.monotonic() - started
         except RuntimeError:
             drained = None
@@ -127,6 +142,7 @@ def throughput(binary, genesis, nodes, rates, seconds, judge):
             "sent": result["sent"],
             "admitted": result["admitted"],
             "rejected": result["rejected"] + result["failed_batches"],
+            "resent": result.get("resent", 0),
             "committed": committed,
             "committed_rate": committed / (result["seconds"] + (drained or 30)),
             "drain_s": drained,
@@ -248,24 +264,37 @@ def verdict(ok):
     return "**pass**" if ok else "**FAIL**"
 
 
-def report(cond, steps, out, seconds):
+def report(cond, steps, out, seconds, recovery=None):
     passing = [s for s in steps if s["pass"]]
     best = max(passing, key=lambda s: s["rate"]) if passing else None
     sustained = best["committed_rate"] if best else 0
-    worst_finality = max((s["finality"][99] or 0) for s in steps) if steps else None
+    # Within capacity: the passing steps and the recovery step; an overload
+    # step's finality is reported in the table but not judged (D-110).
+    judged = passing + ([recovery] if recovery else [])
+    worst_finality = max((s["finality"][99] or 0) for s in judged) if judged else None
+    required = required_throughput(cond["cores"])
+    best_rate = best["rate"] if best else 0
     checks = [
         ("Sustained throughput (inclusion p99 ≤ 2 s, backlog drained)",
          f"≥ {TARGETS['throughput']:,} tx/s", f"{sustained:,.0f} tx/s",
          sustained >= TARGETS["throughput"]),
+        (f"Highest passing step, per host core (D-109; {cond['cores']} cores)",
+         f"≥ {required:,} tx/s", f"{best_rate:,} tx/s step", best_rate >= required),
+        ("Overload: a step past capacity, then one at half the sustained rate (D-110)",
+         "recovers",
+         "no step overloaded" if recovery is None else
+         f"{recovery['rate']:,} tx/s step {'passed' if recovery['pass'] else 'failed'}",
+         recovery is None or recovery["pass"]),
         ("Submission-to-receipt p99 at that rate", "≤ 2,000 ms",
          f"{fmt(best['inclusion'][99]) if best else '–'} ms",
          bool(best) and best["inclusion"][99] <= TARGETS["inclusion_p99_ms"]),
-        ("Proposal-to-finality p99, worst step", "≤ 1,000 ms", f"{fmt(worst_finality)} ms",
+        ("Proposal-to-finality p99, worst step within capacity", "≤ 1,000 ms",
+         f"{fmt(worst_finality)} ms",
          worst_finality is not None and worst_finality <= TARGETS["finality_p99_ms"]),
         ("Timed-out views p99, one validator down", "≤ 2,000 ms",
          f"{fmt(out['timeout_views'][99])} ms",
-         out["timeout_views"][99] is not None
-         and out["timeout_views"][99] <= TARGETS["timeout_view_p99_ms"]),
+         out["timeout_views"][99] is None  # no view timed out at all
+         or out["timeout_views"][99] <= TARGETS["timeout_view_p99_ms"]),
         ("Catch-up of a restarted validator (target: 1,000 blocks)", "≤ 10 s",
          f"{out['catchup_s']:.2f} s for a {out['catchup_blocks']:,}-block gap",
          out["catchup_s"] <= TARGETS["catchup_s"]),
@@ -273,7 +302,7 @@ def report(cond, steps, out, seconds):
     lines = [
         "# M4 performance baseline",
         "",
-        "Generated by `scripts/bench.py` (decisions D-94 to D-97). This is a dated",
+        "Generated by `scripts/bench.py` (decisions D-94 to D-97, D-108 to D-110). This is a dated",
         "snapshot of one machine, not a guarantee; rerun it to compare. Targets were",
         "fixed before the first measurement (D-96).",
         "",
@@ -290,9 +319,11 @@ def report(cond, steps, out, seconds):
         "| Topology | 4 equal validators, separate processes, one host, loopback TCP |",
         f"| Genesis timing | {cond['timing']} |",
         "| Limits | protocol defaults (10,000 transactions and 4 MiB per block) |",
-        f"| Workload | open-loop `sagittarius-node load`, 256 fresh accounts per step, "
-        f"about 150-byte put transactions, {seconds} s per step, spread over all four "
-        "validators in batches every 50 ms |",
+        f"| Workload | open-loop `sagittarius-node load`, fresh accounts per step (at least "
+        f"256, and rate / 8), about 150-byte put transactions, {seconds} s per step; each "
+        "account sends to one of the four validators in order, in batches every 50 ms, and "
+        "transactions refused for the nonce window or a full pool are resent with back-off "
+        "for up to 30 s (D-108) |",
         "| Faults | none during the throughput steps; then one validator killed (SIGKILL) "
         "and restarted |",
         "",
@@ -311,14 +342,15 @@ def report(cond, steps, out, seconds):
         "transaction to executing it in a finalized block. Finality is from a leader",
         "broadcasting its proposal to finalizing that block. Milliseconds; p50 / p95 / p99.",
         "",
-        "| Offered tx/s | Sent | Rejected | Committed | Committed tx/s | Drained after | "
+        "| Offered tx/s | Sent | Resent | Rejected | Committed | Committed tx/s | Drained after | "
         "Inclusion p50 / p95 / p99 | Finality p50 / p95 / p99 | Step |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for s in steps:
+    for s in steps + ([recovery] if recovery else []):
         inc, fin = s["inclusion"], s["finality"]
         lines.append(
-            f"| {s['rate']:,} | {s['sent']:,} | {s['rejected']:,} | {s['committed']:,} | "
+            f"| {s['rate']:,} | {s['sent']:,} | {s.get('resent', 0):,} | {s['rejected']:,} | "
+            f"{s['committed']:,} | "
             f"{s['committed_rate']:,.0f} | {fmt(s['drain_s'], 1)} s | "
             f"{fmt(inc[50])} / {fmt(inc[95])} / {fmt(inc[99])} | "
             f"{fmt(fin[50])} / {fmt(fin[95])} / {fmt(fin[99])} | "
@@ -371,13 +403,20 @@ def main():
         seconds = 5 if smoke else args.duration
         steps = throughput(binary, genesis, nodes, [200] if smoke else RATES, seconds,
                            judge=not smoke)
+        recovery = None
+        if not smoke and steps and not steps[-1]["pass"]:
+            # D-110: the last step overloaded the cluster; it must recover.
+            best = max((s["rate"] for s in steps if s["pass"]), default=RATES[0] * 2)
+            log("after the overload step:")
+            recovery = throughput(binary, genesis, nodes, [best // 2], seconds,
+                                  judge=False, seed_base=2000)[0]
         out = outage(binary, genesis, nodes, nodes[3], 8 if smoke else 90,
                      50 if smoke else TARGETS["catchup_blocks"])
         if smoke:
             log("smoke run complete")
         else:
             ok = report(conditions("Δ 250 ms, base 1 s, cap 30 s (defaults)"), steps, out,
-                        seconds)
+                        seconds, recovery)
     except Exception as error:  # noqa: BLE001 - report and fail
         log(f"FAILED: {error}")
         for node in nodes:

@@ -8,10 +8,12 @@
 //! [`Blake3Hasher`], [`Ed25519Verifier`], and [`Ed25519Signer`] implement the
 //! `sagittarius-types` scheme traits.
 
+pub mod cache;
 pub mod ed25519;
 pub mod hash;
 pub mod leader;
 
+pub use cache::{CacheStats, CachedVerifier};
 pub use ed25519::{
     Ed25519Signer, Ed25519Verifier, KeyError, VerifyError, validate_public_key, verify,
 };

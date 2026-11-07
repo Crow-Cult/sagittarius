@@ -551,6 +551,24 @@ and what fixed them:
 | Snapshots are stored at finalized heights only, newest two kept, across reopening | `storage/tests/store::snapshots_are_kept_newest_first_at_finalized_heights` |
 | A restart resumes from the newest valid checkpoint and matches replay from genesis; a corrupt snapshot falls back to the older one | `node/tests/checkpoint::a_restart_resumes_from_the_newest_valid_checkpoint` |
 
+### Throughput and overload (E4.9)
+
+| Property | Tests |
+| --- | --- |
+| The verifier memory answers exactly as `verify_strict`, remembers only successes, is shared by clones, and forgets the oldest first | `crypto/cache::same_answers_as_the_plain_verifier_and_only_successes_are_remembered`, `crypto/cache::the_oldest_entries_are_forgotten_first` |
+| Each node checks each transaction's signature once | node metrics `sagittarius_signature_checks_total` and `..._cache_hits_total` (about 1 check and 2.75 hits per transaction under load) |
+| A full pool evicts only waiting transactions; a waiting newcomer evicts nothing; in-flight ones stay | `mempool/tests/mempool::a_full_pool_evicts_only_transactions_waiting_behind_a_gap` |
+| Admission never evicts a ready transaction, under any sequence | `mempool/tests/mempool::invariants_hold_under_any_sequence` (proptest) |
+| Throughput target per core, and recovery after an overload step | [`m4-baseline.md`](m4-baseline.md), from `scripts/bench.py` |
+
+Findings (2-core container): one Ed25519 check costs about 50 µs, so at 8,000 tx/s
+with four validators the unavoidable single check per node is about 1.6 cores. After
+the changes the 4,000 tx/s step passes at about 1.7 cores; an 8,000 tx/s step commits
+at 2,000 to 5,000 tx/s depending on the run, and the step at half the sustained rate
+that follows it passes. Restart takes 3.4 to 5.4 s at about 12,000 to 15,000 blocks
+with several hundred thousand state entries, which leaves the catch-up target (6.9 to
+9.7 s) with little margin: restoring a snapshot rehashes every entry (D-100).
+
 ## Simulator contract
 
 ```text

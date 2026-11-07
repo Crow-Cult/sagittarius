@@ -19,7 +19,7 @@ use sagittarius_config::ValidatedGenesis;
 use sagittarius_consensus::{
     ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits, WINDOW, serve_committed,
 };
-use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
+use sagittarius_crypto::{Blake3Hasher, CachedVerifier, Ed25519Signer, Ed25519Verifier};
 use sagittarius_execution::{BodyLimits, KvExecutor};
 use sagittarius_mempool::{Mempool, MempoolLimits, TxState};
 use sagittarius_network::{
@@ -180,6 +180,9 @@ pub struct Status {
     /// Sync answers refused: not from the peer asked, or too late (D-84).
     pub sync_dropped: u64,
     pub mempool_txs: usize,
+    /// D-106: signature checks answered from memory, and checks run.
+    pub signature_cache_hits: u64,
+    pub signature_checks: u64,
     pub mempool_bytes: usize,
     /// Transactions admitted from this node's clients, and from gossip.
     pub txs_submitted: u64,
@@ -309,7 +312,7 @@ impl LeaderSchedule for GenesisLeaders<'_> {
 
 type Validator<'a> = sagittarius_types::BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
 type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, GenesisLeaders<'a>>;
-type Exec = KvExecutor<Blake3Hasher, Ed25519Verifier>;
+type Exec = KvExecutor<Blake3Hasher, CachedVerifier>;
 
 /// What start-up recovered (D-85).
 /// Recently committed transactions: height and receipt (D-88), bounded.
@@ -370,6 +373,7 @@ fn boot<'a>(
     spec: &NodeSpec,
     genesis: &'a ValidatedGenesis,
     verifier: &'a Ed25519Verifier,
+    signatures: &CachedVerifier,
     me: ValidatorId,
 ) -> Result<Boot<'a>, NodeError> {
     let dir = DataDir::open(&spec.data_dir, genesis.context())?;
@@ -386,7 +390,7 @@ fn boot<'a>(
     let (tip, tip_id) = store.finalized_tip()?;
     let mut executor = KvExecutor::new(
         Blake3Hasher,
-        Ed25519Verifier,
+        signatures.clone(),
         *genesis.context(),
         *genesis.limits(),
         BodyLimits::DEFAULT,
@@ -545,9 +549,14 @@ async fn run(
     let validator: Validator<'_> = genesis.block_validator(&verifier);
     let leaders = GenesisLeaders(genesis);
     let engine = Engine::new(&validator, &leaders);
-    let boot = boot(&spec, genesis, &verifier, me)?;
+    // D-106: one signature memory for the mempool and the executor.
+    let signatures = CachedVerifier::default();
+    let boot = boot(&spec, genesis, &verifier, &signatures, me)?;
+    let pre = crate::preverify::Preverify::new(genesis, signatures.clone());
 
-    let (transport, mut inbox) = start_transport(&spec, genesis, me).await?;
+    let (transport, inbox) = start_transport(&spec, genesis, me).await?;
+    // D-107: gossiped and proposed transactions are checked off the loop.
+    let mut inbox = crate::preverify::stage(inbox, pre.clone());
     let local_addr = transport.local_addr();
     let empty = Payload::new(Vec::new())
         .validate(genesis.limits())
@@ -563,7 +572,7 @@ async fn run(
     let (api_tx, mut api_rx) = mpsc::channel(256);
     let api = match spec.api {
         Some(addr) => Some(
-            api::serve(addr, api_tx, status.subscribe(), stop.clone())
+            api::serve(addr, api_tx, status.subscribe(), stop.clone(), pre)
                 .await
                 .map_err(NodeError::Transport)?,
         ),
@@ -571,7 +580,7 @@ async fn run(
     };
     let mempool = Mempool::new(
         Blake3Hasher,
-        Ed25519Verifier,
+        signatures.clone(),
         *genesis.context(),
         *genesis.limits(),
         spec.mempool,
@@ -592,6 +601,7 @@ async fn run(
         pending: VecDeque::from([Input::Start]),
         empty,
         mempool,
+        signatures,
         outgoing: Vec::new(),
         gossip_at: None,
         committed: boot.index,
@@ -646,7 +656,9 @@ struct Runtime<'a> {
     pending: VecDeque<Input>,
     /// The payload proposed when the mempool's batch does not validate.
     empty: InlinePayload,
-    mempool: Mempool<Blake3Hasher, Ed25519Verifier>,
+    mempool: Mempool<Blake3Hasher, CachedVerifier>,
+    /// D-106: the signature memory, for its counters.
+    signatures: CachedVerifier,
     /// Admitted from clients, not yet gossiped (D-87).
     outgoing: Vec<Vec<u8>>,
     gossip_at: Option<Instant>,
@@ -711,6 +723,9 @@ impl Runtime<'_> {
         s.fetches_failed = self.fetches.failed;
         s.sync_dropped = self.fetches.dropped;
         s.mempool_txs = self.mempool.len();
+        let cache = self.signatures.stats();
+        s.signature_cache_hits = cache.hits;
+        s.signature_checks = cache.misses;
         s.mempool_bytes = self.mempool.bytes();
         let (mut connected, mut dropped) = (0, 0);
         for peer in &self.peers {
@@ -821,6 +836,12 @@ impl Runtime<'_> {
                 }
             }
             Err(e) => Submitted::Rejected {
+                retry: matches!(
+                    e,
+                    sagittarius_mempool::Rejection::TooFarAhead { .. }
+                        | sagittarius_mempool::Rejection::SenderFull
+                        | sagittarius_mempool::Rejection::PoolFull
+                ),
                 reason: e.to_string(),
             },
         }

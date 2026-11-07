@@ -33,8 +33,16 @@ use crate::runtime::Status;
 /// What the runtime answers for a submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Submitted {
-    Admitted { id: TxId, fresh: bool },
-    Rejected { reason: String },
+    Admitted {
+        id: TxId,
+        fresh: bool,
+    },
+    /// `retry`: refused for now (nonce window, sender or pool full), may
+    /// be admitted if sent again later (D-108).
+    Rejected {
+        reason: String,
+        retry: bool,
+    },
 }
 
 /// What the runtime knows about a transaction.
@@ -72,6 +80,8 @@ pub(crate) enum ApiRequest {
 struct Api {
     requests: mpsc::Sender<ApiRequest>,
     status: watch::Receiver<Status>,
+    /// D-107: signatures are checked here, off the runtime loop.
+    pre: crate::preverify::Preverify,
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -102,6 +112,8 @@ async fn submit(State(api): State<Api>, Json(body): Json<Value>) -> Response {
     let Some(bytes) = body.get("tx").and_then(Value::as_str).and_then(unhex) else {
         return error(StatusCode::BAD_REQUEST, "expected {\"tx\": \"<hex>\"}");
     };
+    let mut bytes = api.pre.warm_off_loop(vec![bytes]).await;
+    let bytes = bytes.pop().unwrap_or_default();
     let (reply, answer) = oneshot::channel();
     if api
         .requests
@@ -117,7 +129,7 @@ async fn submit(State(api): State<Api>, Json(body): Json<Value>) -> Response {
             "status": if fresh { "admitted" } else { "known" },
         }))
         .into_response(),
-        Ok(Submitted::Rejected { reason }) => error(StatusCode::BAD_REQUEST, &reason),
+        Ok(Submitted::Rejected { reason, .. }) => error(StatusCode::BAD_REQUEST, &reason),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
     }
 }
@@ -232,6 +244,7 @@ async fn submit_many(State(api): State<Api>, Json(body): Json<Value>) -> Respons
     else {
         return error(StatusCode::BAD_REQUEST, "every entry must be hex");
     };
+    let txs = api.pre.warm_off_loop(txs).await;
     let (reply, answer) = oneshot::channel();
     if api
         .requests
@@ -246,12 +259,19 @@ async fn submit_many(State(api): State<Api>, Json(body): Json<Value>) -> Respons
     };
     let (mut admitted, mut known, mut rejected) = (0u64, 0u64, 0u64);
     let mut errors = Vec::new();
-    for r in results {
+    let mut retry = Vec::new();
+    for (i, r) in results.into_iter().enumerate() {
         match r {
             Submitted::Admitted { fresh: true, .. } => admitted += 1,
             Submitted::Admitted { fresh: false, .. } => known += 1,
-            Submitted::Rejected { reason } => {
+            Submitted::Rejected {
+                reason,
+                retry: again,
+            } => {
                 rejected += 1;
+                if again {
+                    retry.push(i);
+                }
                 if errors.len() < 5 {
                     errors.push(reason);
                 }
@@ -262,6 +282,7 @@ async fn submit_many(State(api): State<Api>, Json(body): Json<Value>) -> Respons
         "admitted": admitted,
         "known": known,
         "rejected": rejected,
+        "retry": retry,
         "errors": errors,
     }))
     .into_response()
@@ -294,7 +315,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 21] = [
+    let rows: [(&str, &str, &str, u64); 23] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -325,6 +346,18 @@ pub fn render_metrics(s: &Status) -> String {
             "counter",
             "Finality batches persisted.",
             s.commits,
+        ),
+        (
+            "signature_cache_hits_total",
+            "counter",
+            "Signature checks answered from memory (D-106).",
+            s.signature_cache_hits,
+        ),
+        (
+            "signature_checks_total",
+            "counter",
+            "Signature checks that ran the curve arithmetic.",
+            s.signature_checks,
         ),
         (
             "checkpoints_total",
@@ -444,6 +477,7 @@ pub(crate) async fn serve(
     requests: mpsc::Sender<ApiRequest>,
     status: watch::Receiver<Status>,
     mut stop: watch::Receiver<bool>,
+    pre: crate::preverify::Preverify,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
@@ -457,7 +491,11 @@ pub(crate) async fn serve(
         .route("/samples", get(get_samples))
         .route("/samples/drain", post(drain_samples))
         .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
-        .with_state(Api { requests, status });
+        .with_state(Api {
+            requests,
+            status,
+            pre,
+        });
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -484,7 +522,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 21);
+        assert_eq!(text.lines().count(), 3 * 23);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

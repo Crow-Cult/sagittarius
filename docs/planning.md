@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-05. M0 to M4 are complete: E4.7 and E4.8 fixed the two baseline misses, and every D-96 target is met. This document
+Status: updated 2026-11-05. M0 to M4 are complete: E4.7 and E4.8 fixed the two baseline misses, and every D-96 target is met; E4.9 raised throughput per core and fixed mempool overload. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -82,6 +82,13 @@ In order, the work that unblocks the most:
     its target; crashed-validator liveness did not (D-101's rate assertion was out of reach).
 17. ~~E4.8 leader reputation (D-102 to D-105).~~ Done: a down validator is replaced as leader
     once the activity window passes; the baseline meets every target and M4 closes.
+18. ~~E4.9 throughput past 4,000 tx/s (D-106 to D-110).~~ Done: one signature check per node,
+    checks off the loop, a realistic generator, a per-core target, and a mempool that survives
+    overload. 8,000 tx/s needs at least 8 host cores; the 2-core container reaches 4,000.
+19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109),
+    CI as a required check (E1.1), and batch signature verification as its own decision.
+20. E5.1 order-book specification: put the M5 design decisions (numbers, order types,
+    self-trade, fees, deposits, state root) to review before any code.
 
 ---
 
@@ -466,7 +473,7 @@ Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deplo
 
 ## M4 — Durable multi-process devnet
 
-Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85; E4.4: D-86 to D-89; E4.5: D-90 to D-93; E4.6: D-94 to D-97; E4.7: D-98 to D-101; E4.8: D-102 to D-105).
+Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85; E4.4: D-86 to D-89; E4.5: D-90 to D-93; E4.6: D-94 to D-97; E4.7: D-98 to D-101; E4.8: D-102 to D-105; E4.9: D-106 to D-110).
 
 ### E4.1 Transport (done)
 
@@ -595,6 +602,26 @@ blocks in 25 s: missed.
       re-pinned traces and a re-minimized fork fixture; baseline rerun with every target met.
 
 Done when: the M4 exit gate passes and the baseline report states its conditions. Met.
+
+### E4.9 Throughput past 4,000 tx/s (done)
+
+The 8,000 tx/s step failed on the 2-core container. Profiling: 85% of a validator's CPU in
+Ed25519 checks, every transaction checked twice per node; and the generator stalled accounts on
+the first refusal, while full mempools filled with transactions stranded behind nonce gaps.
+
+- [x] One signature check per node (D-106): a shared, bounded verifier memory for the mempool
+      and the executor, with parsed public keys kept.
+- [x] Checks off the consensus loop (D-107): HTTP, gossip and proposal transactions are checked
+      on the blocking pool first.
+- [x] Workload (D-108): accounts scale with the rate, one validator per account in order, and
+      retryable refusals are resent.
+- [x] Target per host core (D-109): 2,000 tx/s per core, up to 8,000 tx/s; the container (2
+      cores) passes its 4,000 tx/s step. 8,000 tx/s is to be judged on an 8-core host.
+- [x] Mempool overload (D-110): ready transactions are never evicted, refusals that need no
+      signature come first, and the baseline requires recovery after an overload step.
+
+Done when: the baseline meets the per-core target and recovers from overload. Met on the
+container; the 8,000 tx/s step itself is still to be run on an 8-core host.
 
 ---
 

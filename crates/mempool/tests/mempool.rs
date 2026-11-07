@@ -156,63 +156,74 @@ fn reaping_respects_its_limits_and_rotates_between_reaps() {
     );
 }
 
+fn held(p: &Pool, net: &TestNetwork, seed: u8, nonce: u64) -> bool {
+    p.id_of(&tx(net, seed, nonce, b""))
+        .and_then(|id| p.state(&id))
+        .is_some()
+}
+
+/// D-110: ready transactions (the contiguous run from the committed nonce)
+/// are never evicted; a ready newcomer evicts the highest waiting nonce of
+/// the sender with the most waiting; a waiting newcomer evicts nothing.
 #[test]
-fn a_full_pool_evicts_the_largest_senders_highest_nonce() {
+fn a_full_pool_evicts_only_transactions_waiting_behind_a_gap() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);
-    let limits = MempoolLimits {
-        max_txs: 4,
-        ..MempoolLimits::DEFAULT
+    let small = |max_txs| {
+        pool(
+            &net,
+            MempoolLimits {
+                max_txs,
+                ..MempoolLimits::DEFAULT
+            },
+        )
     };
-    let mut p = pool(&net, limits);
+    // Full of ready transactions: nothing can be evicted.
+    let mut p = small(3);
     for n in 0..3 {
         p.admit(&tx(&net, 100, n, b""), &zero).unwrap();
     }
-    p.admit(&tx(&net, 101, 0, b""), &zero).unwrap();
-    // Full: client 101's next evicts client 100's highest nonce.
-    p.admit(&tx(&net, 101, 1, b""), &zero).unwrap();
-    assert!(
-        p.id_of(&tx(&net, 100, 2, b""))
-            .and_then(|id| p.state(&id))
-            .is_none()
-    );
-    assert_eq!(p.stats().evicted, 1);
-    // A sender never evicts its own lower nonce for a higher one.
-    let mut own = pool(
-        &net,
-        MempoolLimits {
-            max_txs: 3,
-            ..MempoolLimits::DEFAULT
-        },
-    );
-    own.admit(&tx(&net, 100, 0, b""), &zero).unwrap();
-    own.admit(&tx(&net, 100, 1, b""), &zero).unwrap();
-    own.admit(&tx(&net, 101, 0, b""), &zero).unwrap();
     assert_eq!(
-        own.admit(&tx(&net, 100, 2, b""), &zero),
+        p.admit(&tx(&net, 101, 0, b""), &zero),
         Err(Rejection::PoolFull)
     );
-    own.admit(&tx(&net, 101, 1, b""), &zero).unwrap();
+    assert!((0..3).all(|n| held(&p, &net, 100, n)));
+
+    // Client 100 holds 0 (ready) and 2, 3 (waiting behind 1); client 102
+    // holds 5 (waiting). Client 101's ready 0 evicts 100's highest waiting.
+    let mut p = small(4);
+    for n in [0, 2, 3] {
+        p.admit(&tx(&net, 100, n, b""), &zero).unwrap();
+    }
+    p.admit(&tx(&net, 102, 5, b""), &zero).unwrap();
+    p.admit(&tx(&net, 101, 0, b""), &zero).unwrap();
     assert!(
-        own.id_of(&tx(&net, 100, 1, b""))
-            .and_then(|id| own.state(&id))
-            .is_none(),
-        "another sender's newcomer evicts it"
+        !held(&p, &net, 100, 3),
+        "the highest waiting nonce of the most waiting"
     );
-    // In-flight transactions are never evicted.
-    let mut q = pool(
-        &net,
-        MempoolLimits {
-            max_txs: 2,
-            ..MempoolLimits::DEFAULT
-        },
+    assert!(held(&p, &net, 100, 0) && held(&p, &net, 100, 2) && held(&p, &net, 102, 5));
+    assert_eq!(p.stats().evicted, 1);
+    // A waiting newcomer evicts nothing.
+    assert_eq!(
+        p.admit(&tx(&net, 101, 7, b""), &zero),
+        Err(Rejection::PoolFull)
     );
+    // Filling the gap is ready, and makes 100's 2 ready too.
+    p.admit(&tx(&net, 100, 1, b""), &zero).unwrap();
+    assert!(!held(&p, &net, 102, 5) || !held(&p, &net, 100, 2));
+    assert!(held(&p, &net, 100, 1));
+
+    // A waiting transaction seen in another leader's proposal (in flight)
+    // is not evicted either.
+    let mut q = small(2);
     q.admit(&tx(&net, 100, 0, b""), &zero).unwrap();
-    q.admit(&tx(&net, 100, 1, b""), &zero).unwrap();
-    q.reap(10, 1 << 20, Round::new(1));
+    let waiting = tx(&net, 100, 3, b"");
+    q.admit(&waiting, &zero).unwrap();
+    q.observe_proposal([waiting.as_slice()], Round::new(1));
     assert_eq!(
         q.admit(&tx(&net, 101, 0, b""), &zero),
         Err(Rejection::PoolFull)
     );
+    assert!(held(&q, &net, 100, 3));
 }
 
 #[test]
@@ -282,12 +293,30 @@ proptest! {
         let mut committed: BTreeMap<u8, u64> = BTreeMap::new();
         let mut reaped_at: BTreeMap<(u8, u64), u64> = BTreeMap::new();
         let mut view = 1u64;
+        // Transactions admitted and not known to be gone, as (seed, nonce, bytes).
+        let mut present: Vec<(u8, u64, Vec<u8>)> = Vec::new();
         for op in ops {
+            present.retain(|(_, _, b)| p.id_of(b).and_then(|id| p.state(&id)).is_some());
             match op {
                 Op::Admit { seed, nonce, body } => {
                     let c = *committed.get(&seed).unwrap_or(&0);
                     let nonces = move |_: &AccountId| c;
-                    let _ = p.admit(&tx(&net, seed, nonce, &vec![body; usize::from(body) % 64]), &nonces);
+                    let bytes = tx(&net, seed, nonce, &vec![body; usize::from(body) % 64]);
+                    // D-110: admission never evicts a ready transaction.
+                    let ready_before: Vec<Vec<u8>> = present.iter()
+                        .filter(|(s, n, _)| {
+                            let c = *committed.get(s).unwrap_or(&0);
+                            *n >= c && (c..*n).all(|m| present.iter().any(|(s2, n2, _)| s2 == s && *n2 == m))
+                        })
+                        .map(|(_, _, b)| b.clone())
+                        .collect();
+                    if p.admit(&bytes, &nonces).is_ok_and(|a| a.fresh) {
+                        present.push((seed, nonce, bytes));
+                    }
+                    for b in &ready_before {
+                        let id = p.id_of(b).unwrap();
+                        prop_assert!(p.state(&id).is_some(), "a ready transaction was evicted");
+                    }
                 }
                 Op::Reap { max, bytes } => {
                     let out = p.reap(max, bytes, Round::new(view));

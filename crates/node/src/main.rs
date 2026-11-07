@@ -237,7 +237,10 @@ fn load(args: &[String]) -> Result<(), Failure> {
     let duration: f64 = one(&f, "duration")?
         .parse()
         .map_err(|_| usage("bad --duration"))?;
-    let accounts: usize = optional(&f, "accounts")?.unwrap_or(256);
+    // D-108: enough accounts that each stays well inside the nonce window.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let default_accounts = 256usize.max((rate / 8.0).ceil() as usize);
+    let accounts: usize = optional(&f, "accounts")?.unwrap_or(default_accounts);
     let seed: u64 = optional(&f, "seed")?.unwrap_or(1);
     let batch_ms: u64 = optional(&f, "batch-ms")?.unwrap_or(50);
     if apis.is_empty() || accounts == 0 || rate <= 0.0 || duration <= 0.0 || batch_ms == 0 {
@@ -284,6 +287,60 @@ struct LoadPlan {
     state: u64,
 }
 
+/// How long refused transactions wait before they are sent again (D-108),
+/// doubling up to [`RESEND_MAX`], and how long after the last offer the
+/// generator keeps resending.
+const RESEND_FIRST: std::time::Duration = std::time::Duration::from_millis(200);
+const RESEND_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+const RESEND_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A batch of hex transactions for one endpoint, and how often it was sent.
+type Batch = (usize, Vec<serde_json::Value>, u32);
+type BatchResult = (Batch, std::io::Result<(u16, serde_json::Value)>);
+
+/// One task per endpoint posts its batches in order (D-108), so a node sees
+/// each of its accounts' nonces in sequence.
+fn endpoint_queues(
+    apis: &[std::net::SocketAddr],
+    done: &tokio::sync::mpsc::UnboundedSender<BatchResult>,
+) -> Vec<tokio::sync::mpsc::UnboundedSender<Batch>> {
+    apis.iter()
+        .map(|&api| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Batch>();
+            let done = done.clone();
+            tokio::spawn(async move {
+                while let Some(batch) = rx.recv().await {
+                    let body = serde_json::json!({ "txs": batch.1 });
+                    let result = sagittarius_node::client::request(
+                        api,
+                        "POST",
+                        "/txs",
+                        Some(&body),
+                        std::time::Duration::from_secs(30),
+                    )
+                    .await;
+                    let _ = done.send((batch, result));
+                }
+            });
+            tx
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct LoadCounts {
+    sent: u64,
+    batches: usize,
+    in_flight: usize,
+    admitted: u64,
+    known: u64,
+    rejected: u64,
+    failed: u64,
+    resent: u64,
+    errors: Vec<serde_json::Value>,
+}
+
+#[allow(clippy::too_many_lines)] // one loop: offer, collect, resend
 async fn drive_load(plan: LoadPlan) -> serde_json::Value {
     let LoadPlan {
         context,
@@ -296,83 +353,128 @@ async fn drive_load(plan: LoadPlan) -> serde_json::Value {
     } = plan;
     let accounts = signers.len();
     let mut nonces = vec![0u64; accounts];
-    let mut tasks = tokio::task::JoinSet::new();
+    let (done_tx, mut done) = tokio::sync::mpsc::unbounded_channel::<BatchResult>();
+    let queues = endpoint_queues(&apis, &done_tx);
     let start = tokio::time::Instant::now();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(batch_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (mut sent, mut batches) = (0u64, 0usize);
+    let mut c = LoadCounts::default();
+    // Refused transactions waiting to be sent again, in due order.
+    let mut retries: std::collections::VecDeque<(tokio::time::Instant, Batch)> =
+        std::collections::VecDeque::new();
+    let mut offered_until = None;
+    let post = |batch: Batch, c: &mut LoadCounts| {
+        let endpoint = batch.0;
+        c.batches += 1;
+        c.in_flight += 1;
+        if queues[endpoint].send(batch).is_err() {
+            c.in_flight -= 1;
+            c.failed += 1;
+        }
+    };
     loop {
-        tick.tick().await;
-        let elapsed = start.elapsed().as_secs_f64().min(duration);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let due = (rate * elapsed) as u64;
-        let mut txs = Vec::new();
-        while sent < due {
-            let i = usize::try_from(sent % accounts as u64).unwrap_or(0);
-            let value = mix(&mut state).to_le_bytes().repeat(4);
-            let body = Body::new(vec![Op::Put {
-                key: format!("k{}", nonces[i]).into_bytes(),
-                value,
-            }])
-            .to_canonical_bytes();
-            let tx = Transaction::sign(&signers[i], &context, nonces[i], body);
-            nonces[i] += 1;
-            txs.push(serde_json::Value::String(hex(&tx.to_canonical_bytes())));
-            sent += 1;
+        tokio::select! {
+            _ = tick.tick() => {
+                let now = tokio::time::Instant::now();
+                if offered_until.is_none() {
+                    let elapsed = start.elapsed().as_secs_f64().min(duration);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let due = (rate * elapsed) as u64;
+                    let mut per_endpoint: Vec<Vec<serde_json::Value>> = vec![Vec::new(); apis.len()];
+                    while c.sent < due {
+                        let i = usize::try_from(c.sent % accounts as u64).unwrap_or(0);
+                        let value = mix(&mut state).to_le_bytes().repeat(4);
+                        let body = Body::new(vec![Op::Put {
+                            key: format!("k{}", nonces[i]).into_bytes(),
+                            value,
+                        }])
+                        .to_canonical_bytes();
+                        let tx = Transaction::sign(&signers[i], &context, nonces[i], body);
+                        nonces[i] += 1;
+                        per_endpoint[i % apis.len()]
+                            .push(serde_json::Value::String(hex(&tx.to_canonical_bytes())));
+                        c.sent += 1;
+                    }
+                    for (endpoint, txs) in per_endpoint.into_iter().enumerate() {
+                        if !txs.is_empty() {
+                            post((endpoint, txs, 0), &mut c);
+                        }
+                    }
+                    if elapsed >= duration {
+                        offered_until = Some(now);
+                    }
+                }
+                while retries.front().is_some_and(|(at, _)| *at <= now) {
+                    if let Some((_, batch)) = retries.pop_front() {
+                        c.resent += batch.1.len() as u64;
+                        post(batch, &mut c);
+                    }
+                }
+            }
+            Some(((endpoint, txs, attempt), result)) = done.recv() => {
+                c.in_flight -= 1;
+                match result {
+                    Ok((200, body)) => {
+                        c.admitted += body["admitted"].as_u64().unwrap_or(0);
+                        c.known += body["known"].as_u64().unwrap_or(0);
+                        let again: Vec<serde_json::Value> = body["retry"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()))
+                            .filter_map(|i| txs.get(i).cloned())
+                            .collect();
+                        let resend_open = offered_until.is_none_or(|t| t.elapsed() < RESEND_FOR);
+                        let refused = body["rejected"].as_u64().unwrap_or(0);
+                        let permanent = if resend_open {
+                            refused.saturating_sub(again.len() as u64)
+                        } else {
+                            refused
+                        };
+                        c.rejected += permanent;
+                        if permanent > 0 && c.errors.len() < 5 {
+                            c.errors.extend(body["errors"].as_array().cloned().unwrap_or_default());
+                        }
+                        if resend_open && !again.is_empty() {
+                            let wait = RESEND_FIRST
+                                .saturating_mul(1 << attempt.min(4))
+                                .min(RESEND_MAX);
+                            let at = tokio::time::Instant::now() + wait;
+                            let pos = retries.partition_point(|(t, _)| *t <= at);
+                            retries.insert(pos, (at, (endpoint, again, attempt + 1)));
+                        }
+                    }
+                    other => {
+                        c.failed += 1;
+                        if c.errors.len() < 5 {
+                            c.errors.push(serde_json::Value::String(format!("{other:?}")));
+                        }
+                    }
+                }
+            }
         }
-        if !txs.is_empty() {
-            let api = apis[batches % apis.len()];
-            batches += 1;
-            let body = serde_json::json!({ "txs": txs });
-            tasks.spawn(async move {
-                sagittarius_node::client::request(
-                    api,
-                    "POST",
-                    "/txs",
-                    Some(&body),
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-            });
-        }
-        if elapsed >= duration {
+        if offered_until.is_some() && c.in_flight == 0 && retries.is_empty() {
             break;
         }
     }
-    let seconds = start.elapsed().as_secs_f64();
-    let (mut admitted, mut known, mut rejected, mut failed) = (0u64, 0u64, 0u64, 0u64);
-    let mut errors: Vec<serde_json::Value> = Vec::new();
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok(Ok((200, body))) => {
-                admitted += body["admitted"].as_u64().unwrap_or(0);
-                known += body["known"].as_u64().unwrap_or(0);
-                rejected += body["rejected"].as_u64().unwrap_or(0);
-                if errors.len() < 5 {
-                    errors.extend(body["errors"].as_array().cloned().unwrap_or_default());
-                }
-            }
-            other => {
-                failed += 1;
-                if errors.len() < 5 {
-                    errors.push(serde_json::Value::String(format!("{other:?}")));
-                }
-            }
-        }
-    }
+    let seconds = offered_until.map_or_else(
+        || start.elapsed().as_secs_f64(),
+        |t| t.duration_since(start).as_secs_f64(),
+    );
     #[allow(clippy::cast_precision_loss)]
-    let achieved = sent as f64 / seconds;
+    let achieved = c.sent as f64 / seconds;
     serde_json::json!({
-        "sent": sent,
-        "admitted": admitted,
-        "known": known,
-        "rejected": rejected,
-        "failed_batches": failed,
-        "batches": batches,
+        "sent": c.sent,
+        "admitted": c.admitted,
+        "known": c.known,
+        "rejected": c.rejected,
+        "resent": c.resent,
+        "failed_batches": c.failed,
+        "batches": c.batches,
         "seconds": seconds,
         "offered_rate": rate,
         "achieved_rate": achieved,
-        "errors": errors,
+        "errors": c.errors,
     })
 }
 

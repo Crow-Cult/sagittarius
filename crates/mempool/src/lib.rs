@@ -10,10 +10,14 @@
 //!   its committed nonce that is not already in flight. Reaped transactions,
 //!   and held transactions seen in another leader's proposal, are in flight
 //!   until they commit or [`MempoolLimits::in_flight_views`] views pass.
-//! - Bounds and eviction: total transactions and bytes, and transactions per
-//!   sender. When the pool is full, the highest nonce of the sender holding
-//!   the most is evicted, unless that would drop the newcomer's own sender's
-//!   lower nonce for a higher one, or everything it holds is in flight.
+//! - Bounds and eviction (D-110): total transactions and bytes, and
+//!   transactions per sender. A sender's *ready* transactions are the
+//!   contiguous run from its committed nonce; the rest wait behind a gap.
+//!   Ready transactions are never evicted, so an admitted transaction that
+//!   could be proposed is not lost to overload. When the pool is full, a
+//!   newcomer that would be ready evicts the highest waiting nonce of the
+//!   sender with the most waiting (not in flight); a newcomer that would
+//!   wait behind a gap evicts nothing and is refused.
 //! - Commit: [`Mempool::committed`] advances senders' nonces and drops what
 //!   they make stale.
 //!
@@ -25,6 +29,7 @@ use std::fmt;
 
 use sagittarius_types::{
     AccountId, Hasher, ProtocolContext, ProtocolLimits, Round, Transaction, TxId, Verifier,
+    account_id,
 };
 
 /// Local bounds; not consensus data.
@@ -138,6 +143,29 @@ struct Lane {
     /// Committed next nonce, as last known.
     next: u64,
     txs: BTreeMap<u64, Entry>,
+}
+
+impl Lane {
+    /// Length of the contiguous run of held nonces from `next`.
+    fn ready_len(&self, next: u64) -> u64 {
+        (next..)
+            .zip(self.txs.range(next..))
+            .take_while(|(expected, (nonce, _))| *expected == **nonce)
+            .count() as u64
+    }
+
+    /// Transactions behind a gap that are not in flight: how many, and the
+    /// highest nonce among them.
+    fn waiting(&self) -> Option<(usize, u64)> {
+        let first_gap = self.next + self.ready_len(self.next);
+        let mut waiting = self
+            .txs
+            .range(first_gap..)
+            .filter(|(_, e)| e.in_flight.is_none())
+            .map(|(n, _)| *n);
+        let highest = waiting.next_back()?;
+        Some((waiting.count() + 1, highest))
+    }
 }
 
 /// Counters for operators and tests.
@@ -263,13 +291,10 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
             });
         }
         let nonce = tx.nonce;
-        let verified = tx
-            .verify(&self.context, &self.protocol, &self.hasher, &self.verifier)
-            .map_err(|e| match e {
-                sagittarius_types::TransactionError::TooLarge { .. } => Rejection::Malformed,
-                sagittarius_types::TransactionError::Signature(_) => Rejection::BadSignature,
-            })?;
-        let account = verified.account();
+        // Every refusal that needs no signature comes first (D-110): under
+        // overload most refusals are for the window or a full pool, and a
+        // signature check per refusal would cost the capacity it protects.
+        let account = account_id(&self.hasher, &tx.sender);
         let committed = nonces.next_nonce(&account);
         let next = self
             .lanes
@@ -288,7 +313,16 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         if held.is_some_and(|l| l.txs.len() >= self.limits.per_sender) {
             return Err(Rejection::SenderFull);
         }
-        self.make_room(account, nonce, bytes.len())?;
+        let ready = held.map_or(nonce == next, |l| nonce == next + l.ready_len(next));
+        if !self.has_room(ready, bytes.len()) {
+            return Err(Rejection::PoolFull);
+        }
+        tx.verify(&self.context, &self.protocol, &self.hasher, &self.verifier)
+            .map_err(|e| match e {
+                sagittarius_types::TransactionError::TooLarge { .. } => Rejection::Malformed,
+                sagittarius_types::TransactionError::Signature(_) => Rejection::BadSignature,
+            })?;
+        self.make_room(ready, bytes.len())?;
         let lane = self.lanes.entry(account).or_default();
         lane.next = next;
         lane.txs.insert(
@@ -309,25 +343,53 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         })
     }
 
-    /// Evicts until a transaction of `size` bytes fits, or refuses.
-    fn make_room(&mut self, account: AccountId, nonce: u64, size: usize) -> Result<(), Rejection> {
+    /// Whether a transaction of `size` bytes fits, possibly by evicting
+    /// waiting transactions (only for a `ready` newcomer).
+    fn has_room(&self, ready: bool, size: usize) -> bool {
+        let fits = |txs: usize, bytes: usize| {
+            txs < self.limits.max_txs && bytes + size <= self.limits.max_bytes
+        };
+        if fits(self.ids.len(), self.bytes) {
+            return true;
+        }
+        if !ready {
+            return false;
+        }
+        // Evicting every waiting transaction not in flight is the most room
+        // eviction can make.
+        let (count, bytes) = self
+            .lanes
+            .values()
+            .flat_map(|l| {
+                let first_gap = l.next + l.ready_len(l.next);
+                l.txs
+                    .range(first_gap..)
+                    .filter(|(_, e)| e.in_flight.is_none())
+            })
+            .fold((0, 0), |(c, b), (_, e)| (c + 1, b + e.bytes.len()));
+        fits(self.ids.len() - count, self.bytes - bytes)
+    }
+
+    /// Evicts waiting transactions until one of `size` bytes fits, or
+    /// refuses (D-110). Only a newcomer that would be `ready` evicts.
+    fn make_room(&mut self, ready: bool, size: usize) -> Result<(), Rejection> {
         while self.ids.len() + 1 > self.limits.max_txs || self.bytes + size > self.limits.max_bytes
         {
-            // The sender holding the most; ties go to the larger account ID.
+            if !ready {
+                return Err(Rejection::PoolFull);
+            }
+            // The sender with the most waiting transactions; ties go to the
+            // larger account ID.
             let victim = self
                 .lanes
                 .iter()
-                .max_by_key(|(a, l)| (l.txs.len(), **a))
-                .map(|(a, _)| *a)
-                .ok_or(Rejection::PoolFull)?;
-            let lane = &self.lanes[&victim];
-            let Some((&highest, _)) = lane.txs.iter().rev().find(|(_, e)| e.in_flight.is_none())
-            else {
+                .map(|(a, l)| (l.waiting(), *a))
+                .filter(|(waiting, _)| waiting.is_some())
+                .max_by_key(|(waiting, a)| (waiting.map_or(0, |(count, _)| count), *a))
+                .and_then(|(waiting, a)| waiting.map(|(_, highest)| (a, highest)));
+            let Some((victim, highest)) = victim else {
                 return Err(Rejection::PoolFull);
             };
-            if victim == account && highest < nonce {
-                return Err(Rejection::PoolFull);
-            }
             self.remove(&victim, highest);
             self.stats.evicted += 1;
         }

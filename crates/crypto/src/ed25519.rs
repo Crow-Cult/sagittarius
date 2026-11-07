@@ -71,7 +71,7 @@ pub fn validate_public_key(key: &PublicKeyBytes) -> Result<(), KeyError> {
     parse_key(key).map(|_| ())
 }
 
-fn parse_key(key: &PublicKeyBytes) -> Result<VerifyingKey, KeyError> {
+pub(crate) fn parse_key(key: &PublicKeyBytes) -> Result<VerifyingKey, KeyError> {
     let vk = VerifyingKey::from_bytes(key.as_bytes()).map_err(|_| KeyError::Malformed)?;
     if vk.is_weak() {
         return Err(KeyError::Weak);
