@@ -98,7 +98,7 @@ fn clients_drive_every_receipt_kind_and_roots_agree() {
             node.receipts
         );
     }
-    assert!(node.executor.state().len() > 10);
+    assert!(node.executor.key_value().unwrap().len() > 10);
     // The reducer learns each execution result one runtime step later.
     let applied = node.state().unwrap().last_applied().unwrap();
     let height = usize::try_from(applied.height.get()).unwrap();

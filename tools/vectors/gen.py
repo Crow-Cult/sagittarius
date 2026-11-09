@@ -41,6 +41,7 @@ CONTEXTS = {
     "state-root": "sagittarius 2026-11-04 v0 state-root",
     "network-identity": "sagittarius 2026-11-04 v0 network-identity",
     "state-element": "sagittarius 2026-11-04 v0 state-element",
+    "state-signature": "sagittarius 2026-11-07 v0 state-signature",
 }
 
 
@@ -346,6 +347,22 @@ def build():
     header += u32(crc32c(header))
     frame = header + record
     emit("store_journal_frame", frame + u32(crc32c(frame)))
+
+    # State certificates (D-127 to D-129): every validator signs the toy
+    # state root above as if height 10 were block 1; commitment 1 (LtHash16).
+    claim = u64(10) + block1_id + u8(1) + state_root
+    state_statement = context + u64(0) + claim
+    state_signatures = [sign(v["sk"], "state-signature", state_statement) for v in validators]
+    state_vote = u64(0) + claim + validators[0]["id"] + state_signatures[0]
+    state_cert = u64(0) + claim + all_signers + b"\x00" + b"".join(state_signatures)
+    emit("state_statement", state_statement)
+    emit("state_digest", h("state-signature", state_statement))
+    emit("state_vote", state_vote)
+    emit("state_certificate", state_cert)
+    # D-130: checkpoint sync messages (tags 8 to 10).
+    emit("msg_state_vote", u8(8) + state_vote)
+    emit("msg_snapshot_request", u8(9) + u64(4) + u64(1000))
+    emit("msg_snapshot_response_none", u8(10) + u64(4) + b"\x00")
     return out
 
 
@@ -458,6 +475,36 @@ def build_orderbook():
         + [u8(4) + x for x in orders]
     )
     emit("ob_scenario_accumulator", lthash16(elements))
+
+    # D-123: the same exchange as a protocol version 1 genesis (no faucet),
+    # over the version 0 vectors' validators (seeds 1..4, powers 1..4).
+    exchange = (
+        sequence([u32(btc) + byte_string(b"BTC") + u8(8), u32(usdc) + byte_string(b"USDC") + u8(6)])
+        + sequence(
+            [u32(0) + u32(btc) + u32(usdc) + u64(10_000) + u64(1) + u64(1) + u16(10) + u16(20)]
+        )
+        + sequence([a + u32(btc) + u64(1_000_000), b + u32(usdc) + u64(100_000_000)])
+        + fees
+        + option(None)
+    )
+    emit("ob_exchange_genesis", exchange)
+    validators = []
+    for seed in range(1, 5):
+        _, pk = keypair(seed)
+        validators.append(h("validator-id", pk) + pk + u64(seed))
+    validators.sort(key=lambda v: v[:32])
+    config = (
+        u16(1)
+        + sequence(validators)
+        + u64(250) + u64(1000) + u64(30000)
+        + u32(65536) + u32(10000) + u32(4194304) + u32(64)
+        + u8(1)
+        + exchange
+    )
+    emit("ob_genesis_config_v1", config)
+    emit("ob_chain_id_v1", h("protocol-config", config))
+    # D-124: B's transaction receipt in the scenario block.
+    emit("ob_receipt_applied", u8(0) + results_b)
     return out
 
 

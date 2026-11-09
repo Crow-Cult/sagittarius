@@ -56,6 +56,8 @@ pub struct Cluster {
     pub dirs: Vec<TempDir>,
     /// D-100 checkpoint interval given to every node.
     pub checkpoint_every: u64,
+    /// D-130 checkpoint sync threshold given to every node.
+    pub snapshot_sync_gap: u64,
 }
 
 impl Cluster {
@@ -64,7 +66,21 @@ impl Cluster {
     }
 
     pub fn with_limits(n: usize, tag: &str, limits: ProtocolLimits) -> Self {
-        let net = TestNetwork::with_params(&vec![1; n], FAST, limits);
+        Self::with_network(TestNetwork::with_params(&vec![1; n], FAST, limits), n, tag)
+    }
+
+    /// `n` validators running the exchange of `genesis` (D-123).
+    pub fn exchange(n: usize, tag: &str, genesis: sagittarius_orderbook::ExchangeGenesis) -> Self {
+        let net = TestNetwork::with_application(
+            &vec![1; n],
+            FAST,
+            ProtocolLimits::DEFAULT,
+            sagittarius_config::Application::Exchange(genesis),
+        );
+        Self::with_network(net, n, tag)
+    }
+
+    fn with_network(net: TestNetwork, n: usize, tag: &str) -> Self {
         let addrs = (0..n).map(|i| (net.id(i), any_port())).collect();
         let keys = (0..n).map(|_| NoiseKeys::generate().unwrap()).collect();
         let dirs = (0..n).map(|i| TempDir::new(&format!("{tag}{i}"))).collect();
@@ -74,6 +90,7 @@ impl Cluster {
             keys,
             dirs,
             checkpoint_every: sagittarius_node::runtime::CHECKPOINT_EVERY,
+            snapshot_sync_gap: sagittarius_node::runtime::CHECKPOINT_EVERY,
         }
     }
 
@@ -88,6 +105,7 @@ impl Cluster {
         spec.peers = self.addrs.clone();
         spec.backoff = (Duration::from_millis(10), Duration::from_millis(200));
         spec.checkpoint_every = self.checkpoint_every;
+        spec.snapshot_sync_gap = self.snapshot_sync_gap;
         spec
     }
 
@@ -105,6 +123,79 @@ impl Cluster {
             }
         }
         panic!("node {i}: {last:?}");
+    }
+
+    /// Node `i`'s executor after replaying its finalized blocks up to
+    /// `height` from its store.
+    pub fn replay(
+        &self,
+        i: usize,
+        height: u64,
+    ) -> sagittarius_config::AppExecutor<
+        sagittarius_crypto::Blake3Hasher,
+        sagittarius_crypto::Ed25519Verifier,
+    > {
+        use sagittarius_types::Executor;
+        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        let mut exec = sagittarius_config::AppExecutor::new(
+            self.net.genesis(),
+            sagittarius_crypto::Blake3Hasher,
+            sagittarius_crypto::Ed25519Verifier,
+        );
+        for block in store
+            .finalized_range(Height::new(1), Height::new(height))
+            .unwrap()
+            .unwrap()
+        {
+            exec.apply_committed(&block).unwrap();
+        }
+        exec
+    }
+
+    /// Node `i`'s finalized tip height.
+    pub fn finalized_tip(&self, i: usize) -> u64 {
+        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        store.finalized_tip().unwrap().0.get()
+    }
+
+    /// The finalized block at `height` in node `i`'s store.
+    pub fn finalized_at(&self, i: usize, height: u64) -> Option<BlockId> {
+        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        store.finalized_at(Height::new(height)).unwrap()
+    }
+
+    /// Like [`Cluster::replay`], starting from node `i`'s newest stored
+    /// executor snapshot.
+    pub fn replay_from_checkpoint(
+        &self,
+        i: usize,
+        height: u64,
+    ) -> sagittarius_config::AppExecutor<
+        sagittarius_crypto::Blake3Hasher,
+        sagittarius_crypto::Ed25519Verifier,
+    > {
+        use sagittarius_types::Executor;
+        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        let mut exec = sagittarius_config::AppExecutor::new(
+            self.net.genesis(),
+            sagittarius_crypto::Blake3Hasher,
+            sagittarius_crypto::Ed25519Verifier,
+        );
+        let (at, bytes) = store.snapshots().unwrap().into_iter().next().unwrap();
+        exec.restore(&sagittarius_types::ExecutorSnapshot::from_bytes(&bytes).unwrap())
+            .unwrap();
+        for block in store
+            .finalized_range(at, Height::new(height))
+            .unwrap()
+            .unwrap()
+        {
+            exec.apply_committed(&block).unwrap();
+        }
+        exec
     }
 
     /// The finalized block IDs in node `i`'s store, from height 1.

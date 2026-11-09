@@ -87,6 +87,105 @@ fn keygen_genesis_and_tx_compose() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// D-123, D-125: an exchange genesis funds keys and load accounts, and
+/// `tx` writes order bodies on it (and only on it).
+#[test]
+fn an_exchange_genesis_and_order_transactions() {
+    let d = tmp("exchange");
+    let mut specs = Vec::new();
+    for i in 0..4 {
+        let out = json(&node(&["keygen", "--out", s(&d.join(format!("v{i}")))]));
+        specs.push(format!(
+            "{}:1",
+            out["consensus_public_key"].as_str().unwrap()
+        ));
+    }
+    let client = json(&node(&["keygen", "--out", s(&d.join("client"))]));
+    let client_key = client["consensus_public_key"].as_str().unwrap().to_owned();
+    let genesis = d.join("genesis.hex");
+    let mut args = vec!["genesis", "--out", s(&genesis), "--app", "exchange"];
+    for spec in &specs {
+        args.extend(["--validator", spec.as_str()]);
+    }
+    args.extend([
+        "--fund-key",
+        &client_key,
+        "--fund",
+        "7:3",
+        "--faucet",
+        &client_key,
+    ]);
+    let g = json(&node(&args));
+    assert_eq!(g["protocol_version"], 1);
+    assert_eq!(g["application"], "exchange");
+    let loaded = sagittarius_node::config::load_genesis(&genesis).unwrap();
+    let sagittarius_config::Application::Exchange(exchange) = loaded.application() else {
+        panic!("an exchange genesis");
+    };
+    assert_eq!(exchange.balances.len(), 4 * 2, "four accounts, two assets");
+    assert!(exchange.faucet.is_some());
+
+    let key = d.join("client/consensus.key");
+    let account = "ab".repeat(32);
+    let t = json(&node(&[
+        "tx",
+        "--genesis",
+        s(&genesis),
+        "--key",
+        s(&key),
+        "--nonce",
+        "0",
+        "--place",
+        "0:bid:6500000:2:gtc",
+        "--cancel",
+        "0:1:2:3",
+        "--transfer",
+        &format!("1:{account}:5"),
+        "--mint",
+        &format!("0:{account}:1"),
+    ]));
+    let bytes = sagittarius_node::api::unhex(t["tx"].as_str().unwrap()).unwrap();
+    let tx = sagittarius_types::Transaction::decode_entry(&bytes, loaded.limits()).unwrap();
+    let body = sagittarius_orderbook::Body::decode(&tx.body).unwrap();
+    assert_eq!(body.actions.len(), 4);
+    assert!(matches!(
+        body.actions[0],
+        sagittarius_orderbook::Action::Place {
+            price: 6_500_000,
+            size: 2,
+            side: sagittarius_orderbook::Side::Bid,
+            tif: sagittarius_orderbook::Tif::Gtc,
+            ..
+        }
+    ));
+    let base = [
+        "tx",
+        "--genesis",
+        s(&genesis),
+        "--key",
+        s(&key),
+        "--nonce",
+        "1",
+    ];
+    for extra in [
+        &["--put", "a=1"][..],
+        &["--place", "0:up:1:1:gtc"],
+        &["--cancel", "0:1"],
+    ] {
+        let out = node(&[&base[..], extra].concat());
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+    }
+    let kv_path = d.join("kv.hex");
+    let mut kv = vec!["genesis", "--out", s(&kv_path), "--fund", "1:1"];
+    kv.extend(["--validator", specs[0].as_str()]);
+    assert_eq!(
+        node(&kv).status.code(),
+        Some(2),
+        "funding needs the exchange"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn bad_usage_exits_with_two() {
     for args in [

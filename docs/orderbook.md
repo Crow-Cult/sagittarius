@@ -191,25 +191,53 @@ ordered maps. The LtHash16 accumulator (D-99) covers one element per item:
 0x04 ‖ market u32 ‖ OrderId ‖ owner [32] ‖ side u8 ‖ price u64 ‖ remaining u64
 ```
 
-The root stays local and uncertified until E5.4 decides between executing before
-the vote and a lagged, indexed root. The snapshot (D-100) gains version 2:
+Validators certify the root every ten heights with state certificates
+(D-127 to D-129, see `protocol.md`): a quorum of stake signs `height ‖ block_id
+‖ commitment ‖ root`, so a whole snapshot can be checked against it. The
+multiset root proves the whole state, not one balance; single-entry proofs
+need a Merkle commitment (commitment version 2). The snapshot (D-100) gains version 2:
 nonces, balances, supplies and orders, each `u32`-counted in key order; markets
 and assets come from genesis.
 
-## Application genesis
+## Application genesis (D-123)
 
-`GenesisConfig` (protocol) gains a trailing application section in a new
-protocol version, so the chain ID covers it:
+A protocol version 1 genesis config ends with an application section, so the
+chain ID covers it; version 0 has none and runs the toy key-value executor,
+so the existing simulator scenarios and vectors stay valid.
 
 ```text
-AppGenesis = 0x01 (spot exchange)
-           ‖ Vec<asset> ‖ Vec<market>                  (IDs strictly ascending)
-           ‖ Vec<account [32] ‖ asset u32 ‖ amount u64> (strictly ascending)
-           ‖ fee_account [32] ‖ faucet Option<public key [32]>
+GenesisConfig v1 = (version 0 fields) ‖ application
+application      = 0x00 (key-value) | 0x01 ‖ ExchangeGenesis
+ExchangeGenesis  = Vec<asset> ‖ Vec<market>                   (IDs strictly ascending)
+                 ‖ Vec<account [32] ‖ asset u32 ‖ amount u64>  (strictly ascending, positive)
+                 ‖ fee_account [32] ‖ faucet Option<public key [32]>
 ```
 
-Version 0 genesis keeps the toy key-value executor, so the existing simulator
-scenarios and vectors stay valid.
+The faucet account is `account_id(faucet key)`; the book limits are the D-118
+constants. The devnet preset (`genesis --app exchange`, D-125) lists BTC (8
+decimals) and USDC (6) and one market (lot 10,000, tick value 1, minimum 1
+lot, maker 10 and taker 20 basis points), funds each `--fund` account with
+both assets, and sends fees to a fixed account no key controls.
+
+## Executor (E5.3, D-124)
+
+Each payload entry is admitted in block order exactly as D-61 says (decode,
+signature, nonce, body); admitted transactions then run together in the
+D-112 phases, with `tx_index` the entry's position in the payload. One
+receipt per entry:
+
+```text
+Receipt    = 0x00 Applied ‖ Vec<ActionResult>
+           | 0x01 StaleNonce ‖ expected u64 ‖ got u64
+           | 0x02 GappedNonce ‖ expected u64 ‖ got u64
+           | 0x03 BadSignature | 0x04 Malformed
+state_root = BLAKE3(StateRoot domain, height u64 ‖ block_id [32] ‖ accumulator)
+```
+
+The commit cursor, replay and checkpoints behave as the toy executor's
+(D-100); a snapshot is restored only if its root recomputes. `GET /tx/{id}`
+decodes the receipt to JSON: the per-action results, order IDs, fills, fees
+and rejection reasons.
 
 ## Invariants (E5.2)
 

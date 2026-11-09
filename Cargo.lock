@@ -829,6 +829,8 @@ name = "sagittarius-config"
 version = "0.1.0"
 dependencies = [
  "sagittarius-crypto",
+ "sagittarius-execution",
+ "sagittarius-orderbook",
  "sagittarius-types",
 ]
 
@@ -898,6 +900,7 @@ dependencies = [
  "sagittarius-execution",
  "sagittarius-mempool",
  "sagittarius-network",
+ "sagittarius-orderbook",
  "sagittarius-pacemaker",
  "sagittarius-safety",
  "sagittarius-storage",
@@ -916,8 +919,10 @@ name = "sagittarius-orderbook"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "sagittarius-config",
  "sagittarius-crypto",
  "sagittarius-execution",
+ "sagittarius-testkit",
  "sagittarius-types",
 ]
 
@@ -947,9 +952,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "proptest",
+ "sagittarius-config",
  "sagittarius-consensus",
  "sagittarius-crypto",
  "sagittarius-execution",
+ "sagittarius-orderbook",
  "sagittarius-pacemaker",
  "sagittarius-safety",
  "sagittarius-testkit",

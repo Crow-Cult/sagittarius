@@ -1,4 +1,4 @@
-use sagittarius_config::{GenesisConfig, ValidatedGenesis};
+use sagittarius_config::{Application, GenesisConfig, ValidatedGenesis};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
 use sagittarius_types::{
     Block, BlockHeader, BlockId, BlockValidator, CertVerifier, CertificateProof, CommitProof,
@@ -38,6 +38,21 @@ impl TestNetwork {
     ///
     /// Panics if the resulting genesis is invalid.
     pub fn with_params(powers: &[u64], timing: Timing, limits: ProtocolLimits) -> Self {
+        Self::with_application(powers, timing, limits, Application::KeyValue)
+    }
+
+    /// Like [`TestNetwork::with_params`], running `application` (D-123):
+    /// the exchange makes it a protocol version 1 genesis.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting genesis is invalid.
+    pub fn with_application(
+        powers: &[u64],
+        timing: Timing,
+        limits: ProtocolLimits,
+        application: Application,
+    ) -> Self {
         let seeds: Vec<u8> = (1..=powers.len())
             .map(|i| u8::try_from(i).expect("at most 255 test validators"))
             .collect();
@@ -48,8 +63,12 @@ impl TestNetwork {
                 b.validator(signer(seed).public_key(), power)
             })
             .timing(timing)
-            .limits(limits)
-            .build();
+            .limits(limits);
+        let config = match application {
+            Application::KeyValue => config,
+            Application::Exchange(exchange) => config.exchange(exchange),
+        }
+        .build();
         let genesis = config.validate().expect("test genesis is valid");
         let key_seeds: Vec<u8> = genesis
             .validator_set()

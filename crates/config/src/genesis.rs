@@ -3,6 +3,9 @@ use std::fmt;
 use sagittarius_crypto::{
     Blake3Hasher, Blake3IdScheme, KeyError, digest, leader, validate_public_key, validator_set_hash,
 };
+use sagittarius_orderbook::{
+    ExchangeGenesis, GENESIS_MAX_BYTES, GenesisError as ExchangeGenesisError,
+};
 use sagittarius_types::{
     BlockId, BlockValidator, CertVerifier, ChainId, Decode, DecodeError, DecodeLimits, Digest,
     Domain, Encode, EpochNumber, LimitsError, MAX_VALIDATORS, PROTOCOL_VERSION, ProtocolContext,
@@ -11,7 +14,23 @@ use sagittarius_types::{
     genesis_id,
 };
 
-/// `protocol_version ‖ validators ‖ timing ‖ limits`; see `docs/protocol.md`.
+/// The highest protocol version this implementation accepts; version 1
+/// adds the application section (D-123).
+pub const MAX_PROTOCOL_VERSION: u16 = 1;
+
+/// What the chain executes (D-123). Encoded only from protocol version 1:
+/// `0x00` key-value, `0x01 ‖ ExchangeGenesis`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Application {
+    /// The toy key-value executor (D-52); the only one in version 0.
+    #[default]
+    KeyValue,
+    /// The spot exchange (M5).
+    Exchange(ExchangeGenesis),
+}
+
+/// `protocol_version ‖ validators ‖ timing ‖ limits`, then from version 1
+/// `‖ application`; see `docs/protocol.md`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisConfig {
     pub protocol_version: u16,
@@ -19,6 +38,7 @@ pub struct GenesisConfig {
     pub validators: Vec<ValidatorEntry>,
     pub timing: Timing,
     pub limits: ProtocolLimits,
+    pub application: Application,
 }
 
 impl GenesisConfig {
@@ -30,9 +50,10 @@ impl GenesisConfig {
         self.to_canonical_bytes()
     }
 
+    /// The validator list is limited to [`MAX_VALIDATORS`]; the application
+    /// section's sequences only by the input itself.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let max_validators = u32::try_from(MAX_VALIDATORS).unwrap_or(u32::MAX);
-        decode_exact(bytes, DecodeLimits::new(0, max_validators))
+        decode_exact(bytes, DecodeLimits::new(GENESIS_MAX_BYTES, u32::MAX))
     }
 
     /// `BLAKE3(ProtocolConfig domain, canonical bytes)`, computed whether or
@@ -42,8 +63,19 @@ impl GenesisConfig {
     }
 
     pub fn validate(&self) -> Result<ValidatedGenesis, GenesisError> {
-        if self.protocol_version != PROTOCOL_VERSION {
+        if self.protocol_version > MAX_PROTOCOL_VERSION {
             return Err(GenesisError::UnsupportedVersion(self.protocol_version));
+        }
+        match &self.application {
+            Application::KeyValue => {}
+            Application::Exchange(_) if self.protocol_version == PROTOCOL_VERSION => {
+                return Err(GenesisError::ApplicationNeedsVersion1);
+            }
+            Application::Exchange(exchange) => {
+                exchange
+                    .exchange(&Blake3Hasher)
+                    .map_err(GenesisError::Exchange)?;
+            }
         }
         for (index, entry) in self.validators.iter().enumerate() {
             validate_public_key(&entry.public_key)
@@ -67,21 +99,58 @@ impl GenesisConfig {
 }
 
 impl Encode for GenesisConfig {
+    /// A version 0 config has no application section, so an exchange in it
+    /// is not encoded; [`GenesisConfig::validate`] refuses that config.
     fn encode(&self, out: &mut Vec<u8>) {
         self.protocol_version.encode(out);
         self.validators.encode(out);
         self.timing.encode(out);
         self.limits.encode(out);
+        if self.protocol_version > PROTOCOL_VERSION {
+            match &self.application {
+                Application::KeyValue => out.push(0),
+                Application::Exchange(exchange) => {
+                    out.push(1);
+                    exchange.encode(out);
+                }
+            }
+        }
     }
 }
 
 impl Decode for GenesisConfig {
     fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let protocol_version = u16::decode(reader)?;
+        let count = u32::decode(reader)?;
+        let max = u32::try_from(MAX_VALIDATORS).unwrap_or(u32::MAX);
+        if count > max {
+            return Err(DecodeError::LengthLimit { len: count, max });
+        }
+        let validators = (0..count)
+            .map(|_| ValidatorEntry::decode(reader))
+            .collect::<Result<_, _>>()?;
+        let timing = Timing::decode(reader)?;
+        let limits = ProtocolLimits::decode(reader)?;
+        let application = if protocol_version > PROTOCOL_VERSION {
+            match u8::decode(reader)? {
+                0 => Application::KeyValue,
+                1 => Application::Exchange(ExchangeGenesis::decode(reader)?),
+                tag => {
+                    return Err(DecodeError::InvalidTag {
+                        type_name: "Application",
+                        tag,
+                    });
+                }
+            }
+        } else {
+            Application::KeyValue
+        };
         Ok(Self {
-            protocol_version: u16::decode(reader)?,
-            validators: Vec::decode(reader)?,
-            timing: Timing::decode(reader)?,
-            limits: ProtocolLimits::decode(reader)?,
+            protocol_version,
+            validators,
+            timing,
+            limits,
+            application,
         })
     }
 }
@@ -92,6 +161,7 @@ pub struct GenesisBuilder {
     validators: Vec<ValidatorEntry>,
     timing: Timing,
     limits: ProtocolLimits,
+    application: Application,
 }
 
 impl GenesisBuilder {
@@ -117,13 +187,26 @@ impl GenesisBuilder {
         self
     }
 
+    /// Runs the spot exchange: protocol version 1 (D-123).
+    #[must_use]
+    pub fn exchange(mut self, genesis: ExchangeGenesis) -> Self {
+        self.application = Application::Exchange(genesis);
+        self
+    }
+
+    /// Version 0 for the key-value application, version 1 for the exchange.
     pub fn build(mut self) -> GenesisConfig {
         self.validators.sort_by_key(|entry| entry.id);
+        let protocol_version = match self.application {
+            Application::KeyValue => PROTOCOL_VERSION,
+            Application::Exchange(_) => MAX_PROTOCOL_VERSION,
+        };
         GenesisConfig {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version,
             validators: self.validators,
             timing: self.timing,
             limits: self.limits,
+            application: self.application,
         }
     }
 }
@@ -131,10 +214,16 @@ impl GenesisBuilder {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenesisError {
     UnsupportedVersion(u16),
-    InvalidKey { index: usize, error: KeyError },
+    InvalidKey {
+        index: usize,
+        error: KeyError,
+    },
     ValidatorSet(ValidatorSetError),
     Timing(TimingError),
     Limits(LimitsError),
+    /// Only a version 1 genesis carries an application section.
+    ApplicationNeedsVersion1,
+    Exchange(ExchangeGenesisError),
 }
 
 impl fmt::Display for GenesisError {
@@ -145,6 +234,10 @@ impl fmt::Display for GenesisError {
             Self::ValidatorSet(e) => write!(f, "validator set: {e}"),
             Self::Timing(e) => write!(f, "timing: {e}"),
             Self::Limits(e) => write!(f, "limits: {e}"),
+            Self::ApplicationNeedsVersion1 => {
+                write!(f, "an application section needs protocol version 1")
+            }
+            Self::Exchange(e) => write!(f, "{e}"),
         }
     }
 }
@@ -192,6 +285,10 @@ impl ValidatedGenesis {
 
     pub fn limits(&self) -> &ProtocolLimits {
         &self.config.limits
+    }
+
+    pub fn application(&self) -> &Application {
+        &self.config.application
     }
 
     pub fn leader(&self, view: Round) -> &Validator {
@@ -292,8 +389,8 @@ mod tests {
     #[test]
     fn rejects_each_class_of_invalid_genesis() {
         let mut version = config();
-        version.protocol_version = 1;
-        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(1)));
+        version.protocol_version = 2;
+        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(2)));
 
         let mut identity = [0u8; 32];
         identity[0] = 1;
@@ -354,6 +451,99 @@ mod tests {
                 field: "max_sync_blocks"
             }))
         );
+    }
+
+    fn exchange() -> ExchangeGenesis {
+        use sagittarius_orderbook::{Asset, AssetId, GenesisBalance, Market, MarketId};
+        let account = |n: u8| sagittarius_types::AccountId::new(Digest::new([n; 32]));
+        ExchangeGenesis {
+            assets: vec![
+                Asset {
+                    id: AssetId(0),
+                    symbol: b"BTC".to_vec(),
+                    decimals: 8,
+                },
+                Asset {
+                    id: AssetId(1),
+                    symbol: b"USDC".to_vec(),
+                    decimals: 6,
+                },
+            ],
+            markets: vec![Market {
+                id: MarketId(0),
+                base: AssetId(0),
+                quote: AssetId(1),
+                lot_size: 10_000,
+                tick_value: 1,
+                min_lots: 1,
+                maker_fee_bps: 10,
+                taker_fee_bps: 20,
+            }],
+            balances: vec![GenesisBalance {
+                account: account(1),
+                asset: AssetId(1),
+                amount: 5,
+            }],
+            fee_account: account(9),
+            faucet: Some(key(7)),
+        }
+    }
+
+    fn exchange_config() -> GenesisConfig {
+        (1..=4)
+            .fold(GenesisConfig::builder(), |b, i| {
+                b.validator(key(i), u64::from(i))
+            })
+            .exchange(exchange())
+            .build()
+    }
+
+    #[test]
+    fn an_exchange_genesis_is_version_1_and_round_trips() {
+        let cfg = exchange_config();
+        assert_eq!(cfg.protocol_version, 1);
+        let genesis = cfg.validate().unwrap();
+        assert_eq!(genesis.context().protocol_version(), 1);
+        assert_eq!(genesis.application(), &Application::Exchange(exchange()));
+        let bytes = cfg.to_bytes();
+        assert_eq!(GenesisConfig::from_bytes(&bytes), Ok(cfg.clone()));
+        assert_ne!(cfg.chain_id(), config().chain_id());
+        // The application is part of the chain.
+        let mut other = cfg.clone();
+        if let Application::Exchange(e) = &mut other.application {
+            e.balances[0].amount += 1;
+        }
+        assert_ne!(other.chain_id(), cfg.chain_id());
+        // Version 1 also carries the key-value application, tagged 0.
+        let mut kv = config();
+        kv.protocol_version = 1;
+        let bytes = kv.to_bytes();
+        assert_eq!(bytes.last(), Some(&0));
+        assert_eq!(GenesisConfig::from_bytes(&bytes), Ok(kv.clone()));
+        assert!(kv.validate().is_ok());
+        let mut bad_tag = bytes;
+        *bad_tag.last_mut().unwrap() = 2;
+        assert!(GenesisConfig::from_bytes(&bad_tag).is_err());
+    }
+
+    #[test]
+    fn an_exchange_needs_version_1_and_a_valid_exchange() {
+        let mut v0 = exchange_config();
+        v0.protocol_version = 0;
+        assert_eq!(v0.validate(), Err(GenesisError::ApplicationNeedsVersion1));
+        let mut bad = exchange_config();
+        if let Application::Exchange(e) = &mut bad.application {
+            e.markets[0].quote = sagittarius_orderbook::AssetId(0);
+        }
+        assert!(matches!(bad.validate(), Err(GenesisError::Exchange(_))));
+        let mut unordered = exchange_config();
+        if let Application::Exchange(e) = &mut unordered.application {
+            e.balances.push(e.balances[0]);
+        }
+        assert!(matches!(
+            unordered.validate(),
+            Err(GenesisError::Exchange(_))
+        ));
     }
 
     #[test]

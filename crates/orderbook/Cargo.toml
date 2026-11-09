@@ -14,6 +14,9 @@ sagittarius-execution.workspace = true
 
 [dev-dependencies]
 sagittarius-crypto.workspace = true
+# The executor tests build signed blocks over a test network (a dev-only cycle).
+sagittarius-testkit.workspace = true
+sagittarius-config.workspace = true
 proptest.workspace = true
 
 [lints]

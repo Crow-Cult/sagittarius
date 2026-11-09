@@ -16,6 +16,7 @@ pub mod payload;
 pub mod primitives;
 pub mod quorum;
 pub mod scheme;
+pub mod state_cert;
 pub mod statement;
 pub mod transaction;
 pub mod validator;
@@ -52,6 +53,11 @@ pub use primitives::{
 };
 pub use quorum::{quorum_threshold, weak_quorum_threshold};
 pub use scheme::{Hasher, SignatureError, Signer, Verifier};
+pub use state_cert::{
+    CERTIFY_EVERY, COMMITMENT_LTHASH, MAX_SNAPSHOT_BYTES, SnapshotOffer, SnapshotRequest,
+    SnapshotResponse, StateCertificate, StateClaim, StateStatement, StateVote, VerifiedStateCert,
+    VerifiedStateVote, is_certified_height,
+};
 pub use statement::{ProposalStatement, Statement, TimeoutStatement, VoteStatement};
 pub use transaction::{Transaction, TransactionError, VerifiedTransaction, account_id};
 pub use validator::{

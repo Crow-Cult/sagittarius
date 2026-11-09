@@ -10,6 +10,7 @@
 //! configuration, and operations come in E4.5.
 
 pub mod api;
+mod checkpoint_sync;
 pub mod client;
 pub mod config;
 pub mod fetch;

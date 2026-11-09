@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 sagittarius-types.workspace = true
 sagittarius-crypto.workspace = true
+# D-123: the application a genesis names, and the executor it builds.
+sagittarius-execution.workspace = true
+sagittarius-orderbook.workspace = true
 
 [lints]
 workspace = true

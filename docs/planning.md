@@ -90,8 +90,11 @@ In order, the work that unblocks the most:
 20. ~~E5.1 order-book specification (D-111 to D-118).~~ Done: [`orderbook.md`](orderbook.md).
 21. ~~E5.2 matching engine (D-119 to D-122).~~ Done: `sagittarius-orderbook`, a naive-model
     property test, golden vectors, and about 360,000 actions per second on one core.
-22. E5.3 executor integration: the application genesis, the order-book `Executor`, replay
-    and snapshot restore, and agreement in the simulator and on the devnet.
+22. ~~E5.3 executor integration (D-123 to D-126).~~ Done: the exchange runs on the devnet and
+    in the simulator, chosen by genesis; the baseline meets every target on it.
+23. ~~E5.4 state root decision (D-127 to D-130).~~ Done: state certificates every ten heights
+    and certified checkpoint sync.
+24. E5.5 query and indexing: read APIs for books, orders and balances, outside consensus.
 
 ---
 
@@ -665,16 +668,37 @@ Crate: `sagittarius-orderbook` (new, core: no I/O, no clock; D-119). Decisions D
 - [x] Throughput (D-122): about 360,000 actions per second on one core of the 2-core container
       against a 10,000-order book, accumulator included (target 100,000).
 
-### E5.3 Executor integration
+### E5.3 Executor integration (done)
 
-- [ ] Implement `Executor` for the order book; consensus crates unchanged.
-- [ ] Replay finalized history to rebuild the same book and balances.
-- [ ] Agreement across nodes in the simulator and on the devnet.
+Decisions D-123 to D-126.
 
-### E5.4 State root decision (D-19 follow-up)
+- [x] Implement `Executor` for the order book; consensus crates unchanged: `ExchangeExecutor`
+      (D-61 admission, the D-112 phases, D-124 receipts, the LtHash16 root, checkpoints), chosen by
+      a protocol version 1 genesis application section (D-123) through `AppExecutor` in the node
+      and the simulator.
+- [x] Replay finalized history to rebuild the same book and balances: executor tests (snapshot
+      restore continues exactly like replay), a node restart from a checkpoint, and replay of every
+      node's store to the same root and book.
+- [x] Agreement across nodes in the simulator and on the devnet: four exchange scenarios in the
+      M3 report (healthy, crashes, lagging recovery, Byzantine leader) with equal roots and the
+      engine invariants after every block; `scripts/devnet.py` runs the exchange by default.
+- [x] Baseline on the exchange (D-125): every target met on the 2-core container (3,953 tx/s;
+      inclusion p99 228 ms; finality p99 67 ms; catch-up 1,045 blocks in 8.44 s).
 
-- [ ] Choose pre-vote execution or a lagged, indexed root before any state-proof API.
-- [ ] Protocol version bump and verification evidence for the chosen rule.
+### E5.4 State root decision (D-19 follow-up) (done)
+
+Decisions D-127 to D-130.
+
+- [x] Choose pre-vote execution or a lagged, indexed root before any state-proof API: neither
+      changes consensus; validators sign separate state certificates over the root of every tenth
+      height (D-127, D-128), commitment version 1 = the `LtHash16` root (D-129). A node whose root
+      differs from a certificate stops.
+- [x] Protocol and verification evidence: a `StateSignature` domain and message tags 8 to 10 (no
+      version bump: blocks and votes are unchanged); golden vectors for the statement, vote,
+      certificate and messages; certifier, store and offer-check tests; node tests for identical
+      certificates and certified checkpoint sync; the exchange scenarios certify under faults.
+- [x] Certified checkpoint sync (D-130): a node far behind restarts from a peer's certified
+      checkpoint and range-syncs only the rest.
 
 ### E5.5 Query and indexing
 

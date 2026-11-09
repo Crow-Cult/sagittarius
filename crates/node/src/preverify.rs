@@ -22,6 +22,8 @@ pub struct Preverify {
     context: ProtocolContext,
     limits: ProtocolLimits,
     verifier: CachedVerifier,
+    /// The chain runs the exchange (D-123), so receipts are its (D-124).
+    exchange: bool,
 }
 
 impl Preverify {
@@ -30,7 +32,16 @@ impl Preverify {
             context: *genesis.context(),
             limits: *genesis.limits(),
             verifier,
+            exchange: matches!(
+                genesis.application(),
+                sagittarius_config::Application::Exchange(_)
+            ),
         }
+    }
+
+    /// Whether the chain runs the exchange (D-123).
+    pub fn exchange(&self) -> bool {
+        self.exchange
     }
 
     /// Checks each entry's signature on this thread, filling the cache.

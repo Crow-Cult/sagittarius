@@ -585,6 +585,46 @@ ranking bids lowest first, and ignoring the match limit each make the model test
 fail. Measured on the 2-core container: about 360,000 actions per second with
 about 26,000 fills in 200,000 actions, the accumulator commit included.
 
+### Executor integration (E5.3)
+
+| Property | Tests |
+| --- | --- |
+| A version 1 genesis carries the application; the chain ID covers it; an exchange needs version 1 and a valid exchange | `config` unit tests `an_exchange_genesis_is_version_1_and_round_trips`, `an_exchange_needs_version_1_and_a_valid_exchange` |
+| D-61 admission, applied receipts with every action, the cursor, conflicts, and snapshot restore continuing exactly like replay | `orderbook/tests/executor` |
+| The genesis, chain ID and receipt bytes match the independent generator | `orderbook/tests/vectors` (`ob_genesis_config_v1`, `ob_chain_id_v1`, `ob_receipt_applied`) |
+| Orders over HTTP match once; every node reports the same JSON receipt; a restart restores a checkpoint; every store replays to the same root and book | `node/tests/exchange` |
+| `genesis --app exchange` funds keys and load accounts; `tx` writes order bodies only on an exchange | `node/tests/cli::an_exchange_genesis_and_order_transactions` |
+| The load generator trades: takers pay fees, the book stays bounded | `node/tests/mempool::the_load_generator_trades_on_the_exchange` |
+| Equal state at every node and the engine invariants after every block, under crashes, lagging recovery and a Byzantine leader | `sim/tests/exchange`, catalog scenarios `exchange-*` in [`m3-acceptance.md`](m3-acceptance.md) |
+| The devnet and the baseline run the exchange | `scripts/devnet.py`, [`m4-baseline.md`](m4-baseline.md) |
+
+Baseline on the exchange (2-core container): the 4,000 tx/s step passes with
+inclusion p99 228 ms and finality p99 67 ms; the 8,000 tx/s step overloads and
+the 2,000 tx/s step after it passes; with one validator down, timed-out views
+p99 1.25 s; a restart took 5.8 s and catch-up 8.44 s for 1,045 blocks, a thin
+margin because a node rebuilds the genesis book and rehashes the snapshot.
+
+### State certificates and checkpoint sync (E5.4)
+
+| Property | Tests |
+| --- | --- |
+| Votes assemble into a certificate that verifies; tampered roots, other claims, uncertified heights, and consensus-vote signatures are refused | `types` unit tests `state_cert::tests` |
+| A quorum forms once; a second vote from one validator does not count; an own root that differs from a certificate, before or after it forms, is divergence; far-ahead votes are not kept | `consensus/tests/certify` |
+| Statement, digest, vote, certificate and the three new messages match the independent generator | `testkit/tests/vectors` |
+| Every frame kind, including the new ones, round-trips within its cap | `network` frame tests |
+| Certificates are stored; a certified checkpoint replaces the finalized history, reopens, and the chain continues on it; stale ranges are refused | `storage/tests/store::a_certified_checkpoint_becomes_the_new_finalized_base` |
+| An offer is refused for a snapshot that does not restore, a forged claim, a missing certified block, a missing child QC, or too little history | `node` unit test `checkpoint_sync::tests` |
+| Every node stores the same certificate, which is the root every store replays to; `GET /certificate/{height}` | `node/tests/certify::every_node_stores_the_same_certificates_of_its_own_roots` |
+| A validator 170 blocks behind restarts from a peer's certified checkpoint, replays under 64 blocks, keeps certifying, and ends with the same book | `node/tests/certify::a_validator_far_behind_restarts_from_a_certified_checkpoint` |
+| Under crashes, lagging recovery and a Byzantine leader, nodes' certificates agree with each other and with each node's own roots | `sim/tests/exchange`, catalog `exchange-*` |
+| The devnet's four nodes hold one certificate at a common height | `scripts/devnet.py` |
+
+With certificates on, the baseline still meets every target on the 2-core
+container: 3,956 tx/s, inclusion p99 222 ms, finality p99 69 ms, timed-out views
+p99 1.25 s with one validator down, and catch-up of 1,024 blocks in 7.85 s (that
+gap is below the 1,000-block checkpoint sync threshold's next checkpoint, so it
+was range sync).
+
 ## Simulator contract
 
 ```text

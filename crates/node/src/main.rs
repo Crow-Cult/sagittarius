@@ -4,7 +4,11 @@
 //! sagittarius-node keygen --out DIR
 //! sagittarius-node genesis --out FILE --validator PUBKEY[:POWER]... [--delta-ms N]
 //!                  [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
+//!                  [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]...
+//!                  [--fund-amount N] [--faucet PUBKEY]
 //! sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
+//!                  | (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:H:TX:ACTION
+//!                     | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
 //! sagittarius-node run --config FILE
 //! sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS
 //!                  [--accounts N] [--seed N] [--batch-ms N]
@@ -17,17 +21,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use sagittarius_config::GenesisConfig;
+use sagittarius_config::{Application, GenesisConfig};
 use sagittarius_execution::{Body, Op};
 use sagittarius_node::api::{hex, unhex};
+use sagittarius_node::client::{load_signers, mix};
 use sagittarius_node::config::{LogFormat, NodeConfig, load_genesis};
 use sagittarius_node::{NodeSpec, keys, start};
-use sagittarius_types::{Encode, ProtocolLimits, PublicKeyBytes, Timing, Transaction, ValidatorId};
+use sagittarius_orderbook::{Action, AssetId, ExchangeGenesis, MarketId, OrderId, Side, Tif};
+use sagittarius_types::{
+    Encode, ProtocolLimits, PublicKeyBytes, Timing, Transaction, ValidatorId, account_id,
+};
 
 const USAGE: &str = "usage:
   sagittarius-node keygen --out DIR
   sagittarius-node genesis --out FILE --validator PUBKEY[:POWER]... [--delta-ms N] [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
+                   [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]... [--fund-amount N] [--faucet PUBKEY]
   sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
+                   or, on an exchange: (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:HEIGHT:TX:ACTION
+                   | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
   sagittarius-node run --config FILE
   sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS [--accounts N] [--seed N] [--batch-ms N]
   sagittarius-node version";
@@ -124,6 +135,11 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
             "base-ms",
             "cap-ms",
             "max-sync-blocks",
+            "app",
+            "fund",
+            "fund-key",
+            "fund-amount",
+            "faucet",
         ],
     )?;
     let out = PathBuf::from(one(&f, "out")?);
@@ -153,6 +169,23 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
     if count == 0 {
         return Err(usage("at least one --validator"));
     }
+    let app = f
+        .iter()
+        .find(|(n, _)| n == "app")
+        .map_or("key-value", |(_, v)| v.as_str());
+    match app {
+        "key-value" => {
+            if f.iter()
+                .any(|(n, _)| ["fund", "fund-key", "fund-amount", "faucet"].contains(&n.as_str()))
+            {
+                return Err(usage(
+                    "--fund, --fund-key, --fund-amount and --faucet need --app exchange",
+                ));
+            }
+        }
+        "exchange" => builder = builder.exchange(exchange_genesis(&f)?),
+        other => return Err(usage(format!("unknown --app {other:?}"))),
+    }
     let config = builder.build();
     let validated = config.validate().map_err(run_err)?;
     std::fs::write(&out, format!("{}\n", hex(&config.to_bytes()))).map_err(run_err)?;
@@ -160,6 +193,8 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         "{}",
         serde_json::json!({
             "chain_id": hex(validated.chain_id().as_bytes()),
+            "protocol_version": config.protocol_version,
+            "application": app,
             "validators": count,
             "out": out.display().to_string(),
         })
@@ -167,15 +202,130 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Funds each D-108 load account of `--fund SEED:COUNT` and each
+/// `--fund-key` with `--fund-amount` of both devnet assets (D-125).
+fn exchange_genesis(f: &[(String, String)]) -> Result<ExchangeGenesis, Failure> {
+    let amount: u64 = optional(f, "fund-amount")?.unwrap_or(DEFAULT_FUNDS);
+    let mut funded = Vec::new();
+    for (name, value) in f {
+        match name.as_str() {
+            "fund" => {
+                let (seed, count) = value
+                    .split_once(':')
+                    .ok_or_else(|| usage("--fund takes SEED:COUNT"))?;
+                let seed: u64 = seed.parse().map_err(|_| usage("bad --fund seed"))?;
+                let count: usize = count.parse().map_err(|_| usage("bad --fund count"))?;
+                funded.extend(
+                    load_signers(seed, count)
+                        .0
+                        .iter()
+                        .map(|s| account_id(&sagittarius_crypto::Blake3Hasher, &s.public_key())),
+                );
+            }
+            "fund-key" => funded.push(account_id(
+                &sagittarius_crypto::Blake3Hasher,
+                &public_key(value)?,
+            )),
+            _ => {}
+        }
+    }
+    let faucet = f
+        .iter()
+        .find(|(n, _)| n == "faucet")
+        .map(|(_, v)| public_key(v))
+        .transpose()?;
+    Ok(ExchangeGenesis::devnet(funded, amount, faucet))
+}
+
+/// What each funded devnet account holds of each asset, in base units.
+const DEFAULT_FUNDS: u64 = 1_000_000_000_000_000;
+
+fn public_key(text: &str) -> Result<PublicKeyBytes, Failure> {
+    unhex(text)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .map(PublicKeyBytes::new)
+        .ok_or_else(|| usage(format!("bad public key {text:?}")))
+}
+
+fn account(text: &str) -> Result<sagittarius_types::AccountId, Failure> {
+    unhex(text)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .map(|b| sagittarius_types::AccountId::new(sagittarius_types::Digest::new(b)))
+        .ok_or_else(|| usage(format!("bad account {text:?}")))
+}
+
+fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, Failure> {
+    text.parse()
+        .map_err(|_| usage(format!("bad {what} {text:?}")))
+}
+
+/// One exchange action from a `tx` flag.
+fn action(name: &str, value: &str) -> Result<Option<Action>, Failure> {
+    let parts: Vec<&str> = value.split(':').collect();
+    let action = match (name, parts.as_slice()) {
+        ("place", [market, side, price, lots, tif]) => Action::Place {
+            market: MarketId(number(market, "market")?),
+            side: match *side {
+                "bid" => Side::Bid,
+                "ask" => Side::Ask,
+                _ => return Err(usage(format!("bad side {side:?}"))),
+            },
+            price: number(price, "price")?,
+            size: number(lots, "lots")?,
+            tif: match *tif {
+                "gtc" => Tif::Gtc,
+                "ioc" => Tif::Ioc,
+                "post" => Tif::PostOnly,
+                _ => return Err(usage(format!("bad time in force {tif:?}"))),
+            },
+        },
+        ("cancel", [market, height, tx_index, action_index]) => Action::Cancel {
+            market: MarketId(number(market, "market")?),
+            order: OrderId::new(
+                number(height, "height")?,
+                number(tx_index, "transaction index")?,
+                number(action_index, "action index")?,
+            ),
+        },
+        ("transfer", [asset, to, amount]) => Action::Transfer {
+            asset: AssetId(number(asset, "asset")?),
+            to: account(to)?,
+            amount: number(amount, "amount")?,
+        },
+        ("mint", [asset, to, amount]) => Action::Mint {
+            asset: AssetId(number(asset, "asset")?),
+            to: account(to)?,
+            amount: number(amount, "amount")?,
+        },
+        ("place" | "cancel" | "transfer" | "mint", _) => {
+            return Err(usage(format!("bad --{name} {value:?}")));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(action))
+}
+
 fn tx(args: &[String]) -> Result<(), Failure> {
     let f = flags(args)?;
-    only(&f, &["genesis", "key", "nonce", "put", "delete"])?;
+    only(
+        &f,
+        &[
+            "genesis", "key", "nonce", "put", "delete", "place", "cancel", "transfer", "mint",
+        ],
+    )?;
     let genesis = load_genesis(Path::new(one(&f, "genesis")?)).map_err(run_err)?;
     let signer = keys::consensus(Path::new(one(&f, "key")?)).map_err(run_err)?;
     let nonce: u64 = one(&f, "nonce")?
         .parse()
         .map_err(|_| usage("bad --nonce"))?;
+    let exchange = matches!(genesis.application(), Application::Exchange(_));
+    let mut actions = Vec::new();
     let mut ops = Vec::new();
+    for (name, value) in &f {
+        if let Some(a) = action(name, value)? {
+            actions.push(a);
+        }
+    }
     for (name, value) in &f {
         match name.as_str() {
             "put" => {
@@ -193,7 +343,12 @@ fn tx(args: &[String]) -> Result<(), Failure> {
             _ => {}
         }
     }
-    let body = Body::new(ops).to_canonical_bytes();
+    let body = match (exchange, ops.is_empty(), actions.is_empty()) {
+        (true, true, _) => sagittarius_orderbook::Body::new(actions).to_canonical_bytes(),
+        (false, _, true) => Body::new(ops).to_canonical_bytes(),
+        (true, false, _) => return Err(usage("--put and --delete are for the key-value app")),
+        (false, _, false) => return Err(usage("order actions need an exchange genesis")),
+    };
     let tx = Transaction::sign(&signer, genesis.context(), nonce, body);
     let id = tx.id(&sagittarius_crypto::Blake3Hasher, genesis.context());
     println!(
@@ -202,18 +357,10 @@ fn tx(args: &[String]) -> Result<(), Failure> {
             "id": hex(id.as_bytes()),
             "tx": hex(&tx.to_canonical_bytes()),
             "sender": hex(signer.public_key().as_bytes()),
+            "account": hex(account_id(&sagittarius_crypto::Blake3Hasher, &signer.public_key()).as_bytes()),
         })
     );
     Ok(())
-}
-
-/// `SplitMix64`, for load-generator keys and values.
-fn mix(x: &mut u64) -> u64 {
-    *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 /// D-95: open-loop load. Every `batch-ms`, sends the transactions due at
@@ -248,21 +395,13 @@ fn load(args: &[String]) -> Result<(), Failure> {
             "--api, --accounts, --rate, --duration, --batch-ms must be positive",
         ));
     }
-    let mut state = seed;
-    let signers: Vec<sagittarius_crypto::Ed25519Signer> = (0..accounts)
-        .map(|_| {
-            let mut key = [0u8; 32];
-            for chunk in key.chunks_mut(8) {
-                chunk.copy_from_slice(&mix(&mut state).to_le_bytes());
-            }
-            sagittarius_crypto::Ed25519Signer::from_seed(key)
-        })
-        .collect();
+    let (signers, state) = load_signers(seed, accounts);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(run_err)?;
     let plan = LoadPlan {
+        exchange: matches!(genesis.application(), Application::Exchange(_)),
         context: *genesis.context(),
         apis,
         rate,
@@ -278,6 +417,8 @@ fn load(args: &[String]) -> Result<(), Failure> {
 
 /// What `load` sends, and how fast.
 struct LoadPlan {
+    /// Orders on the devnet exchange (D-125) instead of puts.
+    exchange: bool,
     context: sagittarius_types::ProtocolContext,
     apis: Vec<std::net::SocketAddr>,
     rate: f64,
@@ -327,6 +468,30 @@ fn endpoint_queues(
         .collect()
 }
 
+/// The devnet market's middle price: 65,000.00 USDC per BTC (D-125).
+const LOAD_MID: u64 = 6_500_000;
+
+/// One order (D-125): half rest 1 to 20 ticks from the middle, half are IOC
+/// takers reaching 25 ticks past it; 1 to 5 lots either way.
+fn load_order(r: u64) -> Vec<u8> {
+    let side = if r & 1 == 0 { Side::Bid } else { Side::Ask };
+    let taker = r & 2 != 0;
+    let offset = if taker { 25 } else { 1 + (r >> 2) % 20 };
+    let toward = if taker { side.opposite() } else { side };
+    let price = match toward {
+        Side::Bid => LOAD_MID - offset,
+        Side::Ask => LOAD_MID + offset,
+    };
+    sagittarius_orderbook::Body::new(vec![Action::Place {
+        market: sagittarius_orderbook::DEVNET_MARKET,
+        side,
+        price,
+        size: 1 + (r >> 8) % 5,
+        tif: if taker { Tif::Ioc } else { Tif::Gtc },
+    }])
+    .to_canonical_bytes()
+}
+
 #[derive(Default)]
 struct LoadCounts {
     sent: u64,
@@ -343,6 +508,7 @@ struct LoadCounts {
 #[allow(clippy::too_many_lines)] // one loop: offer, collect, resend
 async fn drive_load(plan: LoadPlan) -> serde_json::Value {
     let LoadPlan {
+        exchange,
         context,
         apis,
         rate,
@@ -383,12 +549,16 @@ async fn drive_load(plan: LoadPlan) -> serde_json::Value {
                     let mut per_endpoint: Vec<Vec<serde_json::Value>> = vec![Vec::new(); apis.len()];
                     while c.sent < due {
                         let i = usize::try_from(c.sent % accounts as u64).unwrap_or(0);
-                        let value = mix(&mut state).to_le_bytes().repeat(4);
-                        let body = Body::new(vec![Op::Put {
-                            key: format!("k{}", nonces[i]).into_bytes(),
-                            value,
-                        }])
-                        .to_canonical_bytes();
+                        let body = if exchange {
+                            load_order(mix(&mut state))
+                        } else {
+                            let value = mix(&mut state).to_le_bytes().repeat(4);
+                            Body::new(vec![Op::Put {
+                                key: format!("k{}", nonces[i]).into_bytes(),
+                                value,
+                            }])
+                            .to_canonical_bytes()
+                        };
                         let tx = Transaction::sign(&signers[i], &context, nonces[i], body);
                         nonces[i] += 1;
                         per_endpoint[i % apis.len()]

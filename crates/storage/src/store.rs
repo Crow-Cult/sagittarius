@@ -11,6 +11,7 @@
 //! | `proofs` | batch tip height | `tip_qc ‖ child Block ‖ child_qc` (D-65) |
 //! | `meta` | `"tip"` | `height u64 ‖ block ID` |
 //! | `snapshots` | height | executor snapshot bytes (D-100), newest two |
+//! | `state_certs` | height | `StateCertificate` (D-127), the newest [`STATE_CERTS_KEPT`] and those at snapshot heights |
 //!
 //! A finality batch is one durable transaction; inserting a block, indexing
 //! a QC, and pruning are not forced to disk (losing them costs liveness only,
@@ -43,8 +44,11 @@ const QCS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("qcs");
 const FINALIZED: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("finalized");
 const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
 const SNAPSHOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("snapshots");
+const STATE_CERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("state_certs");
 /// Executor snapshots kept: the newest, and one to fall back on.
 pub const SNAPSHOTS_KEPT: usize = 2;
+/// State certificates kept besides those at snapshot heights (D-127).
+pub const STATE_CERTS_KEPT: usize = 1_000;
 const TIP: &str = "tip";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +183,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             txn.open_table(FINALIZED).map_err(engine)?;
             txn.open_table(PROOFS).map_err(engine)?;
             txn.open_table(SNAPSHOTS).map_err(engine)?;
+            txn.open_table(STATE_CERTS).map_err(engine)?;
         }
         txn.commit().map_err(engine)?;
         let genesis = ParentRef::genesis(validator.certs().genesis_id());
@@ -487,6 +492,160 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             .collect::<Result<Vec<_>, _>>()?;
         out.reverse();
         Ok(out)
+    }
+
+    /// Stores a state certificate's bytes (D-127) in one durable
+    /// transaction, keeping the newest [`STATE_CERTS_KEPT`] and every one at
+    /// a snapshot height. The bytes are opaque here; readers verify them.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn put_state_cert(&mut self, height: Height, bytes: &[u8]) -> Result<(), DbError> {
+        self.write(Durability::Immediate, |txn| {
+            let mut table = txn.open_table(STATE_CERTS).map_err(engine)?;
+            table.insert(height.get(), bytes).map_err(engine)?;
+            let snapshots: std::collections::BTreeSet<u64> = txn
+                .open_table(SNAPSHOTS)
+                .map_err(engine)?
+                .iter()
+                .map_err(engine)?
+                .map(|e| e.map(|(h, _)| h.value()).map_err(engine))
+                .collect::<Result<_, _>>()?;
+            let heights: Vec<u64> = table
+                .iter()
+                .map_err(engine)?
+                .map(|e| e.map(|(h, _)| h.value()).map_err(engine))
+                .collect::<Result<_, _>>()?;
+            for old in heights.iter().rev().skip(STATE_CERTS_KEPT) {
+                if !snapshots.contains(old) {
+                    table.remove(*old).map_err(engine)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The stored state certificate bytes at `height`.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn state_cert(&self, height: Height) -> Result<Option<Vec<u8>>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(STATE_CERTS).map_err(engine)?;
+        Ok(table
+            .get(height.get())
+            .map_err(engine)?
+            .map(|b| b.value().to_vec()))
+    }
+
+    /// The newest stored state certificate, with its height.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn latest_state_cert(&self) -> Result<Option<(Height, Vec<u8>)>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(STATE_CERTS).map_err(engine)?;
+        let last = table.last().map_err(engine)?;
+        Ok(last.map(|(h, b)| (Height::new(h.value()), b.value().to_vec())))
+    }
+
+    /// Replaces the finalized history with a certified checkpoint (D-130):
+    /// `blocks`, a contiguous finalized range whose last block `proof`
+    /// proves final, becomes the whole finalized chain; `snapshot` (at
+    /// `snapshot_height`, inside the range) and `cert` are stored with it.
+    /// Everything older, pending blocks, and other snapshots and
+    /// certificates are dropped, in one durable transaction.
+    ///
+    /// The caller has verified the certificate and that the snapshot
+    /// recomputes to its root; this checks the range and the proof.
+    ///
+    /// # Errors
+    ///
+    /// If the range is empty, not contiguous, does not end at the proof's
+    /// tip, does not reach above the current tip, or the engine fails.
+    pub fn install_base(
+        &mut self,
+        blocks: &[ValidatedBlock],
+        proof: &CommitProof,
+        snapshot_height: Height,
+        snapshot: &[u8],
+        cert: &[u8],
+    ) -> Result<(), DbError> {
+        let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+            return Err(DbError::NotRetained {
+                from: snapshot_height,
+                to: snapshot_height,
+            });
+        };
+        let contiguous = blocks.windows(2).all(|w| {
+            w[1].header().parent_id == w[0].id()
+                && Some(w[1].height()) == w[0].height().checked_next()
+        });
+        if !contiguous
+            || !proof.proves(&last.id())
+            || last.height() <= self.tip.height
+            || snapshot_height < first.height()
+            || snapshot_height > last.height()
+        {
+            return Err(DbError::BadProof { tip: last.id() });
+        }
+        let proof_bytes = encode_proof(proof);
+        let tip = last.as_parent();
+        let mut tip_record = tip.height.get().to_be_bytes().to_vec();
+        tip_record.extend_from_slice(key(&tip.id));
+        let encoded: Vec<(u64, BlockId, Vec<u8>)> = blocks
+            .iter()
+            .map(|b| (b.height().get(), b.id(), b.to_block().to_canonical_bytes()))
+            .collect();
+        self.write(Durability::Immediate, |txn| {
+            for table in [BLOCKS, QCS] {
+                let mut t = txn.open_table(table).map_err(engine)?;
+                t.retain(|_, _| false).map_err(engine)?;
+            }
+            txn.open_table(PENDING)
+                .map_err(engine)?
+                .retain(|_, _| false)
+                .map_err(engine)?;
+            txn.open_table(FINALIZED)
+                .map_err(engine)?
+                .retain(|_, _| false)
+                .map_err(engine)?;
+            for table in [PROOFS, SNAPSHOTS, STATE_CERTS] {
+                txn.open_table(table)
+                    .map_err(engine)?
+                    .retain(|_, _| false)
+                    .map_err(engine)?;
+            }
+            let mut blocks_t = txn.open_table(BLOCKS).map_err(engine)?;
+            let mut finalized = txn.open_table(FINALIZED).map_err(engine)?;
+            for (height, id, bytes) in &encoded {
+                blocks_t.insert(key(id), bytes.as_slice()).map_err(engine)?;
+                finalized.insert(*height, key(id)).map_err(engine)?;
+            }
+            txn.open_table(PROOFS)
+                .map_err(engine)?
+                .insert(tip.height.get(), proof_bytes.as_slice())
+                .map_err(engine)?;
+            txn.open_table(SNAPSHOTS)
+                .map_err(engine)?
+                .insert(snapshot_height.get(), snapshot)
+                .map_err(engine)?;
+            txn.open_table(STATE_CERTS)
+                .map_err(engine)?
+                .insert(snapshot_height.get(), cert)
+                .map_err(engine)?;
+            txn.open_table(META)
+                .map_err(engine)?
+                .insert(TIP, tip_record.as_slice())
+                .map_err(engine)?;
+            Ok(())
+        })?;
+        self.pending.clear();
+        self.tip = tip;
+        Ok(())
     }
 
     pub fn is_failed(&self) -> bool {

@@ -387,3 +387,104 @@ fn snapshots_are_kept_newest_first_at_finalized_heights() {
         vec![4, 3]
     );
 }
+
+/// D-127, D-130: certificates are kept, and a certified checkpoint replaces
+/// the finalized history with a later range, across reopening.
+#[test]
+fn a_certified_checkpoint_becomes_the_new_finalized_base() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let tmp = TempDir::new("base");
+    let dir = DataDir::open(tmp.path(), net.context()).unwrap();
+    let open = || BlockDb::open(&dir.blocks_path(), net.block_validator()).unwrap();
+    let chain = net.chain(30);
+    let mut store = open();
+    // An old, short history: blocks 1 to 3 finalized, 4 pending.
+    for block in &chain[..4] {
+        store.insert_validated(block.clone()).unwrap();
+    }
+    store
+        .finalize(
+            CommitId::new(1),
+            &ids(&chain[..3]),
+            net.commit_proof(&chain, 2),
+        )
+        .unwrap();
+    store.put_snapshot(Height::new(2), b"old").unwrap();
+    store.put_state_cert(Height::new(2), b"old cert").unwrap();
+    assert_eq!(
+        store.state_cert(Height::new(2)),
+        Ok(Some(b"old cert".to_vec()))
+    );
+
+    // A later range 11..=25 proven final, with the snapshot at 20.
+    let range = &chain[10..25];
+    let proof = net.commit_proof(&chain, 24);
+    assert!(
+        store
+            .install_base(
+                range,
+                &net.commit_proof(&chain, 20),
+                Height::new(20),
+                b"s",
+                b"c"
+            )
+            .is_err(),
+        "the proof must be for the range's last block"
+    );
+    assert!(
+        store
+            .install_base(range, &proof, Height::new(26), b"s", b"c")
+            .is_err(),
+        "the snapshot must be inside the range"
+    );
+    store
+        .install_base(range, &proof, Height::new(20), b"snap", b"cert")
+        .unwrap();
+    drop(store);
+    let mut store = open();
+    assert_eq!(store.finalized_tip(), Ok((Height::new(25), chain[24].id())));
+    assert_eq!(store.finalized_at(Height::new(3)), Ok(None));
+    assert_eq!(
+        store.finalized_at(Height::new(11)),
+        Ok(Some(chain[10].id()))
+    );
+    assert_eq!(
+        store.finalized_range(Height::new(2), Height::new(4)),
+        Ok(None)
+    );
+    assert_eq!(
+        store
+            .finalized_range(Height::new(11), Height::new(25))
+            .unwrap()
+            .map(|b| ids(&b)),
+        Some(ids(range))
+    );
+    assert_eq!(
+        store.snapshots(),
+        Ok(vec![(Height::new(20), b"snap".to_vec())])
+    );
+    assert_eq!(store.state_cert(Height::new(2)), Ok(None));
+    assert_eq!(
+        store.latest_state_cert(),
+        Ok(Some((Height::new(20), b"cert".to_vec())))
+    );
+    assert_eq!(store.pending_len(), 0);
+    // The chain continues on top of the new base.
+    for block in &chain[25..29] {
+        store.insert_validated(block.clone()).unwrap();
+    }
+    store
+        .finalize(
+            CommitId::new(2),
+            &ids(&chain[25..28]),
+            net.commit_proof(&chain, 27),
+        )
+        .unwrap();
+    assert_eq!(store.finalized_tip().unwrap().0, Height::new(28));
+    // An older range is refused once the store is past it.
+    assert!(
+        store
+            .install_base(range, &proof, Height::new(20), b"s", b"c")
+            .is_err()
+    );
+}

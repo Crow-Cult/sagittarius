@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sagittarius_consensus::{ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
-use sagittarius_execution::{BodyLimits, KvExecutor, Receipt};
 use sagittarius_pacemaker::LeaderSchedule;
 use sagittarius_safety::{Authorization, DurableIntent, SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_testkit::TestNetwork;
@@ -52,8 +51,9 @@ impl LeaderSchedule for Leaders<'_> {
 
 type Validator<'a> = BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
 
-/// The toy executor every scenario node runs (E3.4).
-pub type Exec = KvExecutor<Blake3Hasher, Ed25519Verifier>;
+/// The executor genesis names (D-123): the toy key-value one (E3.4) unless
+/// the scenario runs the exchange (D-126).
+pub type Exec = sagittarius_config::AppExecutor<Blake3Hasher, Ed25519Verifier>;
 type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>;
 
 /// Owns the test network (keys, genesis); [`Setup::parts`] borrows it for the
@@ -87,6 +87,36 @@ impl Setup {
             net: TestNetwork::with_params(powers, timing, ProtocolLimits::DEFAULT),
             tx_queue: DEFAULT_TX_QUEUE,
         }
+    }
+
+    /// The devnet exchange (D-126): the first `clients` simulator clients
+    /// funded, client 0 the faucet.
+    pub fn exchange(powers: &[u64], timing: Timing, clients: usize) -> Self {
+        let accounts = (0..clients).map(|i| {
+            sagittarius_types::account_id(&Blake3Hasher, &super::client_signer(i).public_key())
+        });
+        let genesis = sagittarius_orderbook::ExchangeGenesis::devnet(
+            accounts,
+            1 << 50,
+            Some(super::client_signer(0).public_key()),
+        );
+        Self {
+            net: TestNetwork::with_application(
+                powers,
+                timing,
+                ProtocolLimits::DEFAULT,
+                sagittarius_config::Application::Exchange(genesis),
+            ),
+            tx_queue: DEFAULT_TX_QUEUE,
+        }
+    }
+
+    /// Whether this setup runs the exchange.
+    pub fn is_exchange(&self) -> bool {
+        matches!(
+            self.net.genesis().application(),
+            sagittarius_config::Application::Exchange(_)
+        )
     }
 
     /// One honest node per validator.
@@ -161,6 +191,16 @@ pub enum Violation {
     RootMismatch { height: usize, a: usize, b: usize },
     /// The executor refused a finalized block (out of order or conflicting).
     ExecutionFailed { node: usize, detail: String },
+    /// A node's own state root differs from a certificate (D-127).
+    StateDiverged { node: usize, height: u64 },
+    /// Two nodes hold different state certificates for one height.
+    CertificateConflict { height: u64, a: usize, b: usize },
+    /// The exchange broke an engine invariant after a block (D-126).
+    BrokenBook {
+        node: usize,
+        height: u64,
+        detail: &'static str,
+    },
     /// The block store refused a finality batch, or disagrees with the ledger.
     BadFinality { node: usize, detail: String },
     /// An honest sender's lane overflowed after GST (D-58).
@@ -259,6 +299,13 @@ pub struct ConsensusNode<'a> {
     /// Committed-range fetches sent and served (D-60).
     pub range_fetches: u64,
     pub ranges_served: u64,
+    /// D-127: whether this node certifies state roots (exchange scenarios),
+    /// its certifier (volatile), the claims certified so far, and its own
+    /// votes waiting to be sent.
+    certifies: bool,
+    certifier: sagittarius_consensus::StateCertifier,
+    pub certified: BTreeMap<u64, sagittarius_types::StateClaim>,
+    outgoing_votes: Vec<sagittarius_types::StateVote>,
 }
 
 impl<'a> ConsensusNode<'a> {
@@ -275,13 +322,7 @@ impl<'a> ConsensusNode<'a> {
             journal: MemoryJournal::new(),
             store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
             ledger: Vec::new(),
-            executor: KvExecutor::new(
-                Blake3Hasher,
-                Ed25519Verifier,
-                *parts.net.context(),
-                *parts.net.genesis().limits(),
-                BodyLimits::DEFAULT,
-            ),
+            executor: Exec::new(parts.net.genesis(), Blake3Hasher, Ed25519Verifier),
             roots: Vec::new(),
             receipts: BTreeMap::new(),
             replayed: 0,
@@ -294,6 +335,13 @@ impl<'a> ConsensusNode<'a> {
             fetch_timers: BTreeMap::new(),
             range_fetches: 0,
             ranges_served: 0,
+            certifies: matches!(
+                parts.net.genesis().application(),
+                sagittarius_config::Application::Exchange(_)
+            ),
+            certifier: sagittarius_consensus::StateCertifier::new(),
+            certified: BTreeMap::new(),
+            outgoing_votes: Vec::new(),
         }
     }
 
@@ -565,6 +613,7 @@ impl<'a> ConsensusNode<'a> {
                 if let Some(result) = self.apply_blocks(blocks) {
                     ctx.schedule(1, Local::Input(Input::ExecutionApplied(commit, result)));
                 }
+                self.flush_votes(ctx);
             }
             Effect::Halted(_) => self.halted = true,
         }
@@ -650,15 +699,94 @@ impl<'a> ConsensusNode<'a> {
         last
     }
 
+    /// D-127: after a certified height, sign the root, queue the vote for
+    /// every peer, and count it.
+    fn certify_own(&mut self, block: &ValidatedBlock, result: &ExecutionResult) {
+        if !self.certifies || !sagittarius_types::is_certified_height(block.height()) {
+            return;
+        }
+        let net = self.parts.net;
+        let claim = sagittarius_types::StateClaim {
+            height: block.height(),
+            block_id: block.id(),
+            commitment: sagittarius_types::COMMITMENT_LTHASH,
+            state_root: result.state_root,
+        };
+        let vote = sagittarius_types::StateVote::sign(
+            net.signer(self.validator),
+            *net.context(),
+            sagittarius_types::EpochNumber::ZERO,
+            claim,
+            net.id(self.validator),
+        );
+        let outcome = self.certifier.own(claim);
+        self.on_certified(outcome);
+        self.outgoing_votes.push(vote);
+        self.on_state_vote(&vote);
+    }
+
+    fn on_state_vote(&mut self, vote: &sagittarius_types::StateVote) {
+        let certs = self.parts.net.cert_verifier();
+        let Ok(verified) = certs.verify_state_vote(vote) else {
+            return;
+        };
+        let applied = Height::new(self.ledger.len() as u64);
+        let outcome = self.certifier.add(&certs, verified, applied);
+        self.on_certified(outcome);
+    }
+
+    fn on_certified(&mut self, outcome: sagittarius_consensus::Certified) {
+        match outcome {
+            sagittarius_consensus::Certified::Nothing => {}
+            sagittarius_consensus::Certified::Formed(cert) => {
+                self.certified
+                    .insert(cert.claim().height.get(), *cert.claim());
+            }
+            sagittarius_consensus::Certified::Diverged { ours, .. } => {
+                self.violations.push(Violation::StateDiverged {
+                    node: self.index,
+                    height: ours.height.get(),
+                });
+            }
+        }
+    }
+
+    /// Sends the state votes this node queued.
+    fn flush_votes(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>) {
+        for vote in std::mem::take(&mut self.outgoing_votes) {
+            let to = self.peers();
+            ctx.schedule(
+                1,
+                Local::Outbox {
+                    to,
+                    msg: Box::new(ConsensusMsg::StateVote(vote)),
+                },
+            );
+        }
+    }
+
     /// Runs one block through the executor and appends it to the ledger.
     fn execute(&mut self, block: ValidatedBlock) -> Option<ExecutionResult> {
         match self.executor.apply_committed(&block) {
             Ok(result) => {
                 for receipt in &result.receipts {
-                    let kind = Receipt::from_bytes(receipt).map_or("undecodable", |r| r.kind());
+                    let kind = self.executor.receipt_kind(receipt);
                     *self.receipts.entry(kind).or_default() += 1;
                 }
+                // D-126: the book keeps every engine invariant at every node.
+                if let Some(Err(detail)) = self
+                    .executor
+                    .exchange()
+                    .map(sagittarius_orderbook::Exchange::audit)
+                {
+                    self.violations.push(Violation::BrokenBook {
+                        node: self.index,
+                        height: block.height().get(),
+                        detail,
+                    });
+                }
                 self.roots.push(result.state_root);
+                self.certify_own(&block, &result);
                 self.ledger.push(block);
                 Some(result)
             }
@@ -687,6 +815,12 @@ impl SimNode for ConsensusNode<'_> {
             NodeEvent::Message { from, msg } => {
                 if let Some(program) = self.program.as_mut() {
                     program.incoming(&msg);
+                }
+                if let ConsensusMsg::StateVote(vote) = &msg {
+                    if self.state.is_some() {
+                        self.on_state_vote(vote);
+                    }
+                    return;
                 }
                 if let ConsensusMsg::SyncResponse(response) = &msg
                     && let Some(handle) = self
@@ -749,6 +883,8 @@ impl SimNode for ConsensusNode<'_> {
 
     fn crash(&mut self) {
         self.state = None;
+        self.certifier = sagittarius_consensus::StateCertifier::new();
+        self.outgoing_votes.clear();
         self.journal = self.journal.restart();
         self.timers.clear();
         self.fetch_timers.clear();
@@ -789,6 +925,7 @@ impl SimNode for ConsensusNode<'_> {
         .ok()
         .map(|state| state.with_recent_chain(recent));
         self.timers.clear();
+        self.flush_votes(ctx);
         self.step(ctx, Input::Start);
     }
 }
@@ -801,6 +938,27 @@ pub(crate) fn root_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
             if let Some(h) = x.roots.iter().zip(&y.roots).position(|(r, s)| r != s) {
                 out.push(Violation::RootMismatch {
                     height: h + 1,
+                    a: x.index,
+                    b: y.index,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Pairs of nodes holding different certified claims at one height (D-127).
+pub(crate) fn certificate_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (i, x) in nodes.iter().enumerate() {
+        for y in nodes.iter().skip(i + 1) {
+            if let Some((&height, _)) = x
+                .certified
+                .iter()
+                .find(|(h, c)| y.certified.get(h).is_some_and(|d| d != *c))
+            {
+                out.push(Violation::CertificateConflict {
+                    height,
                     a: x.index,
                     b: y.index,
                 });

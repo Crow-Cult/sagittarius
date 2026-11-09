@@ -152,6 +152,8 @@ struct Client {
 pub struct Clients {
     config: ClientConfig,
     context: ProtocolContext,
+    /// Orders on the exchange (D-126) instead of key-value operations.
+    exchange: bool,
     members: Vec<Client>,
     /// Rewinds performed, over all clients.
     pub resyncs: u64,
@@ -177,9 +179,17 @@ impl Clients {
         Self {
             config,
             context,
+            exchange: false,
             members: clients,
             resyncs: 0,
         }
+    }
+
+    /// Sends exchange orders, cancels, transfers and mints (D-126).
+    #[must_use]
+    pub fn for_exchange(mut self) -> Self {
+        self.exchange = true;
+        self
     }
 
     pub fn public_key(&self, i: usize) -> sagittarius_types::PublicKeyBytes {
@@ -218,6 +228,10 @@ impl Clients {
     /// A transaction of `kind` from client `i`, and the kind it ended up as
     /// (a stale draw before any nonce was used, or a duplicate, is valid).
     pub fn make(&mut self, i: usize, kind: TxKind, rng: &mut Rng) -> (TxKind, Transaction) {
+        let exchange = self.exchange.then(|| {
+            let accounts: Vec<AccountId> = self.members.iter().map(|m| m.account).collect();
+            move |rng: &mut Rng| order_body(rng, &accounts)
+        });
         let client = &mut self.members[i];
         let next = client.next_nonce;
         let (kind, nonce) = match kind {
@@ -233,6 +247,8 @@ impl Clients {
         let body = if kind == TxKind::Malformed {
             // Correctly signed and sequenced, but not a valid body.
             vec![0xff; 3]
+        } else if let Some(order) = exchange {
+            order(rng)
         } else {
             body(rng).to_canonical_bytes()
         };
@@ -280,6 +296,53 @@ fn body(rng: &mut Rng) -> Body {
             })
             .collect(),
     )
+}
+
+/// One or two exchange actions around a middle of 100 ticks: mostly
+/// orders of every type, some cancels of guessed order IDs (mostly
+/// unknown), transfers to other clients, and mints (only client 0's
+/// succeed).
+fn order_body(rng: &mut Rng, accounts: &[AccountId]) -> Vec<u8> {
+    use sagittarius_orderbook::{Action, DEVNET_MARKET, OrderId, Side, Tif};
+    let n = rng.range(1, 2);
+    let actions = (0..n)
+        .map(|_| match rng.below(20) {
+            0..14 => Action::Place {
+                market: DEVNET_MARKET,
+                side: if rng.chance(500) {
+                    Side::Bid
+                } else {
+                    Side::Ask
+                },
+                price: rng.range(95, 105),
+                size: rng.range(1, 4),
+                tif: match rng.below(3) {
+                    0 => Tif::Gtc,
+                    1 => Tif::Ioc,
+                    _ => Tif::PostOnly,
+                },
+            },
+            14..17 => Action::Cancel {
+                market: DEVNET_MARKET,
+                order: OrderId::new(
+                    rng.range(1, 60),
+                    u32::try_from(rng.below(4)).unwrap_or(0),
+                    u16::try_from(rng.below(2)).unwrap_or(0),
+                ),
+            },
+            17..19 => Action::Transfer {
+                asset: sagittarius_orderbook::DEVNET_USDC,
+                to: *rng.pick(accounts).unwrap_or(&accounts[0]),
+                amount: rng.range(1, 1_000),
+            },
+            _ => Action::Mint {
+                asset: sagittarius_orderbook::DEVNET_BTC,
+                to: *rng.pick(accounts).unwrap_or(&accounts[0]),
+                amount: rng.range(1, 1_000),
+            },
+        })
+        .collect();
+    sagittarius_orderbook::Body::new(actions).to_canonical_bytes()
 }
 
 fn pick_up<N>(view: &View<'_, N>, rng: &mut Rng, except: Option<NodeIndex>) -> NodeIndex {

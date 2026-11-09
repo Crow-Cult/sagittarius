@@ -132,7 +132,10 @@ impl Kind {
             // submit to nodes directly (D-62).
             ConsensusMsg::SyncRequest(_)
             | ConsensusMsg::SyncResponse(_)
-            | ConsensusMsg::Transactions(_) => Self::Sync,
+            | ConsensusMsg::Transactions(_)
+            | ConsensusMsg::StateVote(_)
+            | ConsensusMsg::SnapshotRequest(_)
+            | ConsensusMsg::SnapshotResponse(_) => Self::Sync,
         }
     }
 

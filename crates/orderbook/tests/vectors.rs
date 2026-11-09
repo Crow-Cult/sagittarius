@@ -2,12 +2,15 @@
 //! generator (`tools/vectors/gen.py`) writes from `docs/orderbook.md`
 //! (D-121), including one block worked by hand.
 
+use sagittarius_config::Application;
 use sagittarius_crypto::Blake3Hasher;
 use sagittarius_orderbook::{
     Action, ActionResult, Admitted, Asset, AssetId, Body, Config, Exchange, Limits, Market,
     MarketId, OrderId, Reason, Side, Tif, element,
 };
-use sagittarius_types::{AccountId, Digest, Encode};
+use sagittarius_orderbook::{ExchangeGenesis, ExchangeReceipt, GenesisBalance};
+use sagittarius_testkit::TestNetwork;
+use sagittarius_types::{AccountId, Digest, Encode, ProtocolLimits, Timing};
 
 const VECTORS: &str = include_str!("vectors/orderbook.txt");
 const H: Blake3Hasher = Blake3Hasher;
@@ -162,6 +165,39 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     emit("ob_scenario_state", x.to_bytes());
     assert_eq!(x.accumulator(), &x.recompute(&H));
     emit("ob_scenario_accumulator", x.accumulator().to_bytes());
+
+    let exchange = ExchangeGenesis {
+        assets: x.config().assets().cloned().collect(),
+        markets: x.config().markets().copied().collect(),
+        balances: vec![
+            GenesisBalance {
+                account: a,
+                asset: BTC,
+                amount: 1_000_000,
+            },
+            GenesisBalance {
+                account: b,
+                asset: USDC,
+                amount: 100_000_000,
+            },
+        ],
+        fee_account: fees,
+        faucet: None,
+    };
+    emit("ob_exchange_genesis", exchange.to_canonical_bytes());
+    let net = TestNetwork::with_application(
+        &[1, 2, 3, 4],
+        Timing::DEFAULT,
+        ProtocolLimits::DEFAULT,
+        Application::Exchange(exchange),
+    );
+    emit("ob_genesis_config_v1", net.genesis().config().to_bytes());
+    emit(
+        "ob_chain_id_v1",
+        net.genesis().chain_id().as_bytes().to_vec(),
+    );
+    let receipt = ExchangeReceipt::Applied(results[1].clone());
+    emit("ob_receipt_applied", receipt.to_canonical_bytes());
     out
 }
 

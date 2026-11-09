@@ -25,7 +25,7 @@ pub enum CertificateProof {
 impl CertificateProof {
     const INDIVIDUAL: u8 = 0;
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::Individual(signatures) => {
                 out.push(Self::INDIVIDUAL);
@@ -37,7 +37,10 @@ impl CertificateProof {
     }
 
     /// The signature count is not on the wire: it is the bitmap's popcount.
-    fn decode(reader: &mut Reader<'_>, signers: SignerBitmap) -> Result<Self, DecodeError> {
+    pub(crate) fn decode(
+        reader: &mut Reader<'_>,
+        signers: SignerBitmap,
+    ) -> Result<Self, DecodeError> {
         match u8::decode(reader)? {
             Self::INDIVIDUAL => {
                 let count = signers.count() as usize;
@@ -260,6 +263,9 @@ pub enum CertError {
     /// Statements being assembled into one certificate differ in context,
     /// epoch, or view.
     MixedStatements,
+    /// A state vote or certificate for a height that is not certified
+    /// (zero, or not a multiple of `CERTIFY_EVERY`, D-128).
+    UncertifiedHeight(u64),
 }
 
 impl fmt::Display for CertError {
@@ -284,6 +290,7 @@ impl fmt::Display for CertError {
                 write!(f, "certificate for block {found}, expected {expected}")
             }
             Self::MixedStatements => write!(f, "statements differ in context, epoch, or view"),
+            Self::UncertifiedHeight(h) => write!(f, "height {h} is not a certified height"),
         }
     }
 }
@@ -630,7 +637,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         })
     }
 
-    fn power_of(&self, signers: SignerBitmap) -> u128 {
+    pub(crate) fn power_of(&self, signers: SignerBitmap) -> u128 {
         let validators = self.set.validators();
         signers
             .iter()
@@ -689,7 +696,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         })
     }
 
-    fn check_slot(&self, epoch: EpochNumber, view: Round) -> Result<(), CertError> {
+    pub(crate) fn check_slot(&self, epoch: EpochNumber, view: Round) -> Result<(), CertError> {
         if epoch != self.set.epoch() {
             return Err(CertError::WrongEpoch {
                 expected: self.set.epoch(),
@@ -702,7 +709,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         Ok(())
     }
 
-    fn member(&self, id: &ValidatorId) -> Result<usize, CertError> {
+    pub(crate) fn member(&self, id: &ValidatorId) -> Result<usize, CertError> {
         self.set
             .index_of(id)
             .ok_or(CertError::UnknownValidator(*id))
@@ -744,7 +751,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
 
     /// Checks the bitmap range, the quorum power, and every signature, in that
     /// order, so cheap rejections come before signature work.
-    fn check_signers(
+    pub(crate) fn check_signers(
         &self,
         signers: SignerBitmap,
         proof: &CertificateProof,
@@ -759,7 +766,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
     }
 
     /// The bitmap range, one signature per signer, and quorum power.
-    fn check_shape(
+    pub(crate) fn check_shape(
         &self,
         signers: SignerBitmap,
         proof: &CertificateProof,
@@ -788,7 +795,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         Ok(power)
     }
 
-    fn check_signature(
+    pub(crate) fn check_signature(
         &self,
         index: usize,
         statement: &impl Statement,

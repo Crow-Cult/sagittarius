@@ -4,8 +4,13 @@
 //! ID, and every node of a network must hold the same bytes. Local settings are
 //! per-node and never hashed.
 
+mod app;
 mod genesis;
 mod local;
 
-pub use genesis::{GenesisBuilder, GenesisConfig, GenesisError, ValidatedGenesis};
+pub use app::AppExecutor;
+pub use genesis::{
+    Application, GenesisBuilder, GenesisConfig, GenesisError, MAX_PROTOCOL_VERSION,
+    ValidatedGenesis,
+};
 pub use local::{LocalSettings, LogLevel, UnknownLogLevel};

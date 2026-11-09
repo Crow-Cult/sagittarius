@@ -5,7 +5,7 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order-book specification](docs/orderbook.md) and its matching engine are done**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order book](docs/orderbook.md) is specified, built, and running on the devnet and in the simulator, with validator-certified state roots and certified checkpoint sync**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
@@ -16,7 +16,7 @@ refused by the lock. The deterministic adversarial simulator (M3) runs that
 reducer on every node with a safety journal, block store, toy key-value
 executor, seeded clients, network faults, crashes, and Byzantine validators,
 and checks the safety invariants after every event. It is the consensus MVP,
-not a deployable blockchain: the M4 node runtime runs validators over real sockets and disks, catches up lagging nodes, recovers from crashes, and fills blocks from a gossiped mempool fed over HTTP; the `sagittarius-node` binary and `scripts/devnet.py` run four validator processes locally. It is a devnet, not a production network: fixed membership, toy execution, and a [performance baseline](docs/m4-baseline.md) measured on one host over loopback. Hyperliquid is a
+not a deployable blockchain: the M4 node runtime runs validators over real sockets and disks, catches up lagging nodes, recovers from crashes, and fills blocks from a gossiped mempool fed over HTTP; the `sagittarius-node` binary and `scripts/devnet.py` run four validator processes locally. It is a devnet, not a production network: fixed membership, a spot exchange without a bridge or per-balance proofs, and a [performance baseline](docs/m4-baseline.md) measured on one host over loopback. Hyperliquid is a
 product and architectural inspiration; Sagittarius does not claim HyperBFT
 compatibility or equivalent performance.
 
@@ -61,7 +61,7 @@ spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour f
 cargo run -p sagittarius-sim --release -- all      # the M3 demo: every scenario and saved fault trace
 cargo run -p sagittarius-sim --release -- list     # scenarios; also: run NAME [--seed N] [--save PATH],
                                                    # replay PATH, sweep NAME --seeds N, minimize PATH
-python3 scripts/devnet.py                          # four validator processes; kill, restart, and check
+python3 scripts/devnet.py                          # four validator processes on the exchange; kill, restart, and check (--app key-value for the toy)
 python3 scripts/devnet.py --keep                   # the same, left running (endpoints are printed)
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
 ```
@@ -70,9 +70,9 @@ Running a validator by hand:
 
 ```sh
 sagittarius-node keygen --out v0/keys              # prints the validator ID and public keys
-sagittarius-node genesis --out genesis.hex --validator <consensus public key>:1 ...
+sagittarius-node genesis --out genesis.hex --validator <consensus public key>:1 ... --app exchange --fund-key <client public key>
 sagittarius-node run --config v0/node.toml         # see crates/node/src/config.rs for the fields
-sagittarius-node tx --genesis genesis.hex --key client/consensus.key --nonce 0 --put k=v
+sagittarius-node tx --genesis genesis.hex --key client/consensus.key --nonce 0 --place 0:bid:6500000:1:gtc
 curl -s localhost:26700/status; curl -s localhost:26700/metrics
 ```
 

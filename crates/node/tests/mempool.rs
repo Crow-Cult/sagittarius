@@ -225,3 +225,97 @@ async fn the_load_generator_feeds_batches_and_nodes_record_samples() {
         node.stop().await.unwrap();
     }
 }
+
+/// D-125: on the exchange, the load generator's orders commit as applied
+/// receipts, half of them resting and half taking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_load_generator_trades_on_the_exchange() {
+    use sagittarius_crypto::Blake3Hasher;
+    let accounts: Vec<_> = sagittarius_node::client::load_signers(9, 16)
+        .0
+        .iter()
+        .map(|s| sagittarius_types::account_id(&Blake3Hasher, &s.public_key()))
+        .collect();
+    let cluster = Cluster::exchange(
+        4,
+        "xload",
+        sagittarius_orderbook::ExchangeGenesis::devnet(accounts, 1 << 50, None),
+    );
+    let mut nodes = Vec::new();
+    for i in 0..4 {
+        nodes.push(cluster.start(i).await);
+    }
+    reach(&mut nodes[0], 2).await;
+    let genesis = cluster.dirs[0].0.with_extension("genesis.hex");
+    std::fs::write(&genesis, hex(&cluster.net.genesis().config().to_bytes())).unwrap();
+    let apis: Vec<String> = nodes
+        .iter()
+        .map(|n| n.api_addr.unwrap().to_string())
+        .collect();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_sagittarius-node"))
+        .args([
+            "load",
+            "--genesis",
+            genesis.to_str().unwrap(),
+            "--api",
+            &apis.join(","),
+        ])
+        .args([
+            "--rate",
+            "200",
+            "--duration",
+            "2",
+            "--accounts",
+            "16",
+            "--seed",
+            "9",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sent = summary["sent"].as_u64().unwrap();
+    assert_eq!(summary["rejected"], 0, "{summary}");
+    for node in &mut nodes {
+        node.wait_for(WAIT, |s| s.txs_committed >= sent)
+            .await
+            .unwrap_or_else(|s| panic!("{s:?}"));
+    }
+    let tip = nodes
+        .iter()
+        .map(|n| n.status().committed.get())
+        .min()
+        .unwrap();
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+    let exec = cluster.replay(0, tip);
+    let book = exec.exchange().unwrap();
+    book.audit().unwrap();
+    let fees = book.balance(
+        &book.config().fee_account(),
+        sagittarius_orderbook::DEVNET_USDC,
+    );
+    assert!(fees.available > 0, "takers traded and paid fees");
+    let resting = book
+        .orders(
+            sagittarius_orderbook::DEVNET_MARKET,
+            sagittarius_orderbook::Side::Bid,
+        )
+        .len()
+        + book
+            .orders(
+                sagittarius_orderbook::DEVNET_MARKET,
+                sagittarius_orderbook::Side::Ask,
+            )
+            .len();
+    assert!(
+        resting > 0 && (resting as u64) < sent,
+        "{resting} resting of {sent}"
+    );
+}

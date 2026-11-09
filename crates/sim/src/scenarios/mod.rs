@@ -82,6 +82,7 @@ pub fn check<Net: Network<ConsensusMsg>>(
     violations.extend(consensus::prefix_violations(&nodes));
     violations.extend(consensus::signing_violations(&nodes));
     violations.extend(consensus::root_violations(&nodes));
+    violations.extend(consensus::certificate_violations(&nodes));
     violations.extend(consensus::attribution_violations(&nodes));
     violations
 }
@@ -130,7 +131,9 @@ where
 /// - `crash.N = node@down..up` (or `node@down..` to stay down): node crash
 ///   and restart times in ms;
 /// - `lanes = n`: per-sender lane capacity (D-58);
-/// - `liveness = off`: skip the D-50 bound (for experiments).
+/// - `liveness = off`: skip the D-50 bound (for experiments);
+/// - `app = exchange`: the devnet exchange with every client funded and
+///   client 0 its faucet; clients send orders (D-126).
 ///
 /// Scenarios:
 /// - `healthy`: fixed `delay_ms`.
@@ -140,8 +143,8 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
     let scenario = fixture.scenario()?.to_string();
     let seed = fixture.seed()?;
     let powers: Vec<u64> = parse_list(fixture, "validators")?;
-    let setup = match fixture.get("timing") {
-        None => Setup::new(&powers),
+    let timing = match fixture.get("timing") {
+        None => None,
         Some(raw) => {
             let t: Vec<u64> = parse_list(fixture, "timing")?;
             let timing = match t[..] {
@@ -153,8 +156,19 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
                 _ => return Err(invalid("timing", raw)),
             };
             timing.validate().map_err(|_| invalid("timing", raw))?;
-            Setup::with_timing(&powers, timing)
+            Some(timing)
         }
+    };
+    let clients = ClientConfig::from_fixture(fixture)?;
+    let setup = match (fixture.get("app"), timing) {
+        (None | Some("key-value"), None) => Setup::new(&powers),
+        (None | Some("key-value"), Some(timing)) => Setup::with_timing(&powers, timing),
+        (Some("exchange"), timing) => Setup::exchange(
+            &powers,
+            timing.unwrap_or(Timing::DEFAULT),
+            clients.map_or(0, |c| c.clients),
+        ),
+        (Some(other), _) => return Err(invalid("app", other)),
     };
     let (roles, programs) = roles_from_fixture(fixture, powers.len())?;
     let run = Run {
@@ -162,7 +176,7 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
         seed,
         height: fixture.parse("height")?,
         limit: fixture.parse("limit_ms")?,
-        clients: ClientConfig::from_fixture(fixture)?,
+        clients,
         programs,
         crashes: crashes_from_fixture(fixture, roles.layout.len())?,
         lanes: match fixture.get("lanes") {
@@ -438,7 +452,16 @@ impl Run {
             cluster = cluster.with_lane_capacity(lanes);
         }
         if let Some(config) = self.clients {
-            cluster = cluster.with_source(Clients::new(config, *parts.net.context()));
+            let clients = Clients::new(config, *parts.net.context());
+            let exchange = matches!(
+                parts.net.genesis().application(),
+                sagittarius_config::Application::Exchange(_)
+            );
+            cluster = cluster.with_source(if exchange {
+                clients.for_exchange()
+            } else {
+                clients
+            });
         }
         // The bound runs from the later of GST and the last restart; nodes
         // that never restart count as faulty (D-50).

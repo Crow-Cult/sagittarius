@@ -50,3 +50,28 @@ pub async fn request(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))?
 }
+
+/// `SplitMix64`, for load-generator keys and values.
+pub fn mix(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The first `count` load accounts of `seed`, and the generator state after
+/// them; `genesis --fund` funds the same accounts (D-125).
+pub fn load_signers(seed: u64, count: usize) -> (Vec<sagittarius_crypto::Ed25519Signer>, u64) {
+    let mut state = seed;
+    let signers = (0..count)
+        .map(|_| {
+            let mut key = [0u8; 32];
+            for chunk in key.chunks_mut(8) {
+                chunk.copy_from_slice(&mix(&mut state).to_le_bytes());
+            }
+            sagittarius_crypto::Ed25519Signer::from_seed(key)
+        })
+        .collect();
+    (signers, state)
+}

@@ -3,9 +3,10 @@
 //! | Route | Request | Response |
 //! | --- | --- | --- |
 //! | `POST /tx` | `{"tx": "<hex of the canonical transaction>"}` | `200 {"id", "status": "admitted" \| "known"}`, or `400 {"error", "id"?}` |
-//! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "receipt"?}`, or `404 {"status": "unknown"}` |
+//! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "receipt"?}`, or `404 {"status": "unknown"}`; an exchange receipt also lists its `actions` (D-124) |
 //! | `GET /status` | | `200 {...}`: the node's [`Status`] |
 //! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
+//! | `GET /certificate/{height}` | | `200 {"height", "block_id", "commitment", "state_root", "signers", "bytes"}`: the state certificate (D-127), or `404` |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
@@ -74,6 +75,11 @@ pub(crate) enum ApiRequest {
         drain: bool,
         reply: oneshot::Sender<Value>,
     },
+    /// D-127: the stored state certificate at a height (canonical bytes).
+    Certificate {
+        height: u64,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
+    },
 }
 
 #[derive(Clone)]
@@ -82,6 +88,86 @@ struct Api {
     status: watch::Receiver<Status>,
     /// D-107: signatures are checked here, off the runtime loop.
     pre: crate::preverify::Preverify,
+}
+
+/// A receipt as JSON: its kind and bytes, and for the exchange (D-124) the
+/// expected and received nonces or one result per action.
+pub fn receipt_json(exchange: bool, receipt: &[u8]) -> Value {
+    use sagittarius_orderbook::ExchangeReceipt;
+    if !exchange {
+        let kind =
+            sagittarius_execution::Receipt::from_bytes(receipt).map_or("undecodable", |r| r.kind());
+        return json!({ "kind": kind, "bytes": hex(receipt) });
+    }
+    let Ok(decoded) = ExchangeReceipt::from_bytes(receipt) else {
+        return json!({ "kind": "undecodable", "bytes": hex(receipt) });
+    };
+    let mut out = json!({ "kind": decoded.kind(), "bytes": hex(receipt) });
+    match decoded {
+        ExchangeReceipt::Applied(results) => {
+            out["actions"] = results.iter().map(action_json).collect();
+        }
+        ExchangeReceipt::StaleNonce { expected, got }
+        | ExchangeReceipt::GappedNonce { expected, got } => {
+            out["expected"] = json!(expected);
+            out["got"] = json!(got);
+        }
+        ExchangeReceipt::BadSignature | ExchangeReceipt::Malformed => {}
+    }
+    out
+}
+
+fn order_json(id: sagittarius_orderbook::OrderId) -> Value {
+    json!({ "height": id.height, "tx_index": id.tx_index, "action_index": id.action_index })
+}
+
+fn action_json(result: &sagittarius_orderbook::ActionResult) -> Value {
+    use sagittarius_orderbook::{ActionResult, End, Reason};
+    match result {
+        ActionResult::Done => json!({ "result": "done" }),
+        ActionResult::Rejected(reason) => json!({
+            "result": "rejected",
+            "reason": match reason {
+                Reason::UnknownMarket => "unknown_market",
+                Reason::UnknownAsset => "unknown_asset",
+                Reason::TooSmall => "too_small",
+                Reason::Overflow => "overflow",
+                Reason::TooManyOrders => "too_many_orders",
+                Reason::BookFull => "book_full",
+                Reason::WouldTake => "would_take",
+                Reason::InsufficientBalance => "insufficient_balance",
+                Reason::UnknownOrder => "unknown_order",
+                Reason::NotOwner => "not_owner",
+                Reason::Unauthorized => "unauthorized",
+                Reason::ZeroAmount => "zero_amount",
+            },
+        }),
+        ActionResult::Placed {
+            order,
+            filled,
+            rested,
+            fills,
+            end,
+        } => json!({
+            "result": "placed",
+            "order": order_json(*order),
+            "filled": filled,
+            "rested": rested,
+            "end": match end {
+                End::Done => "done",
+                End::IocCancelled => "ioc_cancelled",
+                End::MatchLimit => "match_limit",
+            },
+            "fills": fills.iter().map(|f| json!({
+                "maker_order": order_json(f.maker_order),
+                "maker": hex(f.maker.as_bytes()),
+                "price": f.price,
+                "size": f.size,
+                "taker_fee": f.taker_fee,
+                "maker_fee": f.maker_fee,
+            })).collect::<Vec<_>>(),
+        }),
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -158,17 +244,13 @@ async fn lookup(State(api): State<Api>, Path(id): Path<String>) -> Response {
             "status": if in_flight { "in_flight" } else { "pending" },
         }))
         .into_response(),
-        Ok(Lookup::Committed { height, receipt }) => {
-            let kind = sagittarius_execution::Receipt::from_bytes(&receipt)
-                .map_or("undecodable", |r| r.kind());
-            Json(json!({
-                "id": id,
-                "status": "committed",
-                "height": height,
-                "receipt": { "kind": kind, "bytes": hex(&receipt) },
-            }))
-            .into_response()
-        }
+        Ok(Lookup::Committed { height, receipt }) => Json(json!({
+            "id": id,
+            "status": "committed",
+            "height": height,
+            "receipt": receipt_json(api.pre.exchange(), &receipt),
+        }))
+        .into_response(),
         Ok(Lookup::Unknown) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "id": id, "status": "unknown" })),
@@ -196,6 +278,9 @@ async fn status(State(api): State<Api>) -> Response {
         "journal_failed": s.journal_failed,
         "mempool": { "txs": s.mempool_txs, "bytes": s.mempool_bytes },
         "txs_committed": s.txs_committed,
+        "certified": s.certified,
+        "state_certs": s.state_certs,
+        "synced_from": s.synced_from,
     }))
     .into_response()
 }
@@ -215,6 +300,50 @@ async fn block(State(api): State<Api>, Path(height): Path<u64>) -> Response {
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "height": height, "status": "not finalized" })),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+/// D-127: the state certificate at a certified height: its claim, its
+/// signers by canonical index, and its canonical bytes.
+async fn certificate(State(api): State<Api>, Path(height): Path<u64>) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Certificate { height, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    let decoded = |bytes: &[u8]| {
+        sagittarius_types::decode_exact::<sagittarius_types::StateCertificate>(
+            bytes,
+            sagittarius_types::DecodeLimits::new(0, 0),
+        )
+        .ok()
+    };
+    match answer.await {
+        Ok(Some(bytes)) => match decoded(&bytes) {
+            Some(cert) => Json(json!({
+                "height": cert.claim.height.get(),
+                "block_id": hex(cert.claim.block_id.as_bytes()),
+                "commitment": cert.claim.commitment,
+                "state_root": hex(cert.claim.state_root.as_bytes()),
+                "signers": cert.signers.iter().collect::<Vec<_>>(),
+                "bytes": hex(&bytes),
+            }))
+            .into_response(),
+            None => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored certificate undecodable",
+            ),
+        },
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "height": height, "status": "not certified here" })),
         )
             .into_response(),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
@@ -315,7 +444,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 23] = [
+    let rows: [(&str, &str, &str, u64); 25] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -444,6 +573,18 @@ pub fn render_metrics(s: &Status) -> String {
             s.queue_dropped,
         ),
         (
+            "certified_height",
+            "gauge",
+            "Highest height with a state certificate (D-127).",
+            s.certified,
+        ),
+        (
+            "state_certificates_total",
+            "counter",
+            "State certificates formed.",
+            s.state_certs,
+        ),
+        (
             "unhealthy",
             "gauge",
             "1 if halted or the journal failed.",
@@ -486,6 +627,7 @@ pub(crate) async fn serve(
         .route("/tx/{id}", get(lookup))
         .route("/status", get(self::status))
         .route("/block/{height}", get(block))
+        .route("/certificate/{height}", get(certificate))
         .route("/metrics", get(metrics))
         .route("/txs", post(submit_many))
         .route("/samples", get(get_samples))
@@ -522,7 +664,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 23);
+        assert_eq!(text.lines().count(), 3 * 25);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

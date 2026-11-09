@@ -8,11 +8,14 @@
 //!   the safety rules, and the tree to the protocol's transition table.
 //! - [`serve_committed`] (D-83): the answer to a committed-range request,
 //!   from any [`sagittarius_types::BlockStore`].
+//! - [`StateCertifier`] (D-127): state votes into state certificates, and
+//!   own roots checked against them; outside the reducer.
 //!
 //! Deterministic and free of I/O: ordered maps only, no clock, no randomness.
 //! Depends on `sagittarius-types`, `sagittarius-safety`, and
 //! `sagittarius-pacemaker`.
 
+pub mod certify;
 mod orphans;
 mod reducer;
 pub mod reputation;
@@ -20,6 +23,7 @@ mod sync;
 mod tree;
 mod votes;
 
+pub use certify::{Certified, StateCertifier};
 pub use reducer::{ConsensusState, Effect, Engine, FinalityRecord, Input, Transition, VOTE_WINDOW};
 pub use reputation::{Activity, ChainMeta, FixedLeader, ProposerRule, Reputation, WINDOW};
 pub use sync::serve_committed;

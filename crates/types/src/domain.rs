@@ -22,10 +22,12 @@ pub enum Domain {
     NetworkIdentity,
     /// One element of the state root's multiset hash (D-99).
     StateElement,
+    /// A validator's vote for the state root at a certified height (D-127).
+    StateSignature,
 }
 
 impl Domain {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -41,6 +43,7 @@ impl Domain {
         Self::StateRoot,
         Self::NetworkIdentity,
         Self::StateElement,
+        Self::StateSignature,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -60,6 +63,7 @@ impl Domain {
             Self::StateRoot => "sagittarius 2026-11-04 v0 state-root",
             Self::NetworkIdentity => "sagittarius 2026-11-04 v0 network-identity",
             Self::StateElement => "sagittarius 2026-11-04 v0 state-element",
+            Self::StateSignature => "sagittarius 2026-11-07 v0 state-signature",
         }
     }
 }

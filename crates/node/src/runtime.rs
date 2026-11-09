@@ -7,6 +7,12 @@
 //! (its tip checked against the tip's commit proof), rebuild the executor by
 //! replaying finalized blocks through anchored ranges, root the reducer at
 //! the store's tip, start the transport, and feed `Start`.
+//!
+//! Before that, a node far behind its peers' newest certified checkpoint
+//! fetches it and makes it its finalized base (D-130). After executing each
+//! certified height it signs and sends its state root, and assembles the
+//! certificates others' votes form (D-127); its own root disagreeing with a
+//! certificate stops it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -17,10 +23,10 @@ use std::time::Duration;
 
 use sagittarius_config::ValidatedGenesis;
 use sagittarius_consensus::{
-    ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits, WINDOW, serve_committed,
+    Certified, ConsensusState, Effect, Engine, FinalityRecord, Input, StateCertifier, TreeLimits,
+    WINDOW, serve_committed,
 };
 use sagittarius_crypto::{Blake3Hasher, CachedVerifier, Ed25519Signer, Ed25519Verifier};
-use sagittarius_execution::{BodyLimits, KvExecutor};
 use sagittarius_mempool::{Mempool, MempoolLimits, TxState};
 use sagittarius_network::{
     Config as NetConfig, FrameLimits, Identity, Inbound, Local, NoiseKeys, Transport,
@@ -30,10 +36,11 @@ use sagittarius_safety::{SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_storage::journal::COMPACT_AT;
 use sagittarius_storage::{BlockDb, DataDir, DbError, DirError, Journal, JournalError};
 use sagittarius_types::{
-    BlockId, BlockStore, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
-    ExecutorSnapshot, FetchId, Height, InlinePayload, ParentRef, Payload, RequestId, Round,
-    SafetyJournal, SyncKind, SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId,
-    account_id,
+    BlockId, BlockStore, COMMITMENT_LTHASH, CommitId, ConsensusMsg, DecodeLimits, Digest, Encode,
+    EpochNumber, ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height, InlinePayload,
+    ParentRef, Payload, RequestId, Round, SafetyJournal, StateCertificate, StateClaim, StateVote,
+    SyncKind, SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId, account_id,
+    decode_exact, is_certified_height,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -68,8 +75,12 @@ pub struct NodeSpec {
     pub api: Option<SocketAddr>,
     pub mempool: MempoolLimits,
     /// Write an executor snapshot after every finalized height divisible by
-    /// this (D-100); 0 disables checkpoints.
+    /// this (D-100); 0 disables checkpoints. A multiple of
+    /// `CERTIFY_EVERY` makes every checkpoint certified (D-128).
     pub checkpoint_every: u64,
+    /// D-130: at start-up, sync from a peer's certified checkpoint more than
+    /// this many blocks above the local tip; 0 disables.
+    pub snapshot_sync_gap: u64,
 }
 
 impl fmt::Debug for NodeSpec {
@@ -102,6 +113,7 @@ impl NodeSpec {
             api: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
             mempool: MempoolLimits::DEFAULT,
             checkpoint_every: CHECKPOINT_EVERY,
+            snapshot_sync_gap: CHECKPOINT_EVERY,
         }
     }
 }
@@ -196,6 +208,13 @@ pub struct Status {
     pub peers_connected: usize,
     /// Frames dropped on full peer queues (D-77).
     pub queue_dropped: u64,
+    /// D-127: the highest height with a state certificate, and certificates
+    /// formed since start.
+    pub certified: u64,
+    pub state_certs: u64,
+    /// D-130: the certified checkpoint height this node synced from at
+    /// start-up, 0 if none.
+    pub synced_from: u64,
 }
 
 /// A running node.
@@ -312,7 +331,8 @@ impl LeaderSchedule for GenesisLeaders<'_> {
 
 type Validator<'a> = sagittarius_types::BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
 type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, GenesisLeaders<'a>>;
-type Exec = KvExecutor<Blake3Hasher, CachedVerifier>;
+/// The executor genesis names (D-123).
+type Exec = sagittarius_config::AppExecutor<Blake3Hasher, CachedVerifier>;
 
 /// What start-up recovered (D-85).
 /// Recently committed transactions: height and receipt (D-88), bounded.
@@ -388,13 +408,7 @@ fn boot<'a>(
     .map_err(|e| NodeError::Recovery(format!("safety journal: {e}")))?;
     let store = BlockDb::open(&dir.blocks_path(), genesis.block_validator(verifier))?;
     let (tip, tip_id) = store.finalized_tip()?;
-    let mut executor = KvExecutor::new(
-        Blake3Hasher,
-        signatures.clone(),
-        *genesis.context(),
-        *genesis.limits(),
-        BodyLimits::DEFAULT,
-    );
+    let mut executor = Exec::new(genesis, Blake3Hasher, signatures.clone());
     let mut committed = ParentRef::genesis(genesis.genesis_id());
     let mut index = CommitIndex::default();
     let mut last_result = None;
@@ -531,6 +545,7 @@ async fn start_transport(
         .map_err(NodeError::Transport)
 }
 
+#[allow(clippy::too_many_lines)] // start-up, in order (D-85, D-130)
 async fn run(
     spec: NodeSpec,
     ready: oneshot::Sender<(ValidatorId, SocketAddr, Option<SocketAddr>)>,
@@ -551,10 +566,13 @@ async fn run(
     let engine = Engine::new(&validator, &leaders);
     // D-106: one signature memory for the mempool and the executor.
     let signatures = CachedVerifier::default();
+    let (transport, mut inbox) = start_transport(&spec, genesis, me).await?;
+    // D-130: far behind a certified checkpoint, start from it.
+    let synced =
+        crate::checkpoint_sync::at_start(&spec, genesis, &transport, &mut inbox, me).await?;
     let boot = boot(&spec, genesis, &verifier, &signatures, me)?;
     let pre = crate::preverify::Preverify::new(genesis, signatures.clone());
 
-    let (transport, inbox) = start_transport(&spec, genesis, me).await?;
     // D-107: gossiped and proposed transactions are checked off the loop.
     let mut inbox = crate::preverify::stage(inbox, pre.clone());
     let local_addr = transport.local_addr();
@@ -607,14 +625,18 @@ async fn run(
         committed: boot.index,
         samples: crate::samples::Samples::default(),
         checkpoint_every: spec.checkpoint_every,
+        me,
+        certifier: StateCertifier::new(),
         status: Status {
             replayed: boot.replayed,
             checkpoint: boot.checkpoint.get(),
             state_root: boot.last_result.map(|r| r.state_root),
+            synced_from: synced.map_or(0, Height::get),
             ..Status::default()
         },
         _dir: boot.dir,
     };
+    rt.adopt_stored_certificate();
     tracing::info!(
         validator = %me,
         listen = %local_addr,
@@ -669,6 +691,9 @@ struct Runtime<'a> {
     status: Status,
     /// D-100: checkpoint interval in finalized blocks; 0 disables.
     checkpoint_every: u64,
+    /// D-127: this validator, and the state certificates it assembles.
+    me: ValidatorId,
+    certifier: StateCertifier,
     /// Held for the node's lifetime: the lock on the data directory.
     _dir: DataDir,
 }
@@ -688,7 +713,7 @@ impl Runtime<'_> {
             tokio::select! {
                 _ = stop.changed() => return Ok(()),
                 inbound = inbox.recv() => match inbound {
-                    Some(inbound) => self.receive(inbound),
+                    Some(inbound) => self.receive(inbound)?,
                     None => return Ok(()),
                 },
                 Some(request) = api.recv() => self.request(request),
@@ -865,6 +890,9 @@ impl Runtime<'_> {
             ApiRequest::Block { height, reply } => {
                 let _ = reply.send(self.store.finalized_at(Height::new(height)).ok().flatten());
             }
+            ApiRequest::Certificate { height, reply } => {
+                let _ = reply.send(self.store.state_cert(Height::new(height)).ok().flatten());
+            }
             ApiRequest::Lookup { id, reply } => {
                 let answer = if let Some((height, receipt)) = self.committed.txs.get(&id) {
                     Lookup::Committed {
@@ -923,7 +951,8 @@ impl Runtime<'_> {
     }
 
     /// D-84: a sync answer reaches the reducer only from the peer asked.
-    fn receive(&mut self, inbound: Inbound) {
+    /// State votes and checkpoint requests are handled here (D-127, D-130).
+    fn receive(&mut self, inbound: Inbound) -> Result<(), NodeError> {
         let from = inbound.from;
         let msg = inbound.msg;
         match &msg {
@@ -932,8 +961,20 @@ impl Runtime<'_> {
                 for tx in &payload.transactions {
                     self.admit(tx, false);
                 }
-                return;
+                return Ok(());
             }
+            ConsensusMsg::StateVote(vote) => return self.on_state_vote(vote),
+            ConsensusMsg::SnapshotRequest(request) => {
+                let response = crate::checkpoint_sync::offer(&self.store, self.genesis, request);
+                if response.offer.is_some() {
+                    tracing::info!(to = %from, "serving a certified checkpoint");
+                }
+                let _ = self
+                    .transport
+                    .send(&from, &ConsensusMsg::SnapshotResponse(response));
+                return Ok(());
+            }
+            ConsensusMsg::SnapshotResponse(_) => return Ok(()),
             ConsensusMsg::Proposal(p) => self.mempool.observe_proposal(
                 p.block.payload.transactions.iter().map(Vec::as_slice),
                 p.block.header.round,
@@ -943,9 +984,95 @@ impl Runtime<'_> {
         if let ConsensusMsg::SyncResponse(r) = &msg
             && !self.fetches.answer(FetchId::new(r.request_id.get()), from)
         {
-            return;
+            return Ok(());
         }
         self.pending.push_back(Input::Message { from, msg });
+        Ok(())
+    }
+
+    /// D-127: after executing a certified height, sign the state root, send
+    /// it to every validator, and count it towards the certificate.
+    fn certify_own(
+        &mut self,
+        block: &ValidatedBlock,
+        result: &ExecutionResult,
+    ) -> Result<(), NodeError> {
+        if !is_certified_height(block.height()) {
+            return Ok(());
+        }
+        let claim = StateClaim {
+            height: block.height(),
+            block_id: block.id(),
+            commitment: COMMITMENT_LTHASH,
+            state_root: result.state_root,
+        };
+        let vote = StateVote::sign(
+            self.signer,
+            *self.genesis.context(),
+            EpochNumber::ZERO,
+            claim,
+            self.me,
+        );
+        let _ = self.transport.broadcast(&ConsensusMsg::StateVote(vote));
+        let outcome = self.certifier.own(claim);
+        self.on_certified(outcome)?;
+        self.on_state_vote(&vote)
+    }
+
+    fn on_state_vote(&mut self, vote: &StateVote) -> Result<(), NodeError> {
+        let genesis = self.genesis;
+        let certs = genesis.cert_verifier(&Ed25519Verifier);
+        let Ok(verified) = certs.verify_state_vote(vote) else {
+            return Ok(());
+        };
+        let outcome = self
+            .certifier
+            .add(&certs, verified, self.executor.applied_height());
+        self.on_certified(outcome)
+    }
+
+    fn on_certified(&mut self, outcome: Certified) -> Result<(), NodeError> {
+        match outcome {
+            Certified::Nothing => Ok(()),
+            Certified::Formed(cert) => {
+                let height = cert.claim().height;
+                self.store
+                    .put_state_cert(height, &cert.cert().to_canonical_bytes())?;
+                self.status.certified = self.status.certified.max(height.get());
+                self.status.state_certs += 1;
+                tracing::debug!(height = height.get(), "state certified");
+                Ok(())
+            }
+            Certified::Diverged { ours, certified } => {
+                tracing::error!(
+                    height = ours.height.get(),
+                    ours = %ours.state_root,
+                    certified = %certified.state_root,
+                    "own state root differs from the certificate: stopping"
+                );
+                self.status.halted = true;
+                Err(NodeError::Execution(format!(
+                    "state root at height {} differs from its certificate",
+                    ours.height
+                )))
+            }
+        }
+    }
+
+    /// The newest stored certificate, verified, so the status and the
+    /// comparison with own roots start from it.
+    fn adopt_stored_certificate(&mut self) {
+        let Ok(Some((height, bytes))) = self.store.latest_state_cert() else {
+            return;
+        };
+        let certs = self.genesis.cert_verifier(&Ed25519Verifier);
+        let cert = decode_exact::<StateCertificate>(&bytes, DecodeLimits::new(0, 0))
+            .ok()
+            .and_then(|c| certs.verify_state_cert(&c).ok());
+        if let Some(cert) = cert.filter(|c| c.claim().height == height) {
+            self.status.certified = height.get();
+            self.certifier.adopt(cert);
+        }
     }
 
     fn delta(&self) -> Duration {
@@ -1120,6 +1247,7 @@ impl Runtime<'_> {
                     self.status.state_root = Some(result.state_root);
                     self.record_committed(block, &result);
                     self.checkpoint(block.height())?;
+                    self.certify_own(block, &result)?;
                     last = Some(result);
                 }
                 if let Some(result) = last {

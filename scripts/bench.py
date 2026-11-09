@@ -2,9 +2,11 @@
 """Measures the M4 performance baseline and writes docs/m4-baseline.md (D-94 to D-97).
 
 Conditions (D-94): four equal validators as release-build processes on this
-host over loopback, default genesis timing and limits. Workload (D-95): the
-`sagittarius-node load` generator, open loop, 256 fresh accounts per step,
-rates stepping up until a target fails. Targets (D-96), fixed before any
+host over loopback, default genesis timing and limits. Workload (D-95, D-125):
+the `sagittarius-node load` generator, open loop, fresh accounts per step
+(funded at genesis), rates stepping up until a target fails. On the exchange
+(the default) each transaction is one order: half rest near the middle, half
+are IOC takers. Targets (D-96), fixed before any
 measurement:
 
 - sustained >= 1,000 tx/s with submission-to-receipt p99 <= 2 s;
@@ -20,6 +22,7 @@ throughput and catch-up are measured here.
     scripts/bench.py                  full baseline; writes docs/m4-baseline.md
     scripts/bench.py --smoke          about a minute, no targets, no report (CI)
     scripts/bench.py --binary PATH    use an existing binary
+    scripts/bench.py --app key-value  the toy key-value application instead
 
 Standard library only; reuses scripts/devnet.py.
 """
@@ -52,6 +55,25 @@ TARGETS = {
     "catchup_s": 10,
 }
 RATES = [500, 1000, 2000, 4000, 8000, 16000]
+
+WORKLOAD = {
+    "exchange": "one order per transaction on the devnet BTC/USDC market (D-125): half "
+    "GTC limit orders 1 to 20 ticks from the middle, half IOC takers 25 ticks past it, "
+    "1 to 5 lots, about 180 bytes; accounts funded at genesis",
+    "key-value": "about 150-byte put transactions",
+}
+
+
+def accounts(rate):
+    """D-108: the generator's default account count for `rate`."""
+    return max(256, -(-rate // 8))
+
+
+def funding(rates, recovery_seed=2000):
+    """`SEED:COUNT` for every load step's accounts and the recovery step's."""
+    entries = [f"{1000 + i}:{accounts(rate)}" for i, rate in enumerate(rates)]
+    entries.append(f"{recovery_seed}:{accounts(max(rates) // 2)}")
+    return entries
 
 
 def log(message):
@@ -320,7 +342,7 @@ def report(cond, steps, out, seconds, recovery=None):
         f"| Genesis timing | {cond['timing']} |",
         "| Limits | protocol defaults (10,000 transactions and 4 MiB per block) |",
         f"| Workload | open-loop `sagittarius-node load`, fresh accounts per step (at least "
-        f"256, and rate / 8), about 150-byte put transactions, {seconds} s per step; each "
+        f"256, and rate / 8), {WORKLOAD[cond['app']]}, {seconds} s per step; each "
         "account sends to one of the four validators in order, in batches every 50 ms, and "
         "transactions refused for the nonce window or a full pool are resent with back-off "
         "for up to 30 s (D-108) |",
@@ -387,6 +409,8 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="short run, no targets, no report")
     parser.add_argument("--duration", type=int, default=20, help="seconds per throughput step")
     parser.add_argument("--dir", type=Path, help="working directory (kept)")
+    parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
+                        help="the application genesis names (D-123, D-125)")
     args = parser.parse_args()
 
     smoke = args.smoke
@@ -394,15 +418,16 @@ def main():
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-bench-"))
     workdir.mkdir(parents=True, exist_ok=True)
     timing = [] if not smoke else devnet.FAST
-    nodes, genesis, _ = devnet.setup(binary.resolve(), workdir.resolve(), timing=timing)
+    rates = [200] if smoke else RATES
+    nodes, genesis, _ = devnet.setup(binary.resolve(), workdir.resolve(), timing=timing,
+                                     app=args.app, fund=funding(rates))
     for node in nodes:
         node.start()
     ok = True
     try:
         devnet.wait("the validators to finalize", lambda: all(n.committed() >= 3 for n in nodes))
         seconds = 5 if smoke else args.duration
-        steps = throughput(binary, genesis, nodes, [200] if smoke else RATES, seconds,
-                           judge=not smoke)
+        steps = throughput(binary, genesis, nodes, rates, seconds, judge=not smoke)
         recovery = None
         if not smoke and steps and not steps[-1]["pass"]:
             # D-110: the last step overloaded the cluster; it must recover.
@@ -415,8 +440,9 @@ def main():
         if smoke:
             log("smoke run complete")
         else:
-            ok = report(conditions("Δ 250 ms, base 1 s, cap 30 s (defaults)"), steps, out,
-                        seconds, recovery)
+            cond = conditions("Δ 250 ms, base 1 s, cap 30 s (defaults)")
+            cond["app"] = args.app
+            ok = report(cond, steps, out, seconds, recovery)
     except Exception as error:  # noqa: BLE001 - report and fail
         log(f"FAILED: {error}")
         for node in nodes:

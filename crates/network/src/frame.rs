@@ -6,15 +6,21 @@
 
 use std::fmt;
 
-use sagittarius_types::{ConsensusMsg, DecodeError, Encode, ProtocolLimits, decode_exact_with};
+use sagittarius_types::{
+    ConsensusMsg, DecodeError, Encode, MAX_SNAPSHOT_BYTES, ProtocolLimits, decode_exact_with,
+};
 
 /// Largest TC: epoch, view, bitmap, proof tag, one signature per validator.
 const MAX_TC_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 32;
+/// Height, block ID, commitment, root.
+const STATE_CLAIM_BYTES: u64 = 8 + 32 + 1 + 32;
+/// Largest state certificate: a QC with the claim in place of view and block.
+const MAX_STATE_CERT_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 8 - 32 + STATE_CLAIM_BYTES;
 
 /// Per-kind caps on a frame body, from genesis limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
-    caps: [u64; 8],
+    caps: [u64; 11],
     limits: ProtocolLimits,
 }
 
@@ -38,6 +44,18 @@ impl FrameLimits {
             1 + limits.max_sync_response_bytes(),
             // Transactions (D-87): a payload at its limits.
             1 + 4 + 4 * u64::from(limits.max_block_txs) + u64::from(limits.max_payload_bytes),
+            // StateVote (D-127): epoch, claim, voter, signature.
+            1 + 8 + STATE_CLAIM_BYTES + 32 + 64,
+            // SnapshotRequest (D-130): ID and height.
+            1 + 8 + 8,
+            // SnapshotResponse (D-130): a certificate, a snapshot, and a
+            // committed range.
+            1 + 8
+                + 1
+                + MAX_STATE_CERT_BYTES
+                + 4
+                + MAX_SNAPSHOT_BYTES
+                + limits.max_sync_response_bytes(),
         ];
         Self { caps, limits }
     }
@@ -194,6 +212,27 @@ mod tests {
                 tip_qc: Some(qc),
             }),
             ConsensusMsg::Transactions(Payload::new(vec![vec![7; 300], vec![8; 20]])),
+            // D-127, D-130.
+            ConsensusMsg::StateVote(sagittarius_types::StateVote::sign(
+                net.signer(0),
+                *net.context(),
+                sagittarius_types::EpochNumber::ZERO,
+                sagittarius_types::StateClaim {
+                    height: sagittarius_types::Height::new(10),
+                    block_id: chain[0].id(),
+                    commitment: sagittarius_types::COMMITMENT_LTHASH,
+                    state_root: sagittarius_types::Digest::new([4; 32]),
+                },
+                net.id(0),
+            )),
+            ConsensusMsg::SnapshotRequest(sagittarius_types::SnapshotRequest {
+                request_id: RequestId::new(4),
+                above: sagittarius_types::Height::new(1_000),
+            }),
+            ConsensusMsg::SnapshotResponse(sagittarius_types::SnapshotResponse {
+                request_id: RequestId::new(4),
+                offer: None,
+            }),
         ]
     }
 
@@ -234,8 +273,8 @@ mod tests {
         d.push(&frame(0, &[]));
         assert_eq!(d.next_frame(), Err(FrameError::Empty));
         let mut d = Decoder::new(limits);
-        d.push(&frame(10, &[9]));
-        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(9)));
+        d.push(&frame(10, &[11]));
+        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(11)));
         // A transaction batch larger than a block payload is refused.
         let mut d = Decoder::new(limits);
         d.push(&frame(

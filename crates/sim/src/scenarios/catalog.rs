@@ -186,6 +186,38 @@ pub fn catalog() -> Vec<Fixture> {
                 (&format!("min_led.{low}"), "75"),
             ],
         ),
+        // D-126: the exchange under the same faults; every node's book must
+        // match and keep the engine invariants after every block. D-127:
+        // nodes certify their roots; certificates must agree with each
+        // other and with every node's own root.
+        with(
+            scenario("exchange-healthy", 23, &four, 40),
+            &[("app", "exchange")],
+        ),
+        with(
+            scenario("exchange-crashes", 24, &four, 60),
+            &[
+                ("app", "exchange"),
+                ("crash.0", "0@500..900"),
+                ("crash.1", "1@1500..1700"),
+                ("crash.2", "2@2500..2510"),
+                ("crash.3", "3@3500..3501"),
+            ],
+        ),
+        with(
+            scenario("exchange-lagging", 25, &lagging, 250),
+            &[
+                ("app", "exchange"),
+                ("crash.0", &format!("{low}@300..8000")),
+            ],
+        ),
+        with(
+            scenario("exchange-byzantine-leader", 26, &four, 30),
+            &[
+                ("app", "exchange"),
+                ("byzantine.3", "split=0 withhold=votes"),
+            ],
+        ),
         with(
             scenario("beyond-the-bound", 18, &four, 30),
             &[
@@ -246,6 +278,18 @@ pub fn about(name: &str) -> &'static str {
         }
         "twins-livelessness" => "The same attack with Twins showing proposals to different nodes.",
         "resource-flood" => "One node sends everything 200 times into 64-message lanes.",
+        "exchange-healthy" => {
+            "The devnet exchange on four equal validators: clients trade, cancel, transfer and mint; roots certified every ten heights."
+        }
+        "exchange-crashes" => {
+            "The exchange while every node crashes once and resumes from its journal and block store."
+        }
+        "exchange-lagging" => {
+            "The exchange's low-stake node falls over 128 blocks behind and catches up by range sync."
+        }
+        "exchange-byzantine-leader" => {
+            "The exchange with a Byzantine leader that shows proposals to one node and withholds votes."
+        }
         "beyond-the-bound" => {
             "Experiment: two Byzantine validators of four (3B >= W). Expected to fork."
         }

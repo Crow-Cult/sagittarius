@@ -358,6 +358,9 @@ GenesisConfig = protocol_version u16
               ‖ delta_ms u64 ‖ base_ms u64 ‖ cap_ms u64
               ‖ max_tx_bytes u32 ‖ max_block_txs u32 ‖ max_payload_bytes u32
               ‖ max_sync_blocks u32
+              ‖ application                         (protocol version 1 only, D-123:
+                                                     0x00 key-value | 0x01 ‖ ExchangeGenesis,
+                                                     see orderbook.md)
 chain_id      = BLAKE3(ProtocolConfig domain, GenesisConfig)
 
 GenesisHeader = BlockHeader with parent_id = 0^32, height 0, round 0, epoch 0,
@@ -406,6 +409,8 @@ Block        = BlockHeader ‖ Payload
 ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 TimeoutMsg | 0x03 TimeoutCertificate
              | 0x04 NewView | 0x05 SyncRequest | 0x06 SyncResponse
              | 0x07 Transactions (Payload; D-87: client transactions, not consensus data)
+             | 0x08 StateVote | 0x09 SnapshotRequest | 0x0A SnapshotResponse
+               (D-127, D-130: outside consensus; the reducer ignores them)
 ```
 
 An ancestors request asks for `block_id` and up to `max - 1` of its ancestors,
@@ -430,6 +435,41 @@ Decoding applies the genesis limits before allocating: payload entry count, entr
 length, and total payload bytes; sync block count; and the signature count, which
 is the bitmap's popcount and so at most 128. The transport below authenticates
 the sender and binds each session to the chain.
+
+### State certificates and checkpoint sync (D-127 to D-130)
+
+```text
+StateClaim       = height u64 ‖ block_id [32] ‖ commitment u8 ‖ state_root [32]
+StateStatement   = context ‖ epoch u64 ‖ StateClaim
+signature        = Ed25519(BLAKE3(StateSignature domain, StateStatement))
+StateVote        = epoch u64 ‖ StateClaim ‖ voter [32] ‖ signature [64]
+StateCertificate = epoch u64 ‖ StateClaim ‖ signers SignerBitmap ‖ proof   (as a QC's)
+SnapshotRequest  = request_id u64 ‖ above u64
+SnapshotResponse = request_id u64 ‖ (0x00 | 0x01 ‖ StateCertificate ‖ snapshot Bytes
+                   ‖ blocks Vec<Block> ‖ tip_qc QuorumCertificate)
+```
+
+Heights divisible by `CERTIFY_EVERY = 10` are certified (D-128). After
+executing one, every validator signs its claim and sends the vote to every
+validator; each node assembles a certificate once votes from a quorum of stake
+agree on one claim, stores it, and stops if its own claim at that height
+differs (D-127). Commitment 1 is the state root `BLAKE3(StateRoot, height ‖
+block_id ‖ accumulator)` of D-99 and D-124 (D-129). Votes for a height already
+certified, more than 1,000 heights ahead of the node, or a second vote from one
+validator for one height are dropped. Nothing here feeds the reducer, so the
+safety argument and the TLA+ model are unchanged; a certificate's trust is a
+quorum's, exactly as a QC's.
+
+A checkpoint offer (D-130) carries the certificate, the `ExecutorSnapshot`
+bytes at its height (at most 128 MiB), and a committed range in the D-66
+format from `W - 1` heights below it to a batch tip and the tip's child. The
+receiver checks the certificate, the range by anchored validation and the
+commit rule, that the certified block is in the range, that the range holds
+the `W` blocks up to the checkpoint (or starts at height 1), and that the
+snapshot restores to the certified root; it then replaces its finalized
+history with the range. At start-up a node asks connected peers in turn for
+a checkpoint more than `snapshot_sync_gap` above its tip and takes the first
+that checks.
 
 ### Transport (D-75 to D-77)
 

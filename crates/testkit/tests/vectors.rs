@@ -5,9 +5,11 @@ use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
 use sagittarius_execution::{Body, BodyLimits, KvState, Op, Receipt};
 use sagittarius_testkit::{TestNetwork, signer};
 use sagittarius_types::{
-    ConsensusMsg, Domain, Encode, EpochNumber, Height, JournalSequence, NewView, ParentCertificate,
-    Payload, ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest,
-    SyncResponse, TimeoutMsg, Transaction, account_id, decode_exact_with, genesis_header,
+    COMMITMENT_LTHASH, ConsensusMsg, Domain, Encode, EpochNumber, Height, JournalSequence, NewView,
+    ParentCertificate, Payload, ProposalStatement, ProtocolLimits, RequestId, Round,
+    SnapshotRequest, SnapshotResponse, StateClaim, StateStatement, StateVote, SyncKind,
+    SyncRequest, SyncResponse, TimeoutMsg, Transaction, account_id, decode_exact_with,
+    genesis_header,
 };
 
 const VECTORS: &str = include_str!("vectors/v0.txt");
@@ -296,6 +298,65 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
             b"sagittarius journal",
         ),
     );
+
+    // State certificates (D-127 to D-129).
+    let claim = StateClaim {
+        height: Height::new(10),
+        block_id: block1_id,
+        commitment: COMMITMENT_LTHASH,
+        state_root: snapshot.state_root,
+    };
+    let statement = StateStatement {
+        context: *context,
+        epoch: EpochNumber::ZERO,
+        claim,
+    };
+    let certs = net.genesis().cert_verifier(&Ed25519Verifier);
+    let votes: Vec<_> = (0..net.len())
+        .map(|i| StateVote::sign(net.signer(i), *context, EpochNumber::ZERO, claim, net.id(i)))
+        .collect();
+    let verified: Vec<_> = votes
+        .iter()
+        .map(|v| certs.verify_state_vote(v).expect("state vote verifies"))
+        .collect();
+    let cert = certs
+        .assemble_state_cert(&verified)
+        .expect("a full certificate");
+    certs
+        .verify_state_cert(cert.cert())
+        .expect("certificate verifies");
+    emit("state_statement", &statement.to_canonical_bytes());
+    emit(
+        "state_digest",
+        digest(Domain::StateSignature, &statement.to_canonical_bytes()).as_bytes(),
+    );
+    emit("state_vote", &votes[0].to_canonical_bytes());
+    emit("state_certificate", &cert.cert().to_canonical_bytes());
+    for (name, message) in [
+        ("msg_state_vote", ConsensusMsg::StateVote(votes[0])),
+        (
+            "msg_snapshot_request",
+            ConsensusMsg::SnapshotRequest(SnapshotRequest {
+                request_id: RequestId::new(4),
+                above: Height::new(1_000),
+            }),
+        ),
+        (
+            "msg_snapshot_response_none",
+            ConsensusMsg::SnapshotResponse(SnapshotResponse {
+                request_id: RequestId::new(4),
+                offer: None,
+            }),
+        ),
+    ] {
+        let bytes = message.to_canonical_bytes();
+        assert_eq!(
+            decode_exact_with::<ConsensusMsg>(&bytes, &ProtocolLimits::DEFAULT),
+            Ok(message),
+            "{name} round-trips"
+        );
+        emit(name, &bytes);
+    }
     out
 }
 

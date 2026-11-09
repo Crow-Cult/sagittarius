@@ -5,15 +5,19 @@ Builds `sagittarius-node`, generates keys and a genesis, starts four validator
 processes on localhost, submits transactions over HTTP, kills one validator
 with SIGKILL, keeps submitting, restarts it, and checks that:
 
-- every transaction commits with an `applied` receipt;
+- every transaction commits with an `applied` receipt, the same on every node;
+  on the exchange (the default, D-125) the client is funded at genesis and is
+  the faucet, rests asks and mints, and no action is rejected;
 - the restarted validator recovers and catches up;
 - every node reports the same finalized block at common heights;
+- every node holds the same state certificate at a common certified height (D-127);
 - the survivors stop cleanly on SIGTERM.
 
     scripts/devnet.py                 build, run the checks, stop (CI smoke test)
     scripts/devnet.py --keep          leave the devnet running until Ctrl-C
     scripts/devnet.py --binary PATH   use an existing binary
     scripts/devnet.py --dir PATH      keep keys, configs, data, and logs there
+    scripts/devnet.py --app key-value the toy key-value application instead
 
 Standard library only.
 """
@@ -160,27 +164,45 @@ def build(release):
 FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
 
 
-def setup(binary, workdir, timing=FAST):
+def setup(binary, workdir, timing=FAST, app="exchange", fund=()):
+    """Keys, genesis and configs. On the exchange (D-125) the client key is
+    funded and is the faucet, and each `fund` entry (`SEED:COUNT`) funds the
+    load generator's accounts of that seed."""
     identities = []
     for i in range(NODES):
         identities.append(run(binary, "keygen", "--out", workdir / f"v{i}" / "keys"))
     client = run(binary, "keygen", "--out", workdir / "client")
     genesis = workdir / "genesis.hex"
-    args = ["genesis", "--out", genesis, *timing]
+    args = ["genesis", "--out", genesis, *timing, "--app", app]
     for identity in identities:
         args += ["--validator", f"{identity['consensus_public_key']}:1"]
+    if app == "exchange":
+        key = client["consensus_public_key"]
+        args += ["--fund-key", key, "--faucet", key]
+        for entry in fund:
+            args += ["--fund", entry]
     chain = run(binary, *args)
-    log(f"chain {chain['chain_id'][:16]}… with {NODES} validators in {workdir}")
+    log(f"chain {chain['chain_id'][:16]}… ({chain['application']}) with {NODES} validators "
+        f"in {workdir}")
     nodes = [Node(i, binary, workdir, identities[i]) for i in range(NODES)]
     for node in nodes:
         node.write_config(genesis, nodes)
     return nodes, genesis, client
 
 
-def submit(binary, genesis, client_dir, nonce, node):
+def submit(binary, genesis, client_dir, nonce, node, app="exchange"):
+    if app == "exchange":
+        # A resting ask one tick above the last; every fifth also mints.
+        action = ["--place", f"0:ask:{6_500_000 + nonce}:1:gtc"]
+        if nonce % 5 == 4:
+            account = run(binary, "tx", "--genesis", genesis, "--key",
+                          client_dir / "consensus.key", "--nonce", nonce)["account"]
+            action += ["--mint", f"0:{account}:1000"]
+    else:
+        action = ["--put", f"key{nonce}=value{nonce}"]
     tx = run(
         binary, "tx", "--genesis", genesis, "--key", client_dir / "consensus.key",
-        "--nonce", nonce, "--put", f"key{nonce}=value{nonce}",
+        "--nonce", nonce, *action,
     )
     code, body = http(node.api, "POST", "/tx", {"tx": tx["tx"]})
     if code != 200:
@@ -189,13 +211,19 @@ def submit(binary, genesis, client_dir, nonce, node):
 
 
 def committed_everywhere(nodes, ids):
+    receipts = {}
     for node in nodes:
         for tx in ids:
             code, body = http(node.api, "GET", f"/tx/{tx}")
             if code != 200 or body.get("status") != "committed":
                 return False
-            if body["receipt"]["kind"] != "applied":
-                raise RuntimeError(f"v{node.index}: {tx} has receipt {body['receipt']}")
+            receipt = body["receipt"]
+            if receipt["kind"] != "applied" or any(
+                a["result"] == "rejected" for a in receipt.get("actions", [])
+            ):
+                raise RuntimeError(f"v{node.index}: {tx} has receipt {receipt}")
+            if receipts.setdefault(tx, receipt["bytes"]) != receipt["bytes"]:
+                raise RuntimeError(f"v{node.index}: {tx} has a different receipt")
     return True
 
 
@@ -208,8 +236,24 @@ def same_blocks(nodes):
     return common
 
 
-def scenario(binary, workdir, keep):
-    nodes, genesis, client = setup(binary, workdir)
+def same_certificates(nodes):
+    """D-127: one claim per certified height, on every node."""
+    height = min(n.status()["certified"] for n in nodes)
+    if height == 0:
+        raise RuntimeError("no state certificate formed")
+    claims = set()
+    for node in nodes:
+        code, body = http(node.api, "GET", f"/certificate/{height}")
+        if code != 200:
+            raise RuntimeError(f"v{node.index} has no certificate at {height}: {body}")
+        claims.add((body["block_id"], body["state_root"], body["commitment"]))
+    if len(claims) != 1:
+        raise RuntimeError(f"certificates disagree at {height}: {claims}")
+    return height
+
+
+def scenario(binary, workdir, keep, app):
+    nodes, genesis, client = setup(binary, workdir, app=app)
     client_dir = Path(client["dir"])
     for node in nodes:
         node.start()
@@ -217,7 +261,8 @@ def scenario(binary, workdir, keep):
         wait("all four validators to finalize blocks", lambda: all(n.committed() >= 3 for n in nodes))
         log("all validators are finalizing")
 
-        ids = [submit(binary, genesis, client_dir, n, random.choice(nodes)) for n in range(20)]
+        ids = [submit(binary, genesis, client_dir, n, random.choice(nodes), app)
+               for n in range(20)]
         wait("20 transactions to commit everywhere", lambda: committed_everywhere(nodes, ids))
         log("20 transactions committed with applied receipts on every node")
 
@@ -228,7 +273,7 @@ def scenario(binary, workdir, keep):
         at_kill = max(n.committed() for n in survivors)
         log(f"killed v2 with SIGKILL at height {at_kill}")
 
-        more = [submit(binary, genesis, client_dir, n, nodes[0]) for n in range(20, 30)]
+        more = [submit(binary, genesis, client_dir, n, nodes[0], app) for n in range(20, 30)]
         wait("progress without v2", lambda: all(n.committed() >= at_kill + 5 for n in survivors))
         wait("10 more transactions on the survivors", lambda: committed_everywhere(survivors, more))
         log("the other three kept finalizing")
@@ -249,6 +294,8 @@ def scenario(binary, workdir, keep):
         wait("v2 to report every transaction", lambda: committed_everywhere([victim], ids + more))
         common = same_blocks(nodes)
         log(f"v2 caught up; all four agree up to height {common}")
+        certified = same_certificates(nodes)
+        log(f"all four hold the same state certificate at height {certified}")
 
         code, metrics = http(victim.api, "GET", "/metrics")
         if code != 200 or "sagittarius_finalized_height" not in metrics:
@@ -290,13 +337,15 @@ def main():
     parser.add_argument("--release", action="store_true", help="build in release mode")
     parser.add_argument("--dir", type=Path, help="working directory (kept)")
     parser.add_argument("--keep", action="store_true", help="keep running until Ctrl-C")
+    parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
+                        help="the application genesis names (D-123)")
     args = parser.parse_args()
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))
     workdir.mkdir(parents=True, exist_ok=True)
     try:
-        scenario(binary.resolve(), workdir.resolve(), args.keep)
+        scenario(binary.resolve(), workdir.resolve(), args.keep, args.app)
     except Exception as error:  # noqa: BLE001 - report and fail
         log(f"FAILED: {error}")
         return 1

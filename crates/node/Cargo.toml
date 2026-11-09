@@ -15,6 +15,7 @@ sagittarius-consensus.workspace = true
 sagittarius-safety.workspace = true
 sagittarius-pacemaker.workspace = true
 sagittarius-execution.workspace = true
+sagittarius-orderbook.workspace = true
 sagittarius-network.workspace = true
 sagittarius-storage.workspace = true
 sagittarius-mempool.workspace = true

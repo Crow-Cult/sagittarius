@@ -12,9 +12,11 @@ default = ["scenarios"]
 # The consensus adapter and scenarios. Without it, the generic core depends
 # only on `sagittarius-types` and BLAKE3 (D-48).
 scenarios = [
+    "dep:sagittarius-config",
     "dep:sagittarius-consensus",
     "dep:sagittarius-crypto",
     "dep:sagittarius-execution",
+    "dep:sagittarius-orderbook",
     "dep:sagittarius-pacemaker",
     "dep:sagittarius-safety",
     "dep:sagittarius-testkit",
@@ -23,9 +25,11 @@ scenarios = [
 [dependencies]
 sagittarius-types.workspace = true
 blake3.workspace = true
+sagittarius-config = { workspace = true, optional = true }
 sagittarius-consensus = { workspace = true, optional = true }
 sagittarius-crypto = { workspace = true, optional = true }
 sagittarius-execution = { workspace = true, optional = true }
+sagittarius-orderbook = { workspace = true, optional = true }
 sagittarius-pacemaker = { workspace = true, optional = true }
 sagittarius-safety = { workspace = true, optional = true }
 sagittarius-testkit = { workspace = true, optional = true }
@@ -54,6 +58,10 @@ required-features = ["scenarios"]
 
 [[test]]
 name = "catalog"
+required-features = ["scenarios"]
+
+[[test]]
+name = "exchange"
 required-features = ["scenarios"]
 
 [[bin]]
