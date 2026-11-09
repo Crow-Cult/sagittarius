@@ -1,0 +1,103 @@
+//! E3.5: every scenario in the M3 matrix passes its assertions, including
+//! the D-50 liveness bound after GST; the beyond-the-bound experiment runs
+//! and is reported.
+
+use sagittarius_sim::scenarios::run_fixture;
+
+#[test]
+fn the_scenario_matrix_passes_and_renders_the_report() {
+    use sagittarius_sim::scenarios::report::{Verdict, render, run_catalog, run_dir};
+    let catalog = run_catalog().unwrap();
+    let failures: Vec<_> = catalog
+        .iter()
+        .filter(|e| !e.verdict().ok())
+        .map(|e| (&e.name, &e.outcome.violations, &e.outcome.first))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    let asserted = catalog
+        .iter()
+        .filter(|e| e.verdict() == Verdict::Pass)
+        .count();
+    assert_eq!(
+        asserted,
+        catalog.len() - 1,
+        "all but the experiment are asserted"
+    );
+
+    // D-101: with one validator down, at least half the healthy rate.
+    let (healthy, crashed) =
+        sagittarius_sim::scenarios::report::crash_rates(&catalog).expect("both scenarios ran");
+    assert!(
+        crashed >= healthy * sagittarius_sim::scenarios::report::MIN_CRASH_SHARE,
+        "{crashed:.1} blocks/s against {healthy:.1}"
+    );
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
+    let regressions = run_dir(&dir).unwrap();
+    let report = render(&catalog, &regressions);
+    assert!(report.contains("**Result: accepted.**"), "{report}");
+    for e in catalog.iter().chain(&regressions) {
+        assert!(report.contains(&format!("| {} |", e.name)), "{}", e.name);
+    }
+    // Rendering is a pure function of the outcomes.
+    assert_eq!(render(&catalog, &regressions), report);
+}
+
+fn forks(fixture: &sagittarius_sim::Fixture) -> bool {
+    use sagittarius_sim::scenarios::Violation;
+    run_fixture(fixture).is_ok_and(|o| {
+        o.violations
+            .iter()
+            .any(|v| matches!(v, Violation::Fork { .. }))
+    })
+}
+
+/// Two Byzantine validators of four (3B >= W) break safety: the
+/// experiment forks. The failure is pinned to its first event, and the
+/// minimizer shrinks the fixture to what still forks.
+#[test]
+fn beyond_the_bound_forks_and_minimizes() {
+    use sagittarius_sim::scenarios::catalog::find;
+    let fixture = find("beyond-the-bound").unwrap();
+    let outcome = run_fixture(&fixture).unwrap();
+    let first = outcome.first.clone().expect("a violation");
+    assert!(forks(&fixture));
+
+    // Stopping one millisecond before the first violation finds none.
+    let mut before = fixture.clone();
+    before.set("limit_ms", first.time - 1);
+    let early = run_fixture(&before).unwrap();
+    assert!(early.first.is_none(), "{:?}", early.first);
+
+    let (small, tried) = sagittarius_sim::minimize(&fixture, forks);
+    println!("tried {tried}\n{small}");
+    assert!(forks(&small));
+    assert!(small.keys().count() < fixture.keys().count());
+    assert!(
+        small.get("clients").is_none(),
+        "clients are not needed to fork"
+    );
+}
+
+/// Two silent validators of four leave no quorum: after GST nothing
+/// commits, and the run reports the missed liveness bound.
+#[test]
+fn a_missed_liveness_bound_is_reported() {
+    use sagittarius_sim::scenarios::{Violation, catalog::find};
+    let mut fixture = find("faulty-leader").unwrap();
+    fixture.set("byzantine.1", "silent");
+    let outcome = run_fixture(&fixture).unwrap();
+    let bound = outcome.bound_ms.unwrap();
+    assert!(outcome.end_ms >= 120_000.min(bound));
+    assert!(
+        outcome.violations.iter().any(|v| matches!(
+            v,
+            Violation::SlowLiveness {
+                measured_ms: None,
+                ..
+            }
+        )),
+        "{:?}",
+        outcome.violations
+    );
+}

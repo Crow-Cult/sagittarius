@@ -10,6 +10,7 @@ use crate::cert::{
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::params::{DecodeWith, ProtocolLimits, bounded_len};
+use crate::payload::Payload;
 use crate::primitives::{BlockId, Height, RequestId, Round, SignatureBytes, ValidatorId};
 use crate::scheme::{Hasher, Signer, Verifier};
 use crate::statement::{ProposalStatement, Statement};
@@ -82,8 +83,6 @@ pub enum ProposalError {
     Block(BlockError),
     /// `justify` is not from view `round - 1` and no entry TC was attached.
     MissingEntryEvidence,
-    /// An entry TC was attached although `justify` is from view `round - 1`.
-    UnexpectedEntryTc,
     WrongEntryTc {
         expected: Round,
         found: Round,
@@ -100,7 +99,6 @@ impl fmt::Display for ProposalError {
             Self::BadSignature => write!(f, "bad proposer signature"),
             Self::Block(e) => e.fmt(f),
             Self::MissingEntryEvidence => write!(f, "missing entry timeout certificate"),
-            Self::UnexpectedEntryTc => write!(f, "superfluous entry timeout certificate"),
             Self::WrongEntryTc { expected, found } => {
                 write!(
                     f,
@@ -113,6 +111,34 @@ impl fmt::Display for ProposalError {
 }
 
 impl std::error::Error for ProposalError {}
+
+/// A proposal whose header is signed by the expected leader. Nothing else is
+/// checked; the parent may still be unknown. Constructed only by
+/// [`BlockValidator::verify_proposal_signature`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedProposal {
+    proposal: Proposal,
+    block_id: BlockId,
+    leader: ValidatorId,
+}
+
+impl SignedProposal {
+    pub fn proposal(&self) -> &Proposal {
+        &self.proposal
+    }
+
+    pub fn block_id(&self) -> BlockId {
+        self.block_id
+    }
+
+    pub fn leader(&self) -> ValidatorId {
+        self.leader
+    }
+
+    pub fn into_proposal(self) -> Proposal {
+        self.proposal
+    }
+}
 
 /// A proposal from the expected leader, correctly signed, carrying a valid
 /// block and exactly the entry evidence its round requires.
@@ -150,22 +176,33 @@ impl ValidatedProposal {
 }
 
 impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
-    /// `expected_leader` is `leader(round)`, computed by the caller.
-    pub fn validate_proposal(
+    /// Checks only that `leader(round)` signed this header, which needs no
+    /// parent. Lets a node buffer a proposal whose parent it has not seen yet
+    /// without buffering unsigned data; [`Self::validate_signed_proposal`]
+    /// runs the remaining checks once the parent is known.
+    pub fn verify_proposal_signature(
         &self,
         proposal: Proposal,
-        parent: &ParentRef,
         expected_leader: ValidatorId,
-    ) -> Result<ValidatedProposal, ProposalError> {
-        let Proposal {
-            block,
-            entry_tc,
-            signature,
-        } = proposal;
-        let header = &block.header;
-        if header.proposer != expected_leader {
+    ) -> Result<SignedProposal, ProposalError> {
+        self.verify_proposal_signer(proposal, Some(expected_leader))
+    }
+
+    /// As [`Self::verify_proposal_signature`], with the leader check left to
+    /// the caller when `expected_leader` is `None`: an on-track proposal's
+    /// leader depends on its parent's chain (D-102), which may not be known
+    /// yet. The proposer must still be a validator and must have signed.
+    pub fn verify_proposal_signer(
+        &self,
+        proposal: Proposal,
+        expected_leader: Option<ValidatorId>,
+    ) -> Result<SignedProposal, ProposalError> {
+        let header = &proposal.block.header;
+        if let Some(expected) = expected_leader
+            && header.proposer != expected
+        {
             return Err(ProposalError::WrongLeader {
-                expected: expected_leader,
+                expected,
                 found: header.proposer,
             });
         }
@@ -173,22 +210,54 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
         let index = set.index_of(&header.proposer).ok_or(ProposalError::Block(
             BlockError::UnknownProposer(header.proposer),
         ))?;
-        statement(header, self.hasher(), self.certs().context())
+        let statement = statement(header, self.hasher(), self.certs().context());
+        statement
             .verify_with(
                 self.certs().verifier(),
                 set.validators()[index].public_key(),
-                &signature,
+                &proposal.signature,
             )
             .map_err(|_| ProposalError::BadSignature)?;
+        let leader = proposal.block.header.proposer;
+        Ok(SignedProposal {
+            proposal,
+            block_id: statement.block_id,
+            leader,
+        })
+    }
+
+    /// `expected_leader` is `leader(round)`, computed by the caller.
+    pub fn validate_proposal(
+        &self,
+        proposal: Proposal,
+        parent: &ParentRef,
+        expected_leader: ValidatorId,
+    ) -> Result<ValidatedProposal, ProposalError> {
+        let signed = self.verify_proposal_signature(proposal, expected_leader)?;
+        self.validate_signed_proposal(signed, parent)
+    }
+
+    /// Completes [`Self::validate_proposal`] for a proposal whose signature
+    /// was already checked: the block against `parent`, and the entry evidence.
+    pub fn validate_signed_proposal(
+        &self,
+        signed: SignedProposal,
+        parent: &ParentRef,
+    ) -> Result<ValidatedProposal, ProposalError> {
+        let Proposal {
+            block,
+            entry_tc,
+            signature,
+        } = signed.proposal;
 
         let block = self
             .validate_block(block, parent)
             .map_err(ProposalError::Block)?;
         let round = block.round();
-        let entry_tc = if block.justify().view().checked_next() == Some(round) {
-            if entry_tc.is_some() {
-                return Err(ProposalError::UnexpectedEntryTc);
-            }
+        // D-102: a proposal on `QC_{v-1}` may still carry `TC_{v-1}`: its
+        // proposer entered by the TC and leads by the D-13 schedule.
+        let on_track = block.justify().view().checked_next() == Some(round);
+        let entry_tc = if on_track && entry_tc.is_none() {
             None
         } else {
             let tc = entry_tc.ok_or(ProposalError::MissingEntryEvidence)?;
@@ -210,6 +279,33 @@ impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
             block,
             entry_tc,
             signature,
+        })
+    }
+}
+
+/// `timeout ‖ high_qc`: a signed timeout plus the sender's highest QC
+/// (D-69). The signature covers only the timeout statement, so timeout
+/// certificates aggregate as before; the QC authenticates itself, and
+/// receivers run T1 on it, which pulls lagging nodes forward even when the
+/// message that carried that QC was lost before GST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeoutMsg {
+    pub timeout: Timeout,
+    pub high_qc: ParentCertificate,
+}
+
+impl Encode for TimeoutMsg {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.timeout.encode(out);
+        self.high_qc.encode(out);
+    }
+}
+
+impl Decode for TimeoutMsg {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            timeout: Timeout::decode(reader)?,
+            high_qc: ParentCertificate::decode(reader)?,
         })
     }
 }
@@ -409,11 +505,15 @@ impl DecodeWith for SyncResponse {
 pub enum ConsensusMsg {
     Proposal(Box<Proposal>),
     Vote(Vote),
-    Timeout(Timeout),
+    Timeout(TimeoutMsg),
     TimeoutCertificate(TimeoutCertificate),
     NewView(NewView),
     SyncRequest(SyncRequest),
     SyncResponse(SyncResponse),
+    /// Transactions a node admitted from its clients, forwarded once to every
+    /// validator (D-87). Not consensus data: the reducer ignores it, and each
+    /// entry is checked again by the receiver's mempool.
+    Transactions(Payload),
 }
 
 impl Encode for ConsensusMsg {
@@ -447,6 +547,10 @@ impl Encode for ConsensusMsg {
                 out.push(6);
                 m.encode(out);
             }
+            Self::Transactions(m) => {
+                out.push(7);
+                m.encode(out);
+            }
         }
     }
 }
@@ -456,11 +560,12 @@ impl DecodeWith for ConsensusMsg {
         Ok(match u8::decode(reader)? {
             0 => Self::Proposal(Box::new(Proposal::decode_with(reader, limits)?)),
             1 => Self::Vote(Vote::decode(reader)?),
-            2 => Self::Timeout(Timeout::decode(reader)?),
+            2 => Self::Timeout(TimeoutMsg::decode(reader)?),
             3 => Self::TimeoutCertificate(TimeoutCertificate::decode(reader)?),
             4 => Self::NewView(NewView::decode(reader)?),
             5 => Self::SyncRequest(SyncRequest::decode_with(reader, limits)?),
             6 => Self::SyncResponse(SyncResponse::decode_with(reader, limits)?),
+            7 => Self::Transactions(Payload::decode_with(reader, limits)?),
             tag => {
                 return Err(DecodeError::InvalidTag {
                     type_name: "ConsensusMsg",
@@ -557,14 +662,25 @@ mod tests {
         assert!(ok.entry_tc().is_none());
         assert_eq!(ok.to_proposal(), net.propose(net.block(1), None));
 
-        assert_eq!(
+        // D-102: the D-13 leader that entered by TC attaches it even on
+        // `QC_{v-1}`, and then it must be a valid TC for `v - 1` (there is no
+        // TC for view 0, so a TC on a round-1 proposal is always refused).
+        assert!(matches!(
             v.validate_proposal(
                 net.propose(net.block(1), Some(net.tc(0))),
                 &net.genesis,
                 net.leader()
             ),
-            Err(ProposalError::UnexpectedEntryTc)
-        );
+            Err(ProposalError::EntryTc(_))
+        ));
+        assert!(matches!(
+            v.validate_proposal(
+                net.propose(net.block(1), Some(net.tc(2))),
+                &net.genesis,
+                net.leader()
+            ),
+            Err(ProposalError::WrongEntryTc { .. })
+        ));
     }
 
     #[test]
@@ -638,6 +754,38 @@ mod tests {
         tampered.block.header.round = Round::new(2);
         assert_eq!(
             v.validate_proposal(tampered, &net.genesis, net.leader()),
+            Err(ProposalError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn proposal_signature_checks_without_the_parent() {
+        let net = Net::new();
+        let v = net.validator();
+        let proposal = net.propose(net.block(1), None);
+        let id = v
+            .validate_proposal(proposal.clone(), &net.genesis, net.leader())
+            .unwrap()
+            .block()
+            .id();
+        let signed = v
+            .verify_proposal_signature(proposal.clone(), net.leader())
+            .unwrap();
+        assert_eq!(signed.block_id(), id);
+        assert_eq!(
+            v.validate_signed_proposal(signed, &net.genesis)
+                .map(|p| p.block().id()),
+            Ok(id)
+        );
+        let other = net.set.validators()[1].id();
+        assert!(matches!(
+            v.verify_proposal_signature(proposal.clone(), other),
+            Err(ProposalError::WrongLeader { .. })
+        ));
+        let mut tampered = proposal;
+        tampered.block.header.height = Height::new(7);
+        assert_eq!(
+            v.verify_proposal_signature(tampered, net.leader()),
             Err(ProposalError::BadSignature)
         );
     }
@@ -768,7 +916,10 @@ mod tests {
         let messages = [
             ConsensusMsg::Proposal(Box::new(net.propose(net.block(3), Some(net.tc(2))))),
             ConsensusMsg::Vote(vote),
-            ConsensusMsg::Timeout(timeout),
+            ConsensusMsg::Timeout(TimeoutMsg {
+                timeout,
+                high_qc: ParentCertificate::Quorum(qc.clone()),
+            }),
             ConsensusMsg::TimeoutCertificate(net.tc(2)),
             ConsensusMsg::NewView(NewView {
                 view: Round::new(2),
@@ -780,6 +931,7 @@ mod tests {
                 blocks: vec![net.block(1)],
                 tip_qc: Some(qc),
             }),
+            ConsensusMsg::Transactions(Payload::new(vec![b"tx".to_vec(), Vec::new()])),
         ];
         for (tag, message) in messages.into_iter().enumerate() {
             let bytes = message.to_canonical_bytes();
@@ -796,10 +948,10 @@ mod tests {
             }
         }
         assert_eq!(
-            decode_exact_with::<ConsensusMsg>(&[7], &ProtocolLimits::DEFAULT),
+            decode_exact_with::<ConsensusMsg>(&[8], &ProtocolLimits::DEFAULT),
             Err(DecodeError::InvalidTag {
                 type_name: "ConsensusMsg",
-                tag: 7
+                tag: 8
             })
         );
     }

@@ -1,0 +1,729 @@
+//! The block store (D-78, D-80) on `redb`.
+//!
+//! Tables hold canonical bytes only:
+//!
+//! | Table | Key | Value |
+//! | --- | --- | --- |
+//! | `blocks` | block ID | `Block` |
+//! | `pending` | block ID | height, for stored blocks not yet final |
+//! | `qcs` | block ID | highest-view `QuorumCertificate` |
+//! | `finalized` | height | block ID |
+//! | `proofs` | batch tip height | `tip_qc ‖ child Block ‖ child_qc` (D-65) |
+//! | `meta` | `"tip"` | `height u64 ‖ block ID` |
+//! | `snapshots` | height | executor snapshot bytes (D-100), newest two |
+//!
+//! A finality batch is one durable transaction; inserting a block, indexing
+//! a QC, and pruning are not forced to disk (losing them costs liveness only,
+//! and a later durable commit persists them). Nothing read back is trusted:
+//! a finalized block becomes a [`ValidatedBlock`] again only by anchored
+//! validation up to the commit proof of its batch, whose two QCs are verified
+//! (D-80); a stored QC is verified on read; blocks not yet final are
+//! revalidated in full when the store opens and kept in memory.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::Path;
+
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+    WriteTransaction,
+};
+use sagittarius_types::{
+    Block, BlockId, BlockStore, BlockValidator, CommitId, CommitProof, Decode, DecodeLimits,
+    DecodeWith, Digest, Encode, Hasher, Height, ParentRef, ProtocolLimits, QuorumCertificate,
+    Reader, ValidatedBlock, VerifiedQc, Verifier, decode_exact, decode_exact_with,
+};
+
+use crate::crashpoint;
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const BLOCKS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("blocks");
+const PENDING: TableDefinition<&[u8; 32], u64> = TableDefinition::new("pending");
+const QCS: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("qcs");
+const FINALIZED: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("finalized");
+const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
+const SNAPSHOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("snapshots");
+/// Executor snapshots kept: the newest, and one to fall back on.
+pub const SNAPSHOTS_KEPT: usize = 2;
+const TIP: &str = "tip";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DbError {
+    /// The database engine failed; the store refuses further writes.
+    Db(String),
+    /// Stored bytes failed decoding, validation, or anchoring.
+    Corrupt(String),
+    /// An earlier write failed; restart required.
+    Failed,
+    UnknownBlock(BlockId),
+    MissingParent(BlockId),
+    NotExtendingFinalized {
+        block: BlockId,
+    },
+    PruneAboveFinalized {
+        retain_from: Height,
+        tip: Height,
+    },
+    BadProof {
+        tip: BlockId,
+    },
+    /// A range outside the finalized and retained chain.
+    NotRetained {
+        from: Height,
+        to: Height,
+    },
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(e) => write!(f, "block store: {e}"),
+            Self::Corrupt(e) => write!(f, "block store corrupt: {e}"),
+            Self::Failed => write!(f, "block store failed earlier; restart required"),
+            Self::UnknownBlock(id) => write!(f, "unknown block {id}"),
+            Self::MissingParent(id) => write!(f, "parent of {id} is not stored"),
+            Self::NotExtendingFinalized { block } => {
+                write!(f, "block {block} does not extend the finalized chain")
+            }
+            Self::PruneAboveFinalized { retain_from, tip } => {
+                write!(f, "cannot prune to {retain_from} above finalized tip {tip}")
+            }
+            Self::BadProof { tip } => write!(f, "commit proof does not prove {tip}"),
+            Self::NotRetained { from, to } => {
+                write!(f, "heights {from}..={to} are not finalized and retained")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+fn engine(e: impl Into<redb::Error>) -> DbError {
+    DbError::Db(e.into().to_string())
+}
+
+fn corrupt(what: impl fmt::Display) -> DbError {
+    DbError::Corrupt(what.to_string())
+}
+
+fn key(id: &BlockId) -> &[u8; 32] {
+    id.as_bytes()
+}
+
+fn block_id(bytes: &[u8; 32]) -> BlockId {
+    BlockId::new(Digest::new(*bytes))
+}
+
+/// `tip_qc ‖ child ‖ child_qc`.
+fn encode_proof(proof: &CommitProof) -> Vec<u8> {
+    let mut out = proof.tip_qc.qc().to_canonical_bytes();
+    proof.child.to_block().encode(&mut out);
+    proof.child_qc.qc().encode(&mut out);
+    out
+}
+
+/// Blocks finalized, pending, and their certificates, in a `redb` database.
+pub struct BlockDb<'a, H, V> {
+    db: Database,
+    validator: BlockValidator<'a, H, V>,
+    tip: ParentRef,
+    /// Stored blocks above the finalized chain, validated in full.
+    pending: HashMap<BlockId, ValidatedBlock>,
+    failed: bool,
+}
+
+impl<H, V> fmt::Debug for BlockDb<'_, H, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockDb")
+            .field("tip", &self.tip)
+            .field("pending", &self.pending.len())
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
+    /// Opens (or creates) the store in the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_with_backend`].
+    pub fn open(path: &Path, validator: BlockValidator<'a, H, V>) -> Result<Self, DbError> {
+        Self::load(Database::create(path).map_err(engine)?, validator)
+    }
+
+    /// Opens (or creates) the store on `backend`, as the faulty disks of
+    /// the crash tests do.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails, the finalized tip's commit proof does not
+    /// verify, or stored bytes are malformed.
+    pub fn open_with_backend(
+        backend: impl StorageBackend,
+        validator: BlockValidator<'a, H, V>,
+    ) -> Result<Self, DbError> {
+        let database = Database::builder()
+            .create_with_backend(backend)
+            .map_err(engine)?;
+        Self::load(database, validator)
+    }
+
+    fn load(database: Database, validator: BlockValidator<'a, H, V>) -> Result<Self, DbError> {
+        let txn = database.begin_write().map_err(engine)?;
+        {
+            txn.open_table(META).map_err(engine)?;
+            txn.open_table(BLOCKS).map_err(engine)?;
+            txn.open_table(PENDING).map_err(engine)?;
+            txn.open_table(QCS).map_err(engine)?;
+            txn.open_table(FINALIZED).map_err(engine)?;
+            txn.open_table(PROOFS).map_err(engine)?;
+            txn.open_table(SNAPSHOTS).map_err(engine)?;
+        }
+        txn.commit().map_err(engine)?;
+        let genesis = ParentRef::genesis(validator.certs().genesis_id());
+        let mut store = Self {
+            db: database,
+            validator,
+            tip: genesis,
+            pending: HashMap::new(),
+            failed: false,
+        };
+        store.tip = store.load_tip()?;
+        store.load_pending()?;
+        Ok(store)
+    }
+
+    fn limits(&self) -> &ProtocolLimits {
+        self.validator.limits()
+    }
+
+    /// The finalized tip, checked against its commit proof.
+    fn load_tip(&self) -> Result<ParentRef, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let meta = read.open_table(META).map_err(engine)?;
+        let Some(tip) = meta.get(TIP).map_err(engine)? else {
+            return Ok(ParentRef::genesis(self.validator.certs().genesis_id()));
+        };
+        let bytes = tip.value();
+        if bytes.len() != 40 {
+            return Err(corrupt("tip record"));
+        }
+        let height = Height::new(u64::from_be_bytes(
+            bytes[..8].try_into().map_err(|_| corrupt("tip record"))?,
+        ));
+        let id = block_id(bytes[8..].try_into().map_err(|_| corrupt("tip record"))?);
+        let proof = self
+            .read_proof(height)?
+            .ok_or_else(|| corrupt(format_args!("no commit proof for tip {height}")))?;
+        let tip = self
+            .anchored(height, height, &proof.tip_qc)?
+            .pop()
+            .ok_or_else(|| corrupt("tip block"))?;
+        if tip.id() != id || !proof.proves(&id) {
+            return Err(corrupt(format_args!(
+                "tip {height} does not match its proof"
+            )));
+        }
+        Ok(tip.as_parent())
+    }
+
+    /// Revalidates every pending block in full, in height order, dropping
+    /// those that no longer connect.
+    fn load_pending(&mut self) -> Result<(), DbError> {
+        let mut by_height: BTreeMap<u64, Vec<BlockId>> = BTreeMap::new();
+        {
+            let read = self.db.begin_read().map_err(engine)?;
+            let pending = read.open_table(PENDING).map_err(engine)?;
+            for entry in pending.iter().map_err(engine)? {
+                let (id, height) = entry.map_err(engine)?;
+                by_height
+                    .entry(height.value())
+                    .or_default()
+                    .push(block_id(id.value()));
+            }
+        }
+        let mut stale = Vec::new();
+        for id in by_height.into_values().flatten() {
+            let block = self
+                .read_block(&id)?
+                .ok_or_else(|| corrupt("pending block"))?;
+            let parent_id = block.header.parent_id;
+            let parent = if parent_id == self.tip.id {
+                Some(self.tip)
+            } else {
+                self.pending.get(&parent_id).map(ValidatedBlock::as_parent)
+            };
+            match parent.map(|p| self.validator.validate_block(block, &p)) {
+                Some(Ok(b)) if b.id() == id && b.height() > self.tip.height => {
+                    self.pending.insert(id, b);
+                }
+                _ => stale.push(id),
+            }
+        }
+        if !stale.is_empty() {
+            self.write(Durability::None, |txn| {
+                let mut blocks = txn.open_table(BLOCKS).map_err(engine)?;
+                let mut pending = txn.open_table(PENDING).map_err(engine)?;
+                let mut qcs = txn.open_table(QCS).map_err(engine)?;
+                for id in &stale {
+                    blocks.remove(key(id)).map_err(engine)?;
+                    pending.remove(key(id)).map_err(engine)?;
+                    qcs.remove(key(id)).map_err(engine)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn read_block(&self, id: &BlockId) -> Result<Option<Block>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let blocks = read.open_table(BLOCKS).map_err(engine)?;
+        let Some(bytes) = blocks.get(key(id)).map_err(engine)? else {
+            return Ok(None);
+        };
+        decode_exact_with::<Block>(bytes.value(), self.limits())
+            .map(Some)
+            .map_err(|e| corrupt(format_args!("block {id}: {e}")))
+    }
+
+    fn decode_qc(&self, bytes: &[u8]) -> Result<VerifiedQc, DbError> {
+        let qc: QuorumCertificate =
+            decode_exact(bytes, DecodeLimits::new(0, 0)).map_err(corrupt)?;
+        self.validator.certs().verify_qc(&qc).map_err(corrupt)
+    }
+
+    /// The stored proof for the batch ending at `height`, verified: both
+    /// QCs by signature, the child anchored by its QC, and the links (C1).
+    fn read_proof(&self, height: Height) -> Result<Option<CommitProof>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let proofs = read.open_table(PROOFS).map_err(engine)?;
+        let Some(bytes) = proofs.get(height.get()).map_err(engine)? else {
+            return Ok(None);
+        };
+        let bytes = bytes.value();
+        let mut reader = Reader::new(bytes, DecodeLimits::new(0, 0));
+        let tip_qc = QuorumCertificate::decode(&mut reader).map_err(corrupt)?;
+        let at = bytes.len() - reader.remaining();
+        let mut reader = Reader::new(&bytes[at..], self.limits().decode_limits());
+        let child = Block::decode_with(&mut reader, self.limits()).map_err(corrupt)?;
+        let at = bytes.len() - reader.remaining();
+        let child_qc = decode_exact::<QuorumCertificate>(&bytes[at..], DecodeLimits::new(0, 0))
+            .map_err(corrupt)?;
+        let certs = self.validator.certs();
+        let tip_qc = certs.verify_qc(&tip_qc).map_err(corrupt)?;
+        let child_qc = certs.verify_qc(&child_qc).map_err(corrupt)?;
+        let child = self
+            .validator
+            .validate_anchored(vec![child], &child_qc)
+            .map_err(corrupt)?
+            .pop()
+            .ok_or_else(|| corrupt("proof child"))?;
+        let proof = CommitProof {
+            tip_qc,
+            child,
+            child_qc,
+        };
+        if !proof.proves(&proof.tip_qc.block_id()) {
+            return Err(corrupt(format_args!("proof at {height} does not link")));
+        }
+        Ok(Some(proof))
+    }
+
+    /// Finalized blocks `from..=to`, anchored by `anchor`, which certifies
+    /// the block at `to`.
+    fn anchored(
+        &self,
+        from: Height,
+        to: Height,
+        anchor: &VerifiedQc,
+    ) -> Result<Vec<ValidatedBlock>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let finalized = read.open_table(FINALIZED).map_err(engine)?;
+        let blocks_table = read.open_table(BLOCKS).map_err(engine)?;
+        let mut blocks = Vec::new();
+        for entry in finalized.range(from.get()..=to.get()).map_err(engine)? {
+            let (height, id) = entry.map_err(engine)?;
+            let id = block_id(id.value());
+            let bytes = blocks_table.get(key(&id)).map_err(engine)?.ok_or_else(|| {
+                corrupt(format_args!("finalized block {} missing", height.value()))
+            })?;
+            let block = decode_exact_with::<Block>(bytes.value(), self.limits())
+                .map_err(|e| corrupt(format_args!("block {id}: {e}")))?;
+            if block.header.height.get() != height.value() {
+                return Err(corrupt(format_args!("block {id} at the wrong height")));
+            }
+            blocks.push(block);
+        }
+        if blocks.len() as u64 != to.get() - from.get() + 1 {
+            return Err(corrupt(format_args!(
+                "finalized range {from}..={to} has gaps"
+            )));
+        }
+        let ids: Vec<BlockId> = finalized
+            .range(from.get()..=to.get())
+            .map_err(engine)?
+            .map(|e| e.map(|(_, id)| block_id(id.value())).map_err(engine))
+            .collect::<Result<_, _>>()?;
+        let out = self
+            .validator
+            .validate_anchored(blocks, anchor)
+            .map_err(corrupt)?;
+        if out.iter().map(ValidatedBlock::id).ne(ids) {
+            return Err(corrupt("finalized index does not match the blocks"));
+        }
+        Ok(out)
+    }
+
+    /// The lowest batch tip at or above `height`.
+    fn batch_tip(&self, height: Height) -> Result<Option<Height>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let proofs = read.open_table(PROOFS).map_err(engine)?;
+        let mut range = proofs.range(height.get()..).map_err(engine)?;
+        range
+            .next()
+            .map(|e| e.map(|(h, _)| Height::new(h.value())).map_err(engine))
+            .transpose()
+    }
+
+    /// Finalized blocks from `from` up to the end of the batch holding `to`,
+    /// with that batch's commit proof: what a committed-range answer serves
+    /// (D-66). Verifies two QCs whatever the length (D-80).
+    ///
+    /// # Errors
+    ///
+    /// If `from..=to` is not finalized and retained, or stored bytes fail.
+    pub fn range(
+        &self,
+        from: Height,
+        to: Height,
+    ) -> Result<(Vec<ValidatedBlock>, CommitProof), DbError> {
+        if from == Height::ZERO
+            || from > to
+            || to > self.tip.height
+            || self.finalized_at(from)?.is_none()
+        {
+            return Err(DbError::NotRetained { from, to });
+        }
+        let tip = self
+            .batch_tip(to)?
+            .ok_or_else(|| corrupt(format_args!("no commit proof at or above {to}")))?;
+        let proof = self
+            .read_proof(tip)?
+            .ok_or_else(|| corrupt("commit proof vanished"))?;
+        let blocks = self.anchored(from, tip, &proof.tip_qc)?;
+        Ok((blocks, proof))
+    }
+
+    /// Runs `f` in one write transaction committed with `durability`. Any
+    /// engine error stops the store (D-79's rule, applied to storage).
+    fn write(
+        &mut self,
+        durability: Durability,
+        f: impl FnOnce(&WriteTransaction) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        if self.failed {
+            return Err(DbError::Failed);
+        }
+        let result = (|| {
+            let mut txn = self.db.begin_write().map_err(engine)?;
+            txn.set_durability(durability).map_err(engine)?;
+            f(&txn)?;
+            txn.commit().map_err(engine)
+        })();
+        if let Err(DbError::Db(_)) = &result {
+            self.failed = true;
+        }
+        result
+    }
+
+    /// Stores an executor snapshot taken after the finalized block at
+    /// `height` (D-100), in one durable transaction, and drops all but the
+    /// newest [`SNAPSHOTS_KEPT`]. The bytes are opaque here: whoever loads
+    /// them checks them against the finalized chain.
+    ///
+    /// # Errors
+    ///
+    /// If `height` is above the finalized tip, or the engine fails.
+    pub fn put_snapshot(&mut self, height: Height, bytes: &[u8]) -> Result<(), DbError> {
+        if height == Height::ZERO || height > self.tip.height {
+            return Err(DbError::NotRetained {
+                from: height,
+                to: height,
+            });
+        }
+        self.write(Durability::Immediate, |txn| {
+            let mut table = txn.open_table(SNAPSHOTS).map_err(engine)?;
+            table.insert(height.get(), bytes).map_err(engine)?;
+            let heights: Vec<u64> = table
+                .iter()
+                .map_err(engine)?
+                .map(|e| e.map(|(h, _)| h.value()).map_err(engine))
+                .collect::<Result<_, _>>()?;
+            for old in heights.iter().rev().skip(SNAPSHOTS_KEPT) {
+                table.remove(*old).map_err(engine)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Stored executor snapshots, newest first.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn snapshots(&self) -> Result<Vec<(Height, Vec<u8>)>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(SNAPSHOTS).map_err(engine)?;
+        let mut out = table
+            .iter()
+            .map_err(engine)?
+            .map(|e| {
+                e.map(|(h, b)| (Height::new(h.value()), b.value().to_vec()))
+                    .map_err(engine)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Stored blocks not yet final.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn is_stored(&self, id: &BlockId) -> Result<bool, DbError> {
+        if *id == self.validator.certs().genesis_id() || self.pending.contains_key(id) {
+            return Ok(true);
+        }
+        let read = self.db.begin_read().map_err(engine)?;
+        let blocks = read.open_table(BLOCKS).map_err(engine)?;
+        Ok(blocks.get(key(id)).map_err(engine)?.is_some())
+    }
+
+    fn finalized_height_of(&self, id: &BlockId) -> Result<Option<Height>, DbError> {
+        let Some(block) = self.read_block(id)? else {
+            return Ok(None);
+        };
+        let height = block.header.height;
+        Ok((self.finalized_at(height)? == Some(*id)).then_some(height))
+    }
+}
+
+impl<H: Hasher, V: Verifier> BlockStore for BlockDb<'_, H, V> {
+    type Error = DbError;
+
+    fn get(&self, id: &BlockId) -> Result<Option<ValidatedBlock>, DbError> {
+        if let Some(block) = self.pending.get(id) {
+            return Ok(Some(block.clone()));
+        }
+        let Some(height) = self.finalized_height_of(id)? else {
+            return Ok(None);
+        };
+        let (mut blocks, _) = self.range(height, height)?;
+        blocks.truncate(1);
+        Ok(blocks.pop())
+    }
+
+    fn insert_validated(&mut self, block: ValidatedBlock) -> Result<(), DbError> {
+        let id = block.id();
+        let parent = block.header().parent_id;
+        if !self.is_stored(&parent)? {
+            return Err(DbError::MissingParent(id));
+        }
+        if self.is_stored(&id)? {
+            return Ok(());
+        }
+        let bytes = block.to_block().to_canonical_bytes();
+        let height = block.height().get();
+        self.write(Durability::None, |txn| {
+            txn.open_table(BLOCKS)
+                .map_err(engine)?
+                .insert(key(&id), bytes.as_slice())
+                .map_err(engine)?;
+            txn.open_table(PENDING)
+                .map_err(engine)?
+                .insert(key(&id), height)
+                .map_err(engine)?;
+            Ok(())
+        })?;
+        crashpoint::hit("store.insert.after_commit");
+        self.pending.insert(id, block);
+        Ok(())
+    }
+
+    fn index_qc(&mut self, qc: VerifiedQc) -> Result<(), DbError> {
+        let id = qc.block_id();
+        if id == self.validator.certs().genesis_id() || !self.is_stored(&id)? {
+            return Err(DbError::UnknownBlock(id));
+        }
+        if self.qc_for(&id)?.is_some_and(|q| q.view() >= qc.view()) {
+            return Ok(());
+        }
+        let bytes = qc.qc().to_canonical_bytes();
+        self.write(Durability::None, |txn| {
+            txn.open_table(QCS)
+                .map_err(engine)?
+                .insert(key(&id), bytes.as_slice())
+                .map_err(engine)?;
+            Ok(())
+        })
+    }
+
+    fn qc_for(&self, id: &BlockId) -> Result<Option<VerifiedQc>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let qcs = read.open_table(QCS).map_err(engine)?;
+        let Some(bytes) = qcs.get(key(id)).map_err(engine)? else {
+            return Ok(None);
+        };
+        let qc = self.decode_qc(bytes.value())?;
+        if qc.block_id() != *id {
+            return Err(corrupt(format_args!("QC filed under {id}")));
+        }
+        Ok(Some(qc))
+    }
+
+    fn finalize(
+        &mut self,
+        commit: CommitId,
+        blocks: &[BlockId],
+        proof: CommitProof,
+    ) -> Result<(), DbError> {
+        let _ = commit;
+        let mut tip = self.tip;
+        let mut batch = Vec::with_capacity(blocks.len());
+        for id in blocks {
+            let block = self.pending.get(id).ok_or(DbError::UnknownBlock(*id))?;
+            if block.header().parent_id != tip.id
+                || Some(block.height()) != tip.height.checked_next()
+            {
+                return Err(DbError::NotExtendingFinalized { block: *id });
+            }
+            tip = block.as_parent();
+            batch.push((tip.height.get(), *id));
+        }
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        if !proof.proves(&tip.id) {
+            return Err(DbError::BadProof { tip: tip.id });
+        }
+        let proof_bytes = encode_proof(&proof);
+        let mut tip_record = tip.height.get().to_be_bytes().to_vec();
+        tip_record.extend_from_slice(key(&tip.id));
+        crashpoint::hit("store.finalize.before_commit");
+        self.write(Durability::Immediate, |txn| {
+            let mut finalized = txn.open_table(FINALIZED).map_err(engine)?;
+            let mut pending = txn.open_table(PENDING).map_err(engine)?;
+            for (height, id) in &batch {
+                finalized.insert(*height, key(id)).map_err(engine)?;
+                pending.remove(key(id)).map_err(engine)?;
+            }
+            txn.open_table(PROOFS)
+                .map_err(engine)?
+                .insert(tip.height.get(), proof_bytes.as_slice())
+                .map_err(engine)?;
+            txn.open_table(META)
+                .map_err(engine)?
+                .insert(TIP, tip_record.as_slice())
+                .map_err(engine)?;
+            Ok(())
+        })?;
+        crashpoint::hit("store.finalize.after_commit");
+        for (_, id) in &batch {
+            self.pending.remove(id);
+        }
+        self.tip = tip;
+        Ok(())
+    }
+
+    fn commit_proof(&self, height: Height) -> Result<Option<CommitProof>, DbError> {
+        self.read_proof(height)
+    }
+
+    fn finalized_tip(&self) -> Result<(Height, BlockId), DbError> {
+        Ok((self.tip.height, self.tip.id))
+    }
+
+    fn finalized_at(&self, height: Height) -> Result<Option<BlockId>, DbError> {
+        if height == Height::ZERO {
+            return Ok(Some(self.validator.certs().genesis_id()));
+        }
+        let read = self.db.begin_read().map_err(engine)?;
+        let finalized = read.open_table(FINALIZED).map_err(engine)?;
+        Ok(finalized
+            .get(height.get())
+            .map_err(engine)?
+            .map(|id| block_id(id.value())))
+    }
+
+    fn finalized_range(
+        &self,
+        from: Height,
+        to: Height,
+    ) -> Result<Option<Vec<ValidatedBlock>>, DbError> {
+        match self.range(from, to) {
+            Ok((mut blocks, _)) => {
+                let len = usize::try_from(to.get() - from.get() + 1).unwrap_or(usize::MAX);
+                blocks.truncate(len);
+                Ok(Some(blocks))
+            }
+            Err(DbError::NotRetained { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn prune(&mut self, retain_from: Height) -> Result<usize, DbError> {
+        let tip = self.tip.height;
+        if retain_from > tip {
+            return Err(DbError::PruneAboveFinalized { retain_from, tip });
+        }
+        let stale: Vec<BlockId> = self
+            .pending
+            .values()
+            .filter(|b| b.height() <= tip)
+            .map(ValidatedBlock::id)
+            .collect();
+        let mut removed = stale.len();
+        self.write(Durability::None, |txn| {
+            let mut blocks = txn.open_table(BLOCKS).map_err(engine)?;
+            let mut pending = txn.open_table(PENDING).map_err(engine)?;
+            let mut qcs = txn.open_table(QCS).map_err(engine)?;
+            let mut finalized = txn.open_table(FINALIZED).map_err(engine)?;
+            for id in &stale {
+                blocks.remove(key(id)).map_err(engine)?;
+                pending.remove(key(id)).map_err(engine)?;
+                qcs.remove(key(id)).map_err(engine)?;
+            }
+            let old: Vec<(u64, BlockId)> = finalized
+                .range(1..retain_from.get())
+                .map_err(engine)?
+                .map(|e| {
+                    e.map(|(h, id)| (h.value(), block_id(id.value())))
+                        .map_err(engine)
+                })
+                .collect::<Result<_, _>>()?;
+            for (height, id) in &old {
+                finalized.remove(*height).map_err(engine)?;
+                blocks.remove(key(id)).map_err(engine)?;
+                qcs.remove(key(id)).map_err(engine)?;
+            }
+            removed += old.len();
+            txn.open_table(PROOFS)
+                .map_err(engine)?
+                .retain_in(..retain_from.get(), |_, _| false)
+                .map_err(engine)?;
+            Ok(())
+        })?;
+        for id in &stale {
+            self.pending.remove(id);
+        }
+        Ok(removed)
+    }
+}

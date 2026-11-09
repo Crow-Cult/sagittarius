@@ -1,0 +1,21 @@
+//! Toy executor for Sagittarius (E3.4, EXEC-01).
+//!
+//! Applies finalized blocks to a key-value state (D-52) under the D-17
+//! transaction envelope: each payload entry gets a [`Receipt`], each block a
+//! local state root, and the commit cursor makes replay idempotent. The root
+//! is not certified by consensus (D-19); equal roots at equal heights are a
+//! simulator check, not a protocol rule.
+//!
+//! Deterministic and free of I/O. Depends only on `sagittarius-types`;
+//! hashing and signature checks come through its `Hasher` and `Verifier`
+//! traits.
+
+pub mod body;
+mod executor;
+pub mod receipt;
+mod state;
+
+pub use body::{Body, BodyLimits, Op};
+pub use executor::{ExecutionError, KvExecutor};
+pub use receipt::Receipt;
+pub use state::{KvState, LANES, LTHASH_BYTES, LtHash16, SNAPSHOT_VERSION};

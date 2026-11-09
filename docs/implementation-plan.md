@@ -1,11 +1,19 @@
 # Implementation plan
 
-Status: M0 and M1 complete. The [protocol](protocol.md) is specified and its
+Status: M0 to M3 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
-gate evidence is the [M1 coverage map](verification.md#m1-coverage). Everything
-from M2 onward is unimplemented. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+gate evidence is the [M1 coverage map](verification.md#m1-coverage). M2 is
+complete: the logical pacemaker (E2.1), the safety rules and journal (E2.2), the
+block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
+(E2.5) are in `sagittarius-pacemaker`, `sagittarius-safety`, and
+`sagittarius-consensus`; the exit gate evidence is in the
+[M2 coverage map](verification.md#m2-exit-gate). M3 is complete: the
+simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5), and the demo
+(E3.6) are in `sagittarius-sim`, and the toy executor (E3.4) in
+`sagittarius-execution`; the evidence is the [M3 acceptance report](m3-acceptance.md)
+and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -43,7 +51,7 @@ Exit gate: every invariant in the domain model maps to a passing test; malformed
 encoding and membership proofs are rejected; golden byte/hash/signature vectors
 are stable; consensus dependency checks exclude I/O implementations.
 
-## M2 — Deterministic consensus and safety journal
+## M2 — Deterministic consensus and safety journal (done)
 
 Depends on M1. Implement the selected protocol's reducer, block tree, leader
 schedule, logical pacemaker, safety intents, acknowledgment/signing handshake,
@@ -53,7 +61,7 @@ Exit gate: identical traces give identical effects; healthy fixtures commit;
 duplicate/reordered events cannot double-vote or double-apply; missing ancestry
 blocks acceptance; modeled crashes at every signing boundary preserve safety.
 
-## M3 — Adversarial simulator: consensus MVP
+## M3 — Adversarial simulator: consensus MVP (done)
 
 Depends on M2. Implement N-node virtual scheduling, deterministic seeds and trace
 replay, Byzantine actors, partitions, message loss/reordering/duplication,
@@ -80,6 +88,12 @@ conflicting vote; disk errors stop unsafe work; lagging nodes catch up; unavaila
 quorum produces an observable stall without conflicting finality. Load tests
 report hardware, topology, payload sizes, validator powers, fault conditions, and
 latency distributions. Targets are set before judging performance.
+
+Status (2026-11-05): met. Crash tests kill processes at every signing and storage
+boundary; disk and journal failures stop the node; lagging and restarted nodes catch
+up by committed ranges and executor checkpoints; [`m4-baseline.md`](m4-baseline.md)
+states its conditions and meets every target set beforehand (D-96), including one
+validator down, after leader reputation (D-102 to D-105).
 
 ## M5 — Order-book core specification and integration
 

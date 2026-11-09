@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::cert::{CertError, CertVerifier, ParentCertificate, VerifiedParent};
+use crate::cert::{CertError, CertVerifier, ParentCertificate, VerifiedParent, VerifiedQc};
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::domain::Domain;
@@ -185,6 +185,38 @@ impl fmt::Display for BlockError {
 
 impl std::error::Error for BlockError {}
 
+/// Why [`BlockValidator::validate_anchored`] refused a chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnchorError {
+    Empty,
+    /// Block `index` breaks a block rule, including the link to the block
+    /// before it.
+    Block {
+        index: usize,
+        error: BlockError,
+    },
+    /// The anchor is from another context or epoch, or does not certify the
+    /// last block in its round.
+    Anchor {
+        last: BlockId,
+        round: Round,
+    },
+}
+
+impl fmt::Display for AnchorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "no blocks to anchor"),
+            Self::Block { index, error } => write!(f, "block {index}: {error}"),
+            Self::Anchor { last, round } => {
+                write!(f, "anchor does not certify {last} in round {round}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnchorError {}
+
 /// A block whose header, justify, and payload satisfy the block validity rules
 /// against its parent. Leader and signature checks belong to the proposal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,6 +307,61 @@ impl<'a, H: Hasher, V: Verifier> BlockValidator<'a, H, V> {
         block: Block,
         parent: &ParentRef,
     ) -> Result<ValidatedBlock, BlockError> {
+        self.validate_with(block, parent, |cert, parent_id| {
+            self.certs.verify_parent(cert, parent_id)
+        })
+    }
+
+    /// Validates consecutive blocks, in ascending height, whose last block
+    /// `anchor` certifies (D-80): bytes read back from storage.
+    ///
+    /// Each block passes every rule of [`Self::validate_block`] against the
+    /// block before it, except that `justify` signatures are not checked: the
+    /// anchor's signatures were, and each block's ID covers its parent's ID and
+    /// its `justify`, so the whole chain is the one an honest quorum validated
+    /// before certifying its last block. The first block's parent is taken
+    /// from its own header; callers compare `parent_id` with what they hold.
+    pub fn validate_anchored(
+        &self,
+        blocks: Vec<Block>,
+        anchor: &VerifiedQc,
+    ) -> Result<Vec<ValidatedBlock>, AnchorError> {
+        let first = blocks.first().ok_or(AnchorError::Empty)?;
+        let mut parent = ParentRef {
+            id: first.header.parent_id,
+            height: Height::new(first.header.height.get().saturating_sub(1)),
+            round: first.header.justify.view(),
+        };
+        let mut out = Vec::with_capacity(blocks.len());
+        for (index, block) in blocks.into_iter().enumerate() {
+            let block = self
+                .validate_with(block, &parent, |cert, parent_id| {
+                    self.certs.vouch_parent(cert, parent_id)
+                })
+                .map_err(|error| AnchorError::Block { index, error })?;
+            parent = block.as_parent();
+            out.push(block);
+        }
+        let last = parent;
+        if *anchor.context() != *self.certs.context()
+            || anchor.epoch() != self.certs.set().epoch()
+            || anchor.block_id() != last.id
+            || anchor.view() != last.round
+        {
+            return Err(AnchorError::Anchor {
+                last: last.id,
+                round: last.round,
+            });
+        }
+        Ok(out)
+    }
+
+    fn validate_with(
+        &self,
+        block: Block,
+        parent: &ParentRef,
+        justify: impl FnOnce(&ParentCertificate, &BlockId) -> Result<VerifiedParent, CertError>,
+    ) -> Result<ValidatedBlock, BlockError> {
         let Block { header, payload } = block;
         let set = self.certs.set();
         if header.epoch != set.epoch() {
@@ -305,10 +392,7 @@ impl<'a, H: Hasher, V: Verifier> BlockValidator<'a, H, V> {
                 found: header.height,
             });
         }
-        let justify = self
-            .certs
-            .verify_parent(&header.justify, &parent.id)
-            .map_err(BlockError::Justify)?;
+        let justify = justify(&header.justify, &parent.id).map_err(BlockError::Justify)?;
         if justify.view() != parent.round {
             return Err(BlockError::JustifyViewMismatch {
                 parent_round: parent.round,
@@ -580,6 +664,146 @@ pub(crate) mod tests {
             v.validate_block(block, &parent),
             Err(BlockError::RoundNotAboveJustify { .. })
         ));
+    }
+
+    /// Blocks at rounds 1, 2, 3 on genesis, each justified by a full QC for
+    /// its parent; `bad_sig` breaks one signature in block 2's justify.
+    fn anchored_chain(chain: &Chain, bad_sig: bool) -> (Vec<Block>, QuorumCertificate) {
+        let v = chain.validator();
+        let mut parent = chain.genesis;
+        let mut justify = ParentCertificate::Genesis;
+        let mut blocks = Vec::new();
+        for round in 1..=3 {
+            if bad_sig
+                && round == 2
+                && let ParentCertificate::Quorum(qc) = &mut justify
+            {
+                let CertificateProof::Individual(sigs) = &mut qc.proof;
+                sigs[0] = crate::primitives::SignatureBytes::new([0; 64]);
+            }
+            let block = child(&chain.set, &parent, justify, round, payload());
+            let id = v.block_id(&block.header);
+            parent = ParentRef {
+                id,
+                height: block.header.height,
+                round: block.header.round,
+            };
+            justify = ParentCertificate::Quorum(certify(
+                &chain.set,
+                &chain.signers,
+                Round::new(round),
+                id,
+            ));
+            blocks.push(block);
+        }
+        let ParentCertificate::Quorum(anchor) = justify else {
+            unreachable!()
+        };
+        (blocks, anchor)
+    }
+
+    #[test]
+    fn an_anchored_chain_validates_like_one_block_at_a_time() {
+        let chain = Chain::new();
+        let v = chain.validator();
+        let (blocks, anchor) = anchored_chain(&chain, false);
+        let anchor = v.certs().verify_qc(&anchor).unwrap();
+        let anchored = v.validate_anchored(blocks.clone(), &anchor).unwrap();
+        let mut parent = chain.genesis;
+        for (block, got) in blocks.into_iter().zip(&anchored) {
+            let one = v.validate_block(block, &parent).unwrap();
+            assert_eq!(&one, got);
+            parent = one.as_parent();
+        }
+        // A suffix anchors on its own: the first parent comes from the header.
+        let suffix: Vec<Block> = anchored[1..].iter().map(ValidatedBlock::to_block).collect();
+        assert_eq!(v.validate_anchored(suffix, &anchor).unwrap(), anchored[1..]);
+    }
+
+    #[test]
+    fn an_anchored_chain_must_link_and_end_at_its_anchor() {
+        let chain = Chain::new();
+        let v = chain.validator();
+        let (blocks, qc) = anchored_chain(&chain, false);
+        let anchor = v.certs().verify_qc(&qc).unwrap();
+        let check = |edit: &dyn Fn(&mut Vec<Block>)| {
+            let mut b = blocks.clone();
+            edit(&mut b);
+            v.validate_anchored(b, &anchor).unwrap_err()
+        };
+        assert_eq!(check(&Vec::clear), AnchorError::Empty);
+        // Any change to an earlier block changes its ID, so the link breaks.
+        let stranger = chain.set.validators()[1].id();
+        assert!(matches!(
+            check(&|b| b[0].header.proposer = stranger),
+            AnchorError::Block {
+                index: 1,
+                error: BlockError::WrongParent { .. }
+            }
+        ));
+        assert!(matches!(
+            check(&|b| b[1].payload.transactions.push(vec![1])),
+            AnchorError::Block {
+                index: 1,
+                error: BlockError::PayloadHashMismatch { .. }
+            }
+        ));
+        // A gap, and a last block the anchor does not certify.
+        assert!(matches!(
+            check(&|b| {
+                b.remove(1);
+            }),
+            AnchorError::Block { index: 1, .. }
+        ));
+        assert!(matches!(
+            check(&|b| b[2].header.proposer = stranger),
+            AnchorError::Anchor { .. }
+        ));
+        assert!(matches!(
+            check(&|b| {
+                b.pop();
+            }),
+            AnchorError::Anchor { .. }
+        ));
+        // The anchor must certify the last block in its own round.
+        let late = certify(&chain.set, &chain.signers, Round::new(4), qc.block_id);
+        let late = v.certs().verify_qc(&late).unwrap();
+        assert!(matches!(
+            v.validate_anchored(blocks.clone(), &late),
+            Err(AnchorError::Anchor { .. })
+        ));
+        // A justify below quorum is refused without signatures.
+        assert!(matches!(
+            check(&|b| {
+                if let ParentCertificate::Quorum(qc) = &mut b[2].header.justify {
+                    qc.signers = SignerBitmap::from_indices([0], 4).unwrap();
+                    qc.proof =
+                        CertificateProof::Individual(vec![crate::primitives::SignatureBytes::new(
+                            [0; 64],
+                        )]);
+                }
+            }),
+            AnchorError::Block {
+                index: 2,
+                error: BlockError::Justify(CertError::BelowQuorum { .. })
+            }
+        ));
+    }
+
+    /// The trust model of D-80: signatures inside an anchored chain are
+    /// vouched for by the anchor, not checked again.
+    #[test]
+    fn the_anchor_vouches_for_the_certificates_below_it() {
+        let chain = Chain::new();
+        let v = chain.validator();
+        let (blocks, anchor) = anchored_chain(&chain, true);
+        let anchor = v.certs().verify_qc(&anchor).unwrap();
+        let b1 = v.validate_block(blocks[0].clone(), &chain.genesis).unwrap();
+        assert!(matches!(
+            v.validate_block(blocks[1].clone(), &b1.as_parent()),
+            Err(BlockError::Justify(CertError::BadSignature { index: 0 }))
+        ));
+        assert_eq!(v.validate_anchored(blocks, &anchor).unwrap().len(), 3);
     }
 
     #[test]

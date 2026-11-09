@@ -1,0 +1,19 @@
+[package]
+name = "sagittarius-mempool"
+description = "Deterministic, bounded per-sender mempool for Sagittarius (M4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+
+[dev-dependencies]
+sagittarius-crypto.workspace = true
+sagittarius-testkit.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

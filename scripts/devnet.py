@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Runs a local four-validator devnet and checks it survives a killed node (D-93).
+
+Builds `sagittarius-node`, generates keys and a genesis, starts four validator
+processes on localhost, submits transactions over HTTP, kills one validator
+with SIGKILL, keeps submitting, restarts it, and checks that:
+
+- every transaction commits with an `applied` receipt;
+- the restarted validator recovers and catches up;
+- every node reports the same finalized block at common heights;
+- the survivors stop cleanly on SIGTERM.
+
+    scripts/devnet.py                 build, run the checks, stop (CI smoke test)
+    scripts/devnet.py --keep          leave the devnet running until Ctrl-C
+    scripts/devnet.py --binary PATH   use an existing binary
+    scripts/devnet.py --dir PATH      keep keys, configs, data, and logs there
+
+Standard library only.
+"""
+
+import argparse
+import json
+import os
+import random
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NODES = 4
+TIMEOUT = 90.0
+
+
+def log(message):
+    print(f"[devnet] {message}", flush=True)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run(binary, *args):
+    out = subprocess.run(
+        [str(binary), *map(str, args)], capture_output=True, text=True, check=False
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"{' '.join(map(str, args))}: {out.stderr.strip()}")
+    return json.loads(out.stdout)
+
+
+def http(api, method, path, body=None, timeout=5.0):
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(
+        f"http://{api}{path}",
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            text = response.read().decode()
+            code = response.status
+    except urllib.error.HTTPError as error:
+        text = error.read().decode()
+        code = error.code
+    try:
+        return code, json.loads(text)
+    except json.JSONDecodeError:
+        return code, text
+
+
+def wait(what, check, timeout=TIMEOUT):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            last = check()
+            if last:
+                return last
+        except (OSError, urllib.error.URLError) as error:
+            last = error
+        time.sleep(0.2)
+    raise RuntimeError(f"timed out waiting for {what} (last: {last!r})")
+
+
+class Node:
+    def __init__(self, index, binary, workdir, identity):
+        self.index = index
+        self.binary = binary
+        self.dir = workdir / f"v{index}"
+        self.identity = identity
+        self.listen = f"127.0.0.1:{free_port()}"
+        self.api = f"127.0.0.1:{free_port()}"
+        self.process = None
+        self.log_path = self.dir / "node.log"
+
+    def write_config(self, genesis, peers):
+        lines = [
+            'data_dir = "data"',
+            f'genesis = "{genesis}"',
+            'consensus_key = "keys/consensus.key"',
+            'noise_key = "keys/noise.key"',
+            f'listen = "{self.listen}"',
+            f'api = "{self.api}"',
+            'log_level = "info"',
+            'log_format = "json"',
+            "",
+            "[peers]",
+        ]
+        for peer in peers:
+            if peer is not self:
+                lines.append(f'"{peer.identity["validator_id"]}" = "{peer.listen}"')
+        (self.dir / "node.toml").write_text("\n".join(lines) + "\n")
+
+    def start(self):
+        log_file = open(self.log_path, "a")
+        self.process = subprocess.Popen(
+            [str(self.binary), "run", "--config", str(self.dir / "node.toml")],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        log_file.close()
+
+    def status(self):
+        code, body = http(self.api, "GET", "/status")
+        return body if code == 200 else None
+
+    def committed(self):
+        status = self.status()
+        return status["committed"] if status else -1
+
+    def block(self, height):
+        code, body = http(self.api, "GET", f"/block/{height}")
+        return body["id"] if code == 200 else None
+
+    def tail(self, lines=20):
+        if not self.log_path.exists():
+            return ""
+        return "\n".join(self.log_path.read_text().splitlines()[-lines:])
+
+
+def build(release):
+    args = ["cargo", "build", "--locked", "-p", "sagittarius-node", "--bin", "sagittarius-node"]
+    if release:
+        args.append("--release")
+    log("building sagittarius-node")
+    subprocess.run(args, cwd=ROOT, check=True)
+    return ROOT / "target" / ("release" if release else "debug") / "sagittarius-node"
+
+
+FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
+
+
+def setup(binary, workdir, timing=FAST):
+    identities = []
+    for i in range(NODES):
+        identities.append(run(binary, "keygen", "--out", workdir / f"v{i}" / "keys"))
+    client = run(binary, "keygen", "--out", workdir / "client")
+    genesis = workdir / "genesis.hex"
+    args = ["genesis", "--out", genesis, *timing]
+    for identity in identities:
+        args += ["--validator", f"{identity['consensus_public_key']}:1"]
+    chain = run(binary, *args)
+    log(f"chain {chain['chain_id'][:16]}… with {NODES} validators in {workdir}")
+    nodes = [Node(i, binary, workdir, identities[i]) for i in range(NODES)]
+    for node in nodes:
+        node.write_config(genesis, nodes)
+    return nodes, genesis, client
+
+
+def submit(binary, genesis, client_dir, nonce, node):
+    tx = run(
+        binary, "tx", "--genesis", genesis, "--key", client_dir / "consensus.key",
+        "--nonce", nonce, "--put", f"key{nonce}=value{nonce}",
+    )
+    code, body = http(node.api, "POST", "/tx", {"tx": tx["tx"]})
+    if code != 200:
+        raise RuntimeError(f"submitting nonce {nonce} to v{node.index}: {body}")
+    return tx["id"]
+
+
+def committed_everywhere(nodes, ids):
+    for node in nodes:
+        for tx in ids:
+            code, body = http(node.api, "GET", f"/tx/{tx}")
+            if code != 200 or body.get("status") != "committed":
+                return False
+            if body["receipt"]["kind"] != "applied":
+                raise RuntimeError(f"v{node.index}: {tx} has receipt {body['receipt']}")
+    return True
+
+
+def same_blocks(nodes):
+    common = min(node.committed() for node in nodes)
+    for height in sorted({1, max(1, common // 2), common}):
+        ids = {node.block(height) for node in nodes}
+        if len(ids) != 1 or None in ids:
+            raise RuntimeError(f"nodes disagree at height {height}: {ids}")
+    return common
+
+
+def scenario(binary, workdir, keep):
+    nodes, genesis, client = setup(binary, workdir)
+    client_dir = Path(client["dir"])
+    for node in nodes:
+        node.start()
+    try:
+        wait("all four validators to finalize blocks", lambda: all(n.committed() >= 3 for n in nodes))
+        log("all validators are finalizing")
+
+        ids = [submit(binary, genesis, client_dir, n, random.choice(nodes)) for n in range(20)]
+        wait("20 transactions to commit everywhere", lambda: committed_everywhere(nodes, ids))
+        log("20 transactions committed with applied receipts on every node")
+
+        victim = nodes[2]
+        victim.process.send_signal(signal.SIGKILL)
+        victim.process.wait()
+        survivors = [n for n in nodes if n is not victim]
+        at_kill = max(n.committed() for n in survivors)
+        log(f"killed v2 with SIGKILL at height {at_kill}")
+
+        more = [submit(binary, genesis, client_dir, n, nodes[0]) for n in range(20, 30)]
+        wait("progress without v2", lambda: all(n.committed() >= at_kill + 5 for n in survivors))
+        wait("10 more transactions on the survivors", lambda: committed_everywhere(survivors, more))
+        log("the other three kept finalizing")
+
+        victim.start()
+        status = wait("v2 to restart", victim.status)
+        # D-100: restart resumes from the newest executor checkpoint, if any,
+        # and replays the finalized blocks above it.
+        recovered = status["checkpoint"] + status["replayed"]
+        if recovered < at_kill - 5:
+            raise RuntimeError(f"v2 recovered only {recovered} blocks: {status}")
+        log(
+            f"v2 restarted from checkpoint {status['checkpoint']} and replayed "
+            f"{status['replayed']} finalized blocks from its store"
+        )
+        target = max(n.committed() for n in survivors)
+        wait("v2 to catch up", lambda: victim.committed() >= target)
+        wait("v2 to report every transaction", lambda: committed_everywhere([victim], ids + more))
+        common = same_blocks(nodes)
+        log(f"v2 caught up; all four agree up to height {common}")
+
+        code, metrics = http(victim.api, "GET", "/metrics")
+        if code != 200 or "sagittarius_finalized_height" not in metrics:
+            raise RuntimeError("no metrics")
+        starts = [
+            line for line in victim.log_path.read_text().splitlines()
+            if json.loads(line).get("fields", {}).get("message") == "recovered and started"
+        ]
+        if len(starts) != 2:
+            raise RuntimeError(f"v2 logged {len(starts)} starts")
+
+        if keep:
+            log("devnet running; endpoints:")
+            for node in nodes:
+                log(f"  v{node.index}: http://{node.api}/status  (logs: {node.log_path})")
+            log("press Ctrl-C to stop")
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+    except Exception:
+        for node in nodes:
+            print(f"--- v{node.index} log tail ---\n{node.tail()}", file=sys.stderr)
+        raise
+    finally:
+        for node in nodes:
+            if node.process and node.process.poll() is None:
+                node.process.send_signal(signal.SIGTERM)
+    codes = [node.process.wait(timeout=20) for node in nodes]
+    if any(code != 0 for code in codes):
+        raise RuntimeError(f"unclean exit codes {codes}")
+    log("all four validators stopped cleanly")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--binary", type=Path, help="use this binary instead of building")
+    parser.add_argument("--release", action="store_true", help="build in release mode")
+    parser.add_argument("--dir", type=Path, help="working directory (kept)")
+    parser.add_argument("--keep", action="store_true", help="keep running until Ctrl-C")
+    args = parser.parse_args()
+
+    binary = args.binary or build(args.release)
+    workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        scenario(binary.resolve(), workdir.resolve(), args.keep)
+    except Exception as error:  # noqa: BLE001 - report and fail
+        log(f"FAILED: {error}")
+        return 1
+    finally:
+        if not args.dir:
+            shutil.rmtree(workdir, ignore_errors=True)
+    log("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

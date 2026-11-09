@@ -1,0 +1,942 @@
+//! One validator: the M2 reducer plus a deterministic runtime (journal,
+//! signer, block store, transaction queue). Each runtime step takes 1 ms of
+//! virtual time, so a crash can land between any two of them.
+//!
+//! Crashes are fail-stop at durable boundaries (D-57): the journal keeps
+//! acknowledged records, the block store keeps the finalized chain, and the
+//! applied ledger survives; the transaction queue and everything in flight
+//! is lost. A restart re-roots the tree at the store's finalized tip and
+//! re-applies any finalized blocks the ledger had not applied yet.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sagittarius_consensus::{ConsensusState, Effect, Engine, FinalityRecord, Input, TreeLimits};
+use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
+use sagittarius_execution::{BodyLimits, KvExecutor, Receipt};
+use sagittarius_pacemaker::LeaderSchedule;
+use sagittarius_safety::{Authorization, DurableIntent, SafetyConfig, SafetyRecord, SafetyRules};
+use sagittarius_testkit::TestNetwork;
+use sagittarius_testkit::mocks::{JournalFault, MemoryBlockStore, MemoryJournal};
+use sagittarius_types::{
+    BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
+    FetchId, Height, IntentId, Payload, ProtocolLimits, RequestId, Round, SafetyJournal, SyncKind,
+    SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock, ValidatorId,
+};
+
+use crate::cluster::Cluster;
+use crate::network::Network;
+use crate::node::{Ctx, NodeEvent, NodeIndex, SimNode, TimerHandle};
+use crate::queue::BoundedQueue;
+
+use super::byzantine::{Behavior, Env, Program, Roles};
+use super::clients::TxKind;
+
+/// Transactions each node's queue holds by default (D-58).
+pub const DEFAULT_TX_QUEUE: usize = 4096;
+
+/// The genesis stake-weighted schedule (D-13), as a runtime supplies it.
+pub struct Leaders<'a>(pub &'a TestNetwork);
+
+impl LeaderSchedule for Leaders<'_> {
+    fn leader(&self, view: Round) -> ValidatorId {
+        self.0.id(self.0.leader_index(view))
+    }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        self.0
+            .genesis()
+            .leader_among(view, eligible)
+            .map(sagittarius_types::Validator::id)
+    }
+}
+
+type Validator<'a> = BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
+
+/// The toy executor every scenario node runs (E3.4).
+pub type Exec = KvExecutor<Blake3Hasher, Ed25519Verifier>;
+type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>;
+
+/// Owns the test network (keys, genesis); [`Setup::parts`] borrows it for the
+/// validator, leader schedule, and engine that nodes share.
+pub struct Setup {
+    pub net: TestNetwork,
+    /// Capacity of each node's transaction queue.
+    pub tx_queue: usize,
+}
+
+/// The shared, borrowed collaborators of every node in one simulation.
+pub struct Parts<'a> {
+    pub net: &'a TestNetwork,
+    validator: Box<Validator<'a>>,
+    leaders: Box<Leaders<'a>>,
+    tx_queue: usize,
+    pub roles: Roles,
+}
+
+impl Setup {
+    pub fn new(powers: &[u64]) -> Self {
+        Self {
+            net: TestNetwork::new(powers),
+            tx_queue: DEFAULT_TX_QUEUE,
+        }
+    }
+
+    /// Validators with `powers` and genesis `timing` (D-31 limits).
+    pub fn with_timing(powers: &[u64], timing: Timing) -> Self {
+        Self {
+            net: TestNetwork::with_params(powers, timing, ProtocolLimits::DEFAULT),
+            tx_queue: DEFAULT_TX_QUEUE,
+        }
+    }
+
+    /// One honest node per validator.
+    pub fn parts(&self) -> Parts<'_> {
+        self.parts_with(Roles::honest(self.net.len()))
+    }
+
+    /// Nodes laid out by `roles`: twins and Byzantine validators (D-49).
+    ///
+    /// # Panics
+    ///
+    /// If a node runs a validator outside the set.
+    pub fn parts_with(&self, roles: Roles) -> Parts<'_> {
+        assert!(
+            roles.layout.iter().all(|&v| v < self.net.len()),
+            "unknown validator in layout"
+        );
+        Parts {
+            net: &self.net,
+            validator: Box::new(self.net.block_validator()),
+            leaders: Box::new(Leaders(&self.net)),
+            tx_queue: self.tx_queue,
+            roles,
+        }
+    }
+}
+
+impl<'a> Parts<'a> {
+    pub fn engine(&self) -> Eng<'_> {
+        Engine::new(&self.validator, &self.leaders)
+    }
+
+    /// One node per entry of the layout (by default one per validator, in
+    /// canonical order), all down until started.
+    pub fn cluster<Net: Network<ConsensusMsg>>(
+        &'a self,
+        network: Net,
+        seed: u64,
+    ) -> Cluster<ConsensusNode<'a>, Net> {
+        let nodes = (0..self.roles.layout.len())
+            .map(|i| ConsensusNode::new(self, i))
+            .collect();
+        Cluster::new(nodes, network, seed)
+    }
+}
+
+/// Something that broke an invariant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Violation {
+    /// A node applied a block that does not extend its own ledger by one.
+    BadApply { node: usize, height: u64 },
+    /// Two nodes finalized different blocks at one height.
+    Fork { height: usize, a: usize, b: usize },
+    /// After GST, an honest node refused an honest leader's proposal because
+    /// its justify was below the node's lock (the leader-wait guarantee).
+    LockRefusal { node: usize, round: u64 },
+    /// An honest node halted (H1): it saw conflicting certified history.
+    Halted { node: usize },
+    /// A certificate counts an honest validator's vote that it never signed.
+    ForgedAttribution {
+        node: usize,
+        validator: usize,
+        view: u64,
+    },
+    /// A validator signed two votes in a view or two proposals in a round.
+    DoubleSign {
+        validator: usize,
+        kind: &'static str,
+        view: u64,
+    },
+    /// Two nodes reached different state roots at one height.
+    RootMismatch { height: usize, a: usize, b: usize },
+    /// The executor refused a finalized block (out of order or conflicting).
+    ExecutionFailed { node: usize, detail: String },
+    /// The block store refused a finality batch, or disagrees with the ledger.
+    BadFinality { node: usize, detail: String },
+    /// An honest sender's lane overflowed after GST (D-58).
+    Overflow { node: usize, count: u64, last: u64 },
+    /// A cursor went backwards: the applied ledger, the store's finalized
+    /// tip, or the tree's committed tip.
+    Regressed { node: usize, cursor: &'static str },
+    /// After GST, some honest node did not commit a new block within the
+    /// derived bound (D-50).
+    SlowLiveness {
+        bound_ms: u64,
+        measured_ms: Option<u64>,
+    },
+    /// The scenario's progress target was not reached in time.
+    NoProgress { wanted: usize, heights: Vec<usize> },
+    /// D-104: an honest validator proposed too few of the finalized blocks in
+    /// views it leads under D-13 (its views were given to others).
+    Sidelined {
+        validator: usize,
+        led: usize,
+        slots: usize,
+        min_percent: u32,
+    },
+}
+
+/// Runtime steps the node schedules for itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Local {
+    Input(Input),
+    JournalWrite {
+        intent: IntentId,
+        record: Box<SafetyRecord>,
+    },
+    Sign(DurableIntent),
+    Outbox {
+        to: Vec<NodeIndex>,
+        msg: Box<ConsensusMsg>,
+    },
+    /// Write a finality batch to the block store.
+    FinalityWrite {
+        commit: CommitId,
+        record: Box<FinalityRecord>,
+    },
+    /// No response to this fetch in time: report `FetchFailed` (D-68).
+    FetchTimeout(FetchId),
+    /// A message a Byzantine behavior delayed; sent without filtering again.
+    Release {
+        to: NodeIndex,
+        msg: Box<ConsensusMsg>,
+    },
+    /// A client's encoded transaction (an external event, D-53).
+    Submit {
+        client: usize,
+        kind: TxKind,
+        tx: Vec<u8>,
+    },
+}
+
+pub struct ConsensusNode<'a> {
+    parts: &'a Parts<'a>,
+    /// This node's position in the cluster.
+    pub index: NodeIndex,
+    /// Canonical validator index (its key). Twins share one.
+    pub validator: usize,
+    /// Whether this node's validator is Byzantine (D-49).
+    pub byzantine: bool,
+    /// The deviation this node applies to its outgoing messages, if any.
+    pub program: Option<Program>,
+    /// Extra delay on every message an honest node sends (a slow link).
+    pub slow_ms: u64,
+    state: Option<ConsensusState>,
+    journal: MemoryJournal<Vec<u8>>,
+    /// Durable finalized chain (D-57).
+    pub store: MemoryBlockStore,
+    /// Applied blocks, in height order: what execution has seen.
+    pub ledger: Vec<ValidatedBlock>,
+    /// Durable application state and commit cursor (D-52).
+    pub executor: Exec,
+    /// State root after each applied height (index 0 is height 1).
+    pub roots: Vec<Digest>,
+    /// Receipts by kind, over every applied block.
+    pub receipts: BTreeMap<&'static str, u64>,
+    /// Blocks re-applied from the store at restarts.
+    pub replayed: u64,
+    /// Pending client transactions; volatile.
+    pub queue: BoundedQueue<Vec<u8>>,
+    /// Submissions refused because the queue was full, per client (D-58).
+    pub rejected: BTreeMap<usize, u64>,
+    /// Every statement this validator signed, across incarnations.
+    pub signed: Vec<Authorization>,
+    pub halted: bool,
+    pub violations: Vec<Violation>,
+    timers: BTreeMap<TimerId, TimerHandle>,
+    /// Response deadlines of fetches in flight (D-68); volatile.
+    fetch_timers: BTreeMap<FetchId, TimerHandle>,
+    /// Committed-range fetches sent and served (D-60).
+    pub range_fetches: u64,
+    pub ranges_served: u64,
+}
+
+impl<'a> ConsensusNode<'a> {
+    fn new(parts: &'a Parts<'a>, index: NodeIndex) -> Self {
+        let validator = parts.roles.layout[index];
+        Self {
+            parts,
+            index,
+            validator,
+            byzantine: parts.roles.is_byzantine(validator),
+            program: None,
+            slow_ms: 0,
+            state: None,
+            journal: MemoryJournal::new(),
+            store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
+            ledger: Vec::new(),
+            executor: KvExecutor::new(
+                Blake3Hasher,
+                Ed25519Verifier,
+                *parts.net.context(),
+                *parts.net.genesis().limits(),
+                BodyLimits::DEFAULT,
+            ),
+            roots: Vec::new(),
+            receipts: BTreeMap::new(),
+            replayed: 0,
+            queue: BoundedQueue::new(parts.tx_queue),
+            rejected: BTreeMap::new(),
+            signed: Vec::new(),
+            halted: false,
+            violations: Vec::new(),
+            timers: BTreeMap::new(),
+            fetch_timers: BTreeMap::new(),
+            range_fetches: 0,
+            ranges_served: 0,
+        }
+    }
+
+    pub fn state(&self) -> Option<&ConsensusState> {
+        self.state.as_ref()
+    }
+
+    pub(crate) fn parts(&self) -> &'a Parts<'a> {
+        self.parts
+    }
+
+    /// This node's validator's voting power.
+    pub fn power(&self) -> u64 {
+        self.parts.net.power(self.validator)
+    }
+
+    /// Makes this node run `program` on its outgoing messages.
+    ///
+    /// # Panics
+    ///
+    /// If the node's validator is not marked Byzantine in the roles: an
+    /// honest node never deviates.
+    pub fn set_program(&mut self, program: Program) {
+        assert!(self.byzantine, "only Byzantine validators deviate");
+        self.program = Some(program);
+    }
+
+    /// Arms a one-shot fault for this node's next journal append (D-57).
+    pub fn inject_journal_fault(&mut self, fault: JournalFault) {
+        self.journal.inject(fault);
+    }
+
+    /// Transactions in the applied ledger.
+    pub fn applied_txs(&self) -> usize {
+        self.ledger
+            .iter()
+            .map(|b| b.payload().transactions().len())
+            .sum()
+    }
+
+    fn bad_finality(&mut self, detail: String) {
+        self.violations.push(Violation::BadFinality {
+            node: self.index,
+            detail,
+        });
+    }
+
+    /// Writes one finality batch: blocks, the tip's QC, then the atomic
+    /// finalize. Returns whether it became durable.
+    fn write_finality(&mut self, commit: CommitId, record: &FinalityRecord) -> bool {
+        let ids: Vec<BlockId> = record.blocks.iter().map(ValidatedBlock::id).collect();
+        let result = record
+            .blocks
+            .iter()
+            .try_for_each(|b| self.store.insert_validated(b.clone()))
+            .and_then(|()| self.store.index_qc(record.tip_qc.clone()))
+            .and_then(|()| self.store.finalize(commit, &ids, record.proof()));
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                self.bad_finality(format!("finalize {commit:?}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Re-applies finalized blocks the ledger is missing (a crash between
+    /// finality and execution), and returns the tip to root the tree at.
+    fn recover_from_store(&mut self) -> Option<sagittarius_types::ParentRef> {
+        let net = self.parts.net;
+        let (tip, tip_id) = self.store.finalized_tip().ok()?;
+        while (self.ledger.len() as u64) < tip.get() {
+            let height = Height::new(self.ledger.len() as u64 + 1);
+            let block = self
+                .store
+                .finalized_at(height)
+                .ok()
+                .flatten()
+                .and_then(|id| self.store.get(&id).ok().flatten());
+            let Some(block) = block else {
+                self.bad_finality(format!("store has no block at {height}"));
+                return None;
+            };
+            self.execute(block);
+            self.replayed += 1;
+        }
+        if let Some(last) = self.ledger.last()
+            && self.store.finalized_at(last.height()).ok().flatten() != Some(last.id())
+        {
+            self.bad_finality("ledger and store disagree".into());
+        }
+        if tip == Height::ZERO {
+            Some(net.genesis_parent())
+        } else {
+            self.store
+                .get(&tip_id)
+                .ok()
+                .flatten()
+                .map(|b| b.as_parent())
+        }
+    }
+
+    fn step(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, input: Input) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        let engine = self.parts.engine();
+        for effect in engine.step(state, input) {
+            self.apply(ctx, effect);
+        }
+    }
+
+    /// Other nodes holding `id`'s key (more than one for twins).
+    fn nodes_of(&self, id: &ValidatorId) -> Vec<NodeIndex> {
+        self.parts
+            .net
+            .set()
+            .index_of(id)
+            .map(|v| {
+                self.parts
+                    .roles
+                    .nodes_of(v)
+                    .filter(|&j| j != self.index)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Nodes of every other validator.
+    fn peers(&self) -> Vec<NodeIndex> {
+        let roles = &self.parts.roles;
+        (0..roles.layout.len())
+            .filter(|&j| roles.layout[j] != self.validator)
+            .collect()
+    }
+
+    /// Sends through this node's Byzantine program, if it has one.
+    fn send_filtered(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        to: NodeIndex,
+        msg: ConsensusMsg,
+    ) {
+        let Some(program) = self.program.as_mut() else {
+            if self.slow_ms == 0 {
+                ctx.send(to, msg);
+            } else {
+                ctx.schedule(
+                    self.slow_ms,
+                    Local::Release {
+                        to,
+                        msg: Box::new(msg),
+                    },
+                );
+            }
+            return;
+        };
+        let nodes = ctx.nodes();
+        let now = ctx.now();
+        let mut env = Env {
+            now,
+            rng: ctx.rng(),
+            net: self.parts.net,
+            validator: self.validator,
+            nodes,
+        };
+        for (delay, msg) in program.outgoing(&mut env, to, msg) {
+            if delay == 0 {
+                ctx.send(to, msg);
+            } else {
+                ctx.schedule(
+                    delay,
+                    Local::Release {
+                        to,
+                        msg: Box::new(msg),
+                    },
+                );
+            }
+        }
+    }
+
+    fn apply(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, effect: Effect) {
+        match effect {
+            Effect::Send { to, msg } => {
+                let to = self.nodes_of(&to);
+                if !to.is_empty() {
+                    ctx.schedule(
+                        1,
+                        Local::Outbox {
+                            to,
+                            msg: Box::new(msg),
+                        },
+                    );
+                }
+            }
+            Effect::Broadcast(msg) => {
+                let to = self.peers();
+                ctx.schedule(
+                    1,
+                    Local::Outbox {
+                        to,
+                        msg: Box::new(msg),
+                    },
+                );
+            }
+            Effect::FetchAncestors {
+                fetch,
+                block_id,
+                max,
+            } => self.fetch(ctx, fetch, SyncKind::Ancestors { block_id, max }),
+            Effect::FetchCommitted {
+                fetch,
+                from_height,
+                max,
+            } => {
+                self.range_fetches += 1;
+                self.fetch(ctx, fetch, SyncKind::Committed { from_height, max });
+            }
+            Effect::ServeCommitted { to, request } => {
+                let response = self.serve_range(&request);
+                let to = self.nodes_of(&to);
+                if !to.is_empty() {
+                    self.ranges_served += 1;
+                    ctx.schedule(
+                        1,
+                        Local::Outbox {
+                            to,
+                            msg: Box::new(ConsensusMsg::SyncResponse(response)),
+                        },
+                    );
+                }
+            }
+            Effect::RequestBatch {
+                request,
+                max_txs,
+                max_bytes,
+            } => self.reap_batch(ctx, request, max_txs, max_bytes),
+            Effect::ArmTimer { timer, duration_ms } => {
+                let handle = ctx.schedule(duration_ms, Local::Input(Input::TimerExpired(timer)));
+                self.timers.insert(timer, handle);
+            }
+            Effect::CancelTimer(timer) => {
+                if let Some(handle) = self.timers.remove(&timer) {
+                    ctx.cancel(handle);
+                }
+            }
+            Effect::PersistSafety { intent, record } => {
+                ctx.schedule(
+                    1,
+                    Local::JournalWrite {
+                        intent,
+                        record: Box::new(record),
+                    },
+                );
+            }
+            Effect::SignAuthorized(durable) => {
+                ctx.schedule(1, Local::Sign(durable));
+            }
+            Effect::PersistFinality { commit, record } => {
+                ctx.schedule(
+                    1,
+                    Local::FinalityWrite {
+                        commit,
+                        record: Box::new(record),
+                    },
+                );
+            }
+            Effect::ApplyCommitted { commit, blocks } => {
+                if let Some(result) = self.apply_blocks(blocks) {
+                    ctx.schedule(1, Local::Input(Input::ExecutionApplied(commit, result)));
+                }
+            }
+            Effect::Halted(_) => self.halted = true,
+        }
+    }
+
+    /// Sends a sync request to a peer chosen by the fetch ID (so a retry, which
+    /// has a new ID, asks someone else) and arms its 4Δ deadline (D-68).
+    fn fetch(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, fetch: FetchId, kind: SyncKind) {
+        let peers = self.peers();
+        if peers.is_empty() {
+            return;
+        }
+        let offset = usize::try_from(fetch.get() % peers.len() as u64).unwrap_or(0);
+        let peer = peers[(self.index + offset) % peers.len()];
+        let request = SyncRequest {
+            request_id: RequestId::new(fetch.get()),
+            kind,
+        };
+        ctx.schedule(
+            1,
+            Local::Outbox {
+                to: vec![peer],
+                msg: Box::new(ConsensusMsg::SyncRequest(request)),
+            },
+        );
+        let deadline = 4 * self.parts.net.genesis().timing().delta_ms;
+        let handle = ctx.schedule(deadline, Local::FetchTimeout(fetch));
+        if let Some(old) = self.fetch_timers.insert(fetch, handle) {
+            ctx.cancel(old);
+        }
+    }
+
+    /// D-66, D-83: a committed range from the store, by the shared server.
+    fn serve_range(&self, request: &SyncRequest) -> SyncResponse {
+        sagittarius_consensus::serve_committed(
+            &self.store,
+            request,
+            self.parts.net.genesis().limits(),
+        )
+    }
+
+    /// D-53: answers `RequestBatch` from the queue front, within the
+    /// reducer's limits.
+    fn reap_batch(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        request: RequestId,
+        max_txs: u32,
+        max_bytes: u32,
+    ) {
+        let limits = self.parts.net.genesis().limits();
+        let txs = self.queue.reap(
+            usize::try_from(max_txs).unwrap_or(usize::MAX),
+            usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            Vec::len,
+        );
+        let payload = Payload::new(txs)
+            .validate(limits)
+            .or_else(|_| Payload::new(Vec::new()).validate(limits));
+        if let Ok(payload) = payload {
+            ctx.schedule(1, Local::Input(Input::BatchReady(request, payload)));
+        }
+    }
+
+    /// Execution: each block must extend the ledger by one. Returns the
+    /// last block's result.
+    fn apply_blocks(&mut self, blocks: Vec<ValidatedBlock>) -> Option<ExecutionResult> {
+        let genesis = self.parts.net.genesis().genesis_id();
+        let mut last = None;
+        for block in blocks {
+            let expected_parent = self.ledger.last().map_or(genesis, ValidatedBlock::id);
+            let height = block.height().get();
+            if block.header().parent_id != expected_parent || height != self.ledger.len() as u64 + 1
+            {
+                self.violations.push(Violation::BadApply {
+                    node: self.index,
+                    height,
+                });
+                continue;
+            }
+            last = self.execute(block).or(last);
+        }
+        last
+    }
+
+    /// Runs one block through the executor and appends it to the ledger.
+    fn execute(&mut self, block: ValidatedBlock) -> Option<ExecutionResult> {
+        match self.executor.apply_committed(&block) {
+            Ok(result) => {
+                for receipt in &result.receipts {
+                    let kind = Receipt::from_bytes(receipt).map_or("undecodable", |r| r.kind());
+                    *self.receipts.entry(kind).or_default() += 1;
+                }
+                self.roots.push(result.state_root);
+                self.ledger.push(block);
+                Some(result)
+            }
+            Err(e) => {
+                self.violations.push(Violation::ExecutionFailed {
+                    node: self.index,
+                    detail: e.to_string(),
+                });
+                None
+            }
+        }
+    }
+}
+
+impl SimNode for ConsensusNode<'_> {
+    type Msg = ConsensusMsg;
+    type Local = Local;
+
+    fn handle(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        event: NodeEvent<ConsensusMsg, Local>,
+    ) {
+        let net = self.parts.net;
+        match event {
+            NodeEvent::Message { from, msg } => {
+                if let Some(program) = self.program.as_mut() {
+                    program.incoming(&msg);
+                }
+                if let ConsensusMsg::SyncResponse(response) = &msg
+                    && let Some(handle) = self
+                        .fetch_timers
+                        .remove(&FetchId::new(response.request_id.get()))
+                {
+                    ctx.cancel(handle);
+                }
+                let input = Input::Message {
+                    from: net.id(self.parts.roles.layout[from]),
+                    msg,
+                };
+                self.step(ctx, input);
+            }
+            NodeEvent::Local(Local::Input(input)) => {
+                if let Input::TimerExpired(timer) = &input {
+                    self.timers.remove(timer);
+                }
+                self.step(ctx, input);
+            }
+            NodeEvent::Local(Local::JournalWrite { intent, record }) => {
+                let input = match self.journal.append(record.to_bytes()) {
+                    Ok(sequence) => Input::SafetyPersisted(intent, sequence),
+                    Err(_) => Input::SafetyPersistFailed(intent),
+                };
+                ctx.schedule(1, Local::Input(input));
+            }
+            NodeEvent::Local(Local::Sign(durable)) => {
+                let signature = durable.sign_with(net.signer(self.validator));
+                self.signed.push(*durable.authorization());
+                ctx.record(durable.authorization());
+                ctx.schedule(
+                    1,
+                    Local::Input(Input::SignatureReady(durable.id(), signature)),
+                );
+            }
+            NodeEvent::Local(Local::Outbox { to, msg }) => {
+                for j in to {
+                    self.send_filtered(ctx, j, (*msg).clone());
+                }
+            }
+            NodeEvent::Local(Local::Release { to, msg }) => ctx.send(to, *msg),
+            NodeEvent::Local(Local::FetchTimeout(fetch)) => {
+                if self.fetch_timers.remove(&fetch).is_some() {
+                    self.step(ctx, Input::FetchFailed(fetch));
+                }
+            }
+            NodeEvent::Local(Local::FinalityWrite { commit, record }) => {
+                if self.write_finality(commit, &record) {
+                    ctx.schedule(1, Local::Input(Input::FinalityPersisted(commit)));
+                }
+            }
+            NodeEvent::Local(Local::Submit { client, tx, .. }) => {
+                if self.queue.push(tx).is_err() {
+                    *self.rejected.entry(client).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    fn crash(&mut self) {
+        self.state = None;
+        self.journal = self.journal.restart();
+        self.timers.clear();
+        self.fetch_timers.clear();
+        self.queue.clear();
+    }
+
+    fn start(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>) {
+        let net = self.parts.net;
+        let certs = net.cert_verifier();
+        let records: Vec<_> = self
+            .journal
+            .recover()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(s, b)| SafetyRecord::from_bytes(&b).ok().map(|r| (s, r)))
+            .collect();
+        let Ok(config) = SafetyConfig::new(*net.context(), net.set(), net.id(self.validator))
+        else {
+            return;
+        };
+        let Ok(recovered) = SafetyRules::recover(config, &certs, &records) else {
+            return;
+        };
+        let Some(committed) = self.recover_from_store() else {
+            return;
+        };
+        // D-103: the root's activity, from the last finalized blocks.
+        let tip = usize::try_from(committed.height.get()).unwrap_or(usize::MAX);
+        let window = usize::try_from(sagittarius_consensus::WINDOW).unwrap_or(usize::MAX);
+        let recent = &self.ledger[tip.saturating_sub(window)..tip.min(self.ledger.len())];
+        self.state = ConsensusState::new(
+            recovered,
+            net.genesis().genesis_id(),
+            committed,
+            *net.genesis().timing(),
+            TreeLimits::for_protocol(net.genesis().limits()),
+        )
+        .ok()
+        .map(|state| state.with_recent_chain(recent));
+        self.timers.clear();
+        self.step(ctx, Input::Start);
+    }
+}
+
+/// Pairs of nodes whose state roots differ at a common height.
+pub(crate) fn root_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (i, x) in nodes.iter().enumerate() {
+        for y in nodes.iter().skip(i + 1) {
+            if let Some(h) = x.roots.iter().zip(&y.roots).position(|(r, s)| r != s) {
+                out.push(Violation::RootMismatch {
+                    height: h + 1,
+                    a: x.index,
+                    b: y.index,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Pairs of nodes whose ledgers disagree at some height.
+pub(crate) fn prefix_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (i, x) in nodes.iter().enumerate() {
+        for y in nodes.iter().skip(i + 1) {
+            let n = x.ledger.len().min(y.ledger.len());
+            if let Some(h) = (0..n).find(|&h| x.ledger[h].id() != y.ledger[h].id()) {
+                out.push(Violation::Fork {
+                    height: h + 1,
+                    a: x.index,
+                    b: y.index,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Validators that signed two votes in a view or two proposals in a round,
+/// across all incarnations of all nodes holding their key.
+pub(crate) fn signing_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut by_validator: BTreeMap<usize, Vec<&Authorization>> = BTreeMap::new();
+    for node in nodes {
+        by_validator
+            .entry(node.validator)
+            .or_default()
+            .extend(node.signed.iter());
+    }
+    let mut out = Vec::new();
+    for (validator, signed) in by_validator {
+        let mut votes: BTreeMap<u64, BlockId> = BTreeMap::new();
+        let mut proposals: BTreeMap<u64, BlockId> = BTreeMap::new();
+        let mut reported = BTreeSet::new();
+        for a in signed {
+            let (kind, view, block, seen) = match a {
+                Authorization::Vote(s) => ("vote", s.view.get(), s.block_id, &mut votes),
+                Authorization::Proposal(s) => {
+                    ("proposal", s.round.get(), s.block_id, &mut proposals)
+                }
+                _ => continue,
+            };
+            if let Some(previous) = seen.insert(view, block)
+                && previous != block
+                && reported.insert((kind, view))
+            {
+                out.push(Violation::DoubleSign {
+                    validator,
+                    kind,
+                    view,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Honest votes signed so far: `(view, block)` per honest validator. Every
+/// honest validator has an entry, so a missing key means Byzantine.
+pub(crate) type HonestVotes = BTreeMap<usize, BTreeSet<(u64, BlockId)>>;
+
+/// Honest signers of `block`'s justify QC whose vote is not genuine: either
+/// that validator never signed the statement, or the certificate's signature
+/// is not its Ed25519 signature over it. Checked independently of the
+/// reducer's verifier (D-63).
+pub(crate) fn forged_signers(
+    net: &TestNetwork,
+    block: &ValidatedBlock,
+    votes: &HonestVotes,
+) -> Vec<(usize, u64)> {
+    use sagittarius_types::{
+        CertificateProof, Domain, Encode, VerifiedParent, Verifier, VoteStatement,
+    };
+    let VerifiedParent::Quorum(qc) = block.justify() else {
+        return Vec::new();
+    };
+    let cert = qc.qc();
+    let statement = VoteStatement {
+        context: *net.context(),
+        epoch: cert.epoch,
+        view: cert.view,
+        block_id: cert.block_id,
+    }
+    .to_canonical_bytes();
+    let CertificateProof::Individual(signatures) = &cert.proof;
+    let mut out = Vec::new();
+    for (signer, signature) in cert.signers.iter().zip(signatures) {
+        let Some(signed) = votes.get(&signer) else {
+            continue; // Byzantine: may sign anything.
+        };
+        let key = net.set().validators()[signer].public_key();
+        let genuine = signed.contains(&(cert.view.get(), cert.block_id))
+            && Ed25519Verifier
+                .verify(key, Domain::VoteSignature, &statement, signature)
+                .is_ok();
+        if !genuine {
+            out.push((signer, cert.view.get()));
+        }
+    }
+    out
+}
+
+/// Certificates in honest ledgers that count an honest validator's vote it
+/// never cast (see [`forged_signers`]).
+pub(crate) fn attribution_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut votes: HonestVotes = BTreeMap::new();
+    for node in nodes {
+        let signed = votes.entry(node.validator).or_default();
+        for a in &node.signed {
+            if let Authorization::Vote(s) = a {
+                signed.insert((s.view.get(), s.block_id));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut reported = BTreeSet::new();
+    for node in nodes {
+        for block in &node.ledger {
+            for (validator, view) in forged_signers(node.parts.net, block, &votes) {
+                if reported.insert((validator, view)) {
+                    out.push(Violation::ForgedAttribution {
+                        node: node.index,
+                        validator,
+                        view,
+                    });
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,8 +1,9 @@
 # Verification strategy
 
 This is a test specification. The domain types and contracts of M1 are
-implemented and tested (see [M1 coverage](#m1-coverage)); the consensus reducer
-is not yet. Use Rust unit tests plus `proptest` for generated schedules and
+implemented and tested (see [M1 coverage](#m1-coverage)), as is all of M2:
+pacemaker, safety rules, block tree, consensus reducer, and protocol trace tests
+(see [M2 coverage](#m2-coverage)). The adversarial simulator (M3) is next. Use Rust unit tests plus `proptest` for generated schedules and
 values; preserve failing seeds and minimized traces.
 
 ## Invariant test matrix
@@ -71,8 +72,8 @@ the Rust test must reproduce all 42 entries byte for byte.
 | ConsensusState, SafetyState, PacemakerState, CommitDecision | M2 |
 | BlockStore / Ledger | Contract and mock: `testkit/mocks::store_finalizes_atomically_and_prunes_forks`, `store_rejects_orphans_and_qcs_for_unknown_blocks`. Durable store is M4 |
 | ExecutionResult | Contract and mock: `testkit/mocks::executor_applies_in_order_and_replays_idempotently`. Toy executor is E3.4 |
-| Safety journal | Contract and mock: `testkit/mocks::journal_keeps_exactly_the_durable_records_across_restart`. Intents are M2 |
-| EquivocationEvidence | M2 (H1) |
+| Safety journal | Contract and mock: `testkit/mocks::journal_keeps_exactly_the_durable_records_across_restart`. Intents: [M2 coverage](#safety-rules-and-journal-e22) |
+| EquivocationEvidence | `HaltEvidence` in M2 (H1); see [M2 coverage](#safety-rules-and-journal-e22) |
 | ConsensusMsg | `types::message::envelope_round_trips_every_variant_and_rejects_unknown_tags`, `decoding_arbitrary_bytes_never_panics`, `sync_limits_are_enforced_while_decoding`; vectors `msg_*`. Sender authentication is M4 |
 | Protocol config | `config::genesis::default_config_validates_and_round_trips`, `builder_order_does_not_change_the_chain`, `every_field_changes_the_chain_id_and_genesis_block`, `rejects_each_class_of_invalid_genesis`, `decoding_rejects_oversized_validator_lists`; `types::params::limits_reject_zero_excess_and_inconsistency`, `timing_boundaries` |
 | Local config | `config::local::log_levels_parse_case_insensitively`; `LocalSettings` is not an input to any hash |
@@ -82,6 +83,491 @@ Signing domains are distinct (`types::domain::context_strings_are_distinct`,
 `crypto::ed25519::signature_does_not_transfer_across_domains`). The core crates
 are checked free of I/O dependencies by `scripts/check_core_deps.py`, whose
 `--self-test` fails on a deliberate violation.
+
+## M2 coverage
+
+Tests for M2, ending with the [exit gate](#m2-exit-gate). Names are `crate::module::test` for
+unit tests and `crate/file::test` for integration tests in `crates/<crate>/tests/`.
+`pacemaker` is `sagittarius-pacemaker`; its integration tests use real keys
+from the test kit and a virtual clock that carries out the timer actions.
+
+### Pacemaker (E2.1)
+
+| Matrix cell | Tests |
+| --- | --- |
+| Rounds/timers: ×1.5 growth reaching the cap | `pacemaker::timer::tests::grows_by_one_and_a_half_until_the_cap`, `recurrence_is_applied_to_the_previous_value`, `ladder_ends_at_the_wait_and_contains_every_shorter_wait` (proptest); `pacemaker/timers::timer_grows_by_half_per_failed_view_and_resets_after_a_qc` |
+| Rounds/timers: reset after an observed QC | `pacemaker/timers::timer_grows_by_half_per_failed_view_and_resets_after_a_qc`, `an_older_qc_shortens_the_next_view_timer_not_the_current_one` |
+| Rounds/timers: huge `k` does not loop or overflow | `pacemaker::timer::tests::huge_k_saturates_at_the_cap`, `backoff_exponent_counts_views_since_the_last_certificate`; `pacemaker/timers::huge_backoff_saturates_at_the_cap` |
+| Rounds/timers: stale and duplicate timers; old generation after cancellation | `pacemaker/timers::stale_and_duplicate_expiries_are_ignored`, `timer_ids_are_never_reused`; `pacemaker/determinism` (stale expiries have no effect) |
+| Rounds/timers: monotonic views | `pacemaker/timers::views_move_forward_only_on_previous_view_evidence`; `pacemaker/determinism` |
+| Rounds/timers: checked u64 exhaustion | `pacemaker/timers::view_counter_exhaustion_stops_entry_without_wrapping`, `qc_at_the_last_view_never_yields_a_proposal_without_entry_evidence`; `pacemaker::pacemaker::tests::exhausted_timer_ids_stop_the_pacemaker_instead_of_wrapping` |
+| Rounds/timers: invalid evidence cannot advance the view | Inputs are `Verified*` types only; `pacemaker/timers::evidence_from_another_chain_cannot_advance_the_view`; `pacemaker/timeouts::weak_quorum_and_quorum_are_measured_in_power_not_count`, `timeouts_below_the_current_view_are_ignored` |
+| View change: leader entering by TC waits `max(2Δ, timer/3)` | `pacemaker/view_change::leader_entering_by_tc_waits_max_of_two_delta_and_a_third_of_the_timer`, `long_backoff_lengthens_the_wait_to_a_third_of_the_timer` |
+| View change: deadline moves earlier when `NewView` raises `high_qc` | `pacemaker/view_change::new_view_raising_high_qc_moves_the_deadline_earlier` |
+| View change: early proposal on a previous-view QC | `pacemaker/view_change::leader_entering_by_qc_proposes_at_once_without_entry_tc`, `previous_view_qc_ends_the_wait_at_once_and_drops_the_entry_tc` |
+| View change: genesis rejects `base < 4Δ` | `config::genesis::rejects_each_class_of_invalid_genesis`; `pacemaker/timers::invalid_timing_is_rejected_by_the_config` |
+| View change: `NewView` with invalid or future QC | `types::message::new_view_certificate_must_be_below_the_view` (M1) |
+| View change: QC withheld and revealed after the wait | `pacemaker/view_change::certificate_revealed_after_the_proposal_does_not_repropose` (raises `high_qc`, no second proposal). The "not the lock" half is a safety-rule test, E2.2 |
+| View change: proposal without valid entry evidence rejected | `types::message::proposal_after_timeout_needs_the_previous_view_tc` (M1); the pacemaker attaches `TC_{v-1}` exactly when needed (`pacemaker/determinism`) |
+| O1, O2, T2 | `pacemaker/timeouts::own_timeout_on_view_timer_expiry`, `join_at_weak_quorum_and_form_tc_at_quorum`, `view_timer_after_joining_does_not_sign_again`, `timeouts_for_a_future_view_can_form_its_tc`, `joined_future_view_retransmits_once_entered`; `pacemaker/timers::own_timeout_is_retransmitted_every_view_timer_until_the_view_ends`; `types::cert::assembled_timeout_certificate_matches_the_signed_one` |
+| E1 effects | `pacemaker/view_change::non_leader_sends_new_view_only_after_a_tc`, `leader_does_not_send_new_view_to_itself`, `view_entry_actions_come_in_protocol_order`, `stake_weighted_schedule_is_supplied_by_the_runtime`; `pacemaker/timers::restart_enters_the_view_after_the_recovered_high_qc` |
+| Config/resources: bounded future-view buffers | `pacemaker/timeouts::a_sender_flooding_future_views_holds_one_buffer_slot`, `current_view_timeouts_survive_a_senders_future_timeout` |
+| Halting (pacemaker part) | `pacemaker/timeouts::halt_cancels_timers_and_ignores_every_later_input` |
+| Determinism | `pacemaker/determinism::generated_inputs_are_deterministic_and_keep_the_invariants`: 512 generated sequences of certificates, timeouts, live and stale expiries, and halts, run twice with identical actions. Checked after every input: views rise by evidence + 1, no timer outlives its view or is reused, at most one proposal and one signed timeout per view, proposals only by the leader with the right entry TC, `NewView` only to another leader, nothing after a stop. A coverage count fails the test if no case reaches a proposal with and without an entry TC, an assembled TC, a retransmission, and a stop |
+
+### Safety rules and journal (E2.2)
+
+`safety` is `sagittarius-safety`. Its integration tests run one validator's
+signing path with real keys, a `MemoryJournal` holding encoded records, and a
+ledger of every signature ever produced, across crashes.
+
+| Matrix cell | Tests |
+| --- | --- |
+| Safety: same-slot conflicting votes | `safety/vote_rule::one_vote_per_view_even_before_the_first_is_durable`; `safety/crash_model` |
+| Safety: invalid lock override | `safety/vote_rule::lock_refuses_the_no_lock_counterexample` (the TLC `nolock.cfg` trace, with the equal-rank near miss), `lock_rises_with_higher_justify_and_never_falls`, `votes_follow_the_chain_and_lock_on_each_justify` |
+| Safety: cross-fork ancestry | `safety/vote_rule::lock_refuses_the_no_lock_counterexample` (genesis-justified fork); `safety/crash_model` (blocks of three justify ranks per view) |
+| Safety: pending write race | `safety/vote_rule::one_vote_per_view_even_before_the_first_is_durable`; `safety/intents::reservation_blocks_conflicts_but_lets_other_intents_stack`, `in_flight_intents_are_bounded`; `safety/crash_model` |
+| Safety: failure before/after persistence and signing | `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict`, `every_boundary_of_a_proposal_survives_a_crash_without_equivocation`, `a_crash_between_stacked_intents_keeps_every_durable_update`; `safety/intents::a_journal_failure_stops_all_signing_until_restart`; `safety/crash_model` |
+| Safety: duplicate acknowledgments | `safety/intents::a_signature_is_released_only_after_the_matching_acknowledgment`, `an_out_of_order_acknowledgment_stops_signing`, `a_journal_sequence_that_does_not_increase_stops_signing`, `signatures_that_do_not_match_the_durable_statement_are_rejected`; stale completions in `safety/crash_model` |
+| Safety: recovery with exact intent | `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict` (resumed bytes and signature equal the original), `recovery_rejects_journals_that_lost_or_rewrote_acknowledged_records`, `records_round_trip_through_their_encoding`, `empty_journal_recovers_the_genesis_state` |
+| Halting | `safety/recovery::halt_and_its_evidence_survive_restart`, `a_halt_that_never_became_durable_is_not_recovered`; `safety/intents::halt_withholds_signatures_already_in_flight`; `safety/vote_rule::a_certificate_conflicting_with_the_lock_yields_halt_evidence`. Sync answering while halted is E2.4 |
+| Evidence | `safety/vote_rule::evidence_requires_a_real_conflict` (same block, different views, same commit); `safety/recovery::recovery_rejects_journals_that_lost_or_rewrote_acknowledged_records` (tampered certificates). Forged-signature rejection is `CertVerifier` (M1) |
+| View change: withheld QC raises `high_qc` but not the lock | The lock moves only in `authorize_vote` (`safety/vote_rule::votes_follow_the_chain_and_lock_on_each_justify`); no API raises it from an observed certificate |
+| Timeouts (O1) | `safety/vote_rule::timeout_raises_last_voted_view_and_blocks_a_vote_in_that_view` |
+| Proposals (P2) | `safety/vote_rule::one_proposal_per_round_and_only_by_its_proposer` |
+| Generated crash model | `safety/crash_model::crashes_and_reordering_never_produce_conflicting_signatures`: 256 runs of up to 60 operations (authorizations over competing blocks, journal writes with both faults, signing, delivery, stale completions, halts, crashes). Checked: no conflicting votes or proposals in the all-time ledger, every signature preceded by a durable record of its exact statement, acknowledged state never decreases across crashes, journal order keeps one vote per view and none after a timeout. A coverage count fails the test if no run reaches a crash with resume, a release, and refusals for an existing vote, the lock, a failure, and a halt |
+
+### Block tree (E2.3)
+
+`consensus` is `sagittarius-consensus`; its tests use real keys and signed
+proposals from the test kit.
+
+| Matrix cell | Tests |
+| --- | --- |
+| Blocks/proposals: wrong parent, height, QC, leader, signature, payload hash | `consensus/tree::invalid_proposals_change_nothing` (wrong leader, payload not matching its hash, re-signed header); per-rule block checks are M1 (`types::block::rejects_each_validity_rule`); `types::message::proposal_signature_checks_without_the_parent` |
+| Blocks/proposals: missing ancestors | `consensus/tree::a_missing_parent_is_fetched_and_the_orphan_connects`, `a_response_in_any_order_connects` |
+| Sync/storage: untrusted response injection | `consensus/tree::fetched_blocks_are_accepted_only_when_wanted` |
+| Sync/storage: orphan flood; fetch bounds | `consensus/tree::the_orphan_pool_is_bounded_in_blocks_and_bytes`, `one_unrequested_block_per_round`, `fetches_are_bounded_queued_and_retried`, `an_orphan_must_carry_a_justify_that_certifies_its_parent`, `an_orphan_justify_for_another_block_cannot_point_a_fetch_elsewhere`, `certificate_proof_tampering_cannot_smuggle_a_fetch` |
+| Sync/storage: pruning preserves lock/proof dependencies | `consensus/tree::pruning_keeps_the_committed_chain_its_descendants_and_kept_blocks` |
+| Commit: conflicting branches; prefix-only extension | `consensus/tree::blocks_that_cannot_extend_the_committed_tip_are_refused` (also `commit_path` and `mark_committed`); the C1 rule itself is E2.4 |
+| Halting: identical duplicate QCs do not halt; conflicting QCs give evidence | `consensus/tree::identical_certificates_do_not_conflict_and_different_blocks_do` |
+| T1: `high_qc` only advances to a strictly higher view | `consensus/tree::high_qc_rises_only_to_a_strictly_higher_view`, `proposals_on_known_parents_are_validated_stored_and_reported` |
+| Config/resources: bounded orphan buffers | `consensus/tree::the_orphan_pool_is_bounded_in_blocks_and_bytes`; `consensus/generated` |
+| Generated sequences | `consensus/generated::generated_inputs_are_deterministic_and_keep_the_tree_sound`: 32 fixed-seed runs of up to 32 inputs (chain growth, proposals of chain blocks, forks, and same-round rivals, fetched responses, QCs, failed fetches, commits, prunes) under tight limits, each run twice with identical trees and events. Checked after every call: every stored block's parent is stored or the root, above the root; nothing is both stored and orphaned; pool, bytes, and fetches stay within limits; the root is an ancestor of the committed tip; `high_qc` never falls; parents are reported before children and every inserted block extends the committed tip; reported proposals are stored; fetches target missing blocks with fresh IDs. Coverage counts fail the test unless insertions, connected orphan chains, fetches, conflicts, rejections, prunes, and committed-tip refusals all occur |
+
+Negative controls: each of these breakages in `tree.rs` fails at least one
+test: accepting unrequested fetched blocks, skipping the committed-tip check,
+not binding an orphan's justify to its parent, ignoring conflicting QCs,
+unbounded fetches, no per-round cap, no orphan cap, pruning that keeps forks,
+and replacing `high_qc` at an equal view. The generated suite alone catches the
+missing committed-tip check and unbounded fetches.
+
+### Consensus reducer (E2.4)
+
+`consensus/reducer` drives the reducer two ways: a deterministic in-memory
+cluster (`tests/harness`) with virtual time, a network that can duplicate and
+reorder, encoded safety journals, real Ed25519 signers, finality storage, and
+crash/restart, in which every runtime step (journal write, acknowledgment,
+signing, signature delivery, outbox) takes its own millisecond; and a single
+node with a synchronous runtime for directed traces. The harness asserts on
+every applied block that it extends the node's ledger by exactly one.
+
+| M2 exit gate / matrix cell | Tests |
+| --- | --- |
+| Healthy fixtures commit | `a_healthy_network_commits_one_chain_without_view_changes` (equal and unequal weights: 10 blocks, no timeouts, commit lag at most 3 views, one block per view) |
+| Progress with a faulty validator | `a_silent_validator_costs_view_changes_but_not_progress` |
+| Identical traces give identical effects | `identical_inputs_give_identical_effects` (stake-weighted, a silent validator, duplication and jitter; every node's effects and signatures compared) |
+| Duplicate/reordered events cannot double-vote or double-apply | `duplicated_and_reordered_delivery_never_double_votes_or_double_applies` (three seeds), `duplicate_inputs_neither_vote_nor_apply_twice`, `finality_acknowledged_out_of_order_waits_for_the_earlier_batch` |
+| Missing ancestry blocks acceptance | `missing_ancestry_blocks_the_vote_until_fetched` (no vote until the fetched ancestors connect; C1 then commits) |
+| Modeled crashes at every signing boundary preserve safety | `a_crash_at_every_signing_boundary_stays_safe_and_recovers`: node 1 crashes at each millisecond of one vote's signing path, and the test asserts the sweep hit all five stages (before persist, persisted not acknowledged, acknowledged not signed, signed not delivered, released not sent); after restart every node reaches height 12 with one committed prefix and no validator ever signed two votes in a view or two proposals in a round, across incarnations. Safety-rule level: `safety/recovery`, `safety/crash_model` |
+| Commit: certified child in a nonconsecutive view does not commit | `a_certified_child_in_a_nonconsecutive_view_does_not_commit_its_parent` |
+| Halting | `conflicting_certificates_halt_the_node_but_sync_is_still_answered` (halt record persisted, no votes or timeouts afterwards, sync still served) |
+| Sync serving | `sync_requests_are_answered_from_the_tree` (ancestors newest first with the last block's certificate; committed range ascending) |
+| Q1 | `assembled_quorum_certificate_matches_the_signed_one` in `types::cert`; quorum formation is exercised by every cluster run |
+
+Negative controls: each of these breakages in `reducer.rs` fails at least one
+test: C1 without the consecutive-view guard, C1 re-finalizing committed blocks,
+accepting finality acknowledgments out of order, no halt on conflicting QCs,
+proposals that never carry the entry TC, and `high_qc` never reaching the
+pacemaker.
+
+### Protocol traces (E2.5)
+
+`consensus/traces` drives single reducers (`tests/solo`) through multi-view
+traces whose expected outcomes come from `docs/protocol.md`. Fixture
+certificates are signed only by validators other than the node under test.
+
+| Transition | Positive trace | Near-miss negative |
+| --- | --- | --- |
+| V2 lock (TLC `nolock.cfg`) | `the_tlc_no_lock_counterexample_is_refused_by_the_lock`: TLC 1.7.4 reproduces the 8-step counterexample (4 equal validators, z1 Byzantine). Three honest reducers replay it in an order their entry rules allow; `QC_1`, `QC_2`, and `TC_2` are assembled from the votes and timeouts they actually signed plus z1. B1 commits; h2 and h3, in view 3 with `last_voted_view` 2 and B3 stored, refuse B3 (justify 0 below lock 1); `QC_3` then cannot form (power 2 of 3), and no honest node finalizes B3 | `the_tlc_trace_near_miss_an_unlocked_validator_votes_for_the_fork`: a validator that voted B1 but only observed `QC_2` votes B3, while its locked twin refuses it |
+| V2 lock update | `the_lock_follows_each_voted_justify_across_a_view_change`: locks 0, 1, 2, then 3 after a failed view and entry by TC | Same test: justify one view below the lock refused; equal to the lock accepted, lock unchanged |
+| Lock vs. `high_qc` (derivation 2) | `an_observed_certificate_raises_high_qc_but_not_the_lock`: an observer with `high_qc` 2 and lock 0 votes a proposal justified by `QC_1` | Same test: a validator locked on `QC_2` refuses it |
+| C1 commit | `commits_follow_consecutive_certificates_and_include_ancestors_in_height_order`: B1 commits through B2's certificate; after a failed view, `QC_5` with B5's justify `QC_4` commits B2 and B4 in one batch, in height order, then applies them in order | `a_certified_child_two_views_later_does_not_commit` (`QC_4`, `QC_6`); E2.4's `a_certified_child_in_a_nonconsecutive_view_does_not_commit_its_parent` |
+| C1 waiting on ancestors | `a_commit_waits_for_missing_ancestors_and_fires_when_they_arrive`: a node that sees only `QC_5` fetches the chain and then commits | Same test: a response missing B1 commits nothing and keeps B1 wanted |
+| H1 conflicting commit | `a_commit_that_would_replace_finalized_history_halts_the_node`: forks X and Y stored before B1 commits; `QC_4(Y)` would commit X: halt, with evidence naming B1 and X | Same test: `QC_3(X)` alone certifies the fork but commits nothing, so no halt |
+| H1 conflicting QCs | `only_certificates_for_different_blocks_in_one_view_halt` | Same test: the same block certified twice by different signer sets does not halt |
+
+Negative controls: each breakage fails the trace that targets it. No lock rule
+in `safety` and a lock that never updates both fail the TLC replay and the
+three lock traces; C1 without the consecutive-view guard fails both C1
+negatives; C1 committing only the tip fails the height-order and waiting
+traces; no halt on a conflicting commit and halting on duplicate QCs with other
+signers each fail their H1 trace.
+
+### M2 exit gate
+
+| Exit criterion (implementation plan) | Evidence |
+| --- | --- |
+| Identical traces give identical effects | `consensus/reducer::identical_inputs_give_identical_effects`; `pacemaker/determinism`; `consensus/generated` |
+| Healthy fixtures commit | `consensus/reducer::a_healthy_network_commits_one_chain_without_view_changes` |
+| Duplicate/reordered events cannot double-vote or double-apply | `consensus/reducer::duplicated_and_reordered_delivery_never_double_votes_or_double_applies`, `duplicate_inputs_neither_vote_nor_apply_twice`, `finality_acknowledged_out_of_order_waits_for_the_earlier_batch`; `safety/crash_model` |
+| Missing ancestry blocks acceptance | `consensus/reducer::missing_ancestry_blocks_the_vote_until_fetched`; `consensus/traces::a_commit_waits_for_missing_ancestors_and_fires_when_they_arrive`; `consensus/tree` |
+| Modeled crashes at every signing boundary preserve safety | `consensus/reducer::a_crash_at_every_signing_boundary_stays_safe_and_recovers`; `safety/recovery::every_boundary_of_a_vote_survives_a_crash_without_conflict`, `every_boundary_of_a_proposal_survives_a_crash_without_equivocation`; `safety/crash_model` |
+| Protocol traces (E2.5) | `consensus/traces`, including the TLC `nolock.cfg` replay |
+
+## M3 coverage
+
+### Simulator core (E3.1)
+
+`sagittarius-sim` implements the scheduler, randomness, and trace parts of the
+simulator contract below. Network faults, Byzantine actors, and the executor
+arrive with E3.2 to E3.4.
+
+| Property | Tests |
+| --- | --- |
+| Events run in `(virtual_time, insertion_sequence)` order; nothing is scheduled in the past | `scheduler::orders_by_time_then_insertion`, `never_schedules_into_the_past_and_stops_at_the_horizon`; `core::messages_arrive_in_time_order_and_cancelled_timers_never_fire` |
+| Randomness is the reference `xoshiro256**`/`SplitMix64` stream (D-56) | `rng::matches_the_reference_implementation` (vectors from the C reference), `bounded_draws_stay_in_range_and_cover_it`, `forks_are_independent_and_reproducible` |
+| Same seed, same trace; a difference is located to its first event (D-51) | `trace::equal_inputs_give_equal_chains_and_any_change_is_located`, `length_prefixes_keep_fields_apart`; `core::the_same_seed_replays_the_same_trace_and_another_seed_diverges`; `consensus::a_changed_schedule_is_located_to_its_first_event` |
+| A crash drops volatile state and pending timers; messages to a down node are lost | `core::a_crash_drops_volatile_state_and_pending_local_events`; `consensus::a_node_crashed_and_restarted_rejoins_without_violations` |
+| Event budget and lossy or duplicating networks | `core::the_event_budget_stops_a_run`, `networks_that_lose_or_duplicate_are_honored` |
+| The real reducer commits on a healthy weighted cluster with no fork or double-sign | `consensus::a_healthy_cluster_commits_and_replays_exactly` |
+| Fixtures replay to their expectation and pinned trace head | `fixture::round_trips_and_rejects_malformed_text`; `consensus::regression_fixtures_replay` (`regressions/*.fixture`) |
+
+CI also builds the core with `--no-default-features`, which proves it compiles
+without the consensus crates (D-48).
+
+### Network, journal, and store mocks (E3.2)
+
+| Property | Tests |
+| --- | --- |
+| Phases parse, print, and validate; unlisted nodes form one partition group; GST is the end of the last phase (D-59) | `network::phases_round_trip_through_text`, `partitions_group_the_unlisted_nodes_together`, `gst_is_the_end_of_the_last_phase`, `routes_follow_the_active_phase` |
+| Partitions block traffic; loss, duplication, and reordering happen before GST; after GST each message arrives once within δ (D-50) | `core::a_partition_blocks_traffic_until_it_heals_and_then_delta_holds` |
+| A flood fills only the flooder's lane; an honest overflow after GST is a violation (D-58) | `core::a_flood_fills_only_the_flooders_lane`; `mocks::an_overflow_after_gst_is_a_violation` |
+| Full transaction queues reject and count per client; FIFO reaping within limits | `queue::rejects_when_full_and_reaps_in_order_within_limits`; `mocks::a_full_queue_rejects_submissions_and_counts_them_per_client` |
+| External events reach only running nodes | `core::external_events_reach_only_running_nodes` |
+| Clients produce valid, stale, gapped, and invalid transactions in the configured shares; committed entries decode, appear once, and include both signature outcomes (D-53) | `mocks::client_kinds_follow_the_configured_shares`, `client_transactions_are_committed_once_in_one_order` |
+| A split with no quorum commits nothing; progress resumes after GST; an isolated minority catches up | `mocks::a_split_without_quorum_stalls_and_progress_resumes_after_gst`, `an_isolated_minority_catches_up_after_the_partition_heals` |
+| Journal faults before and after the write stop signing until restart, with no double-signing (D-57) | `mocks::journal_faults_stop_signing_until_restart_and_never_double_sign` |
+| A crash at each of 60 consecutive milliseconds around commits keeps store and ledger consistent; finalized blocks the ledger missed are replayed (D-57) | `mocks::crashes_at_every_finality_boundary_keep_store_and_ledger_consistent` |
+| Fault timelines with clients replay exactly; fixtures report GST and refuse δ above Δ | `mocks::fault_timelines_replay_exactly`, `network_fixtures_report_gst_and_reject_a_delta_above_the_genesis_bound`; `consensus::regression_fixtures_replay` (`split-heals-with-clients.fixture`) |
+
+Negative controls: removing the lane bound fails the flood test; ignoring
+partitions fails the routing test; skipping the store replay fails the crash
+sweep; acknowledging finality without writing the store fails the
+crash-and-restart test.
+
+### Toy executor (E3.4)
+
+| Property | Tests |
+| --- | --- |
+| Each rule yields its receipt, in payload order: applied, stale (including duplicates), gapped, bad signature, malformed entry, and a signed in-sequence transaction with a malformed body (nonce advances); keys are per sender (D-52, D-61) | `execution/executor::each_rule_yields_its_receipt_in_payload_order` |
+| The cursor replays the last block idempotently, refuses gaps and old blocks, and treats a different block at the applied height as fatal | `execution/executor::the_cursor_replays_idempotently_and_refuses_conflicts_and_gaps` |
+| The root commits to height, block ID, sorted entries, and nonces, per the documented layout | `execution/executor::the_root_commits_to_height_block_entries_and_nonces`; golden vectors `exec_*` in `testkit/vectors` (independent Python generator) |
+| Execution is deterministic under replay | `execution/executor::execution_is_deterministic_under_replay` (proptest) |
+| Bodies and receipts have one encoding; bounds and garbage are rejected without panics | `body::encoding_is_fixed`, `bounds_and_malformed_input_are_rejected`, `decode_inverts_encode`, `arbitrary_bytes_never_panic`; `receipt::receipts_round_trip_and_unknown_tags_fail` |
+| In the simulator, every receipt kind occurs, roots agree at every common height, and the reducer learns each result | `mocks::clients_drive_every_receipt_kind_and_roots_agree` |
+| Clients rewind after their queued transactions are lost (D-62) | `mocks::clients_resync_after_their_queued_transactions_are_lost`, `client_kinds_follow_the_configured_shares` |
+
+Negative controls: corrupting one node's root fails the receipt test with
+`RootMismatch`; disabling the client rewind leaves a client stuck.
+
+### Byzantine actors (E3.3)
+
+All runs use one Byzantine validator of four. Every test asserts the honest
+invariants: no fork, no root mismatch, no honest double-sign, no halt, no
+forged attribution (D-63), and continued commits.
+
+| Deviation | Tests |
+| --- | --- |
+| Twins equivocate while partitions move them between honest nodes; the conflicting signatures are caught as evidence | `byzantine::twins_equivocate_and_honest_nodes_stay_safe_and_live` |
+| Silence; withheld votes with proposals sent to one peer; withheld new views, timeouts, and sync | `byzantine::a_silent_validator_cannot_stop_progress`, `withheld_votes_and_split_proposals_cost_time_not_safety` |
+| Late QC reveal (the leader-wait attack) and delayed votes and timeouts | `byzantine::a_late_qc_reveal_is_absorbed` |
+| Replayed old messages | `byzantine::replayed_messages_change_nothing` |
+| Bit-flipped messages, decodable and not | `byzantine::corrupted_messages_are_rejected` |
+| Votes relabeled with honest validators' IDs | `byzantine::forged_votes_never_count` |
+| All of these at once, with Twins, clients, and a lossy start | `byzantine::everything_at_once_with_clients_and_a_lossy_start`; `twins-and-forgery.fixture` |
+| Programs parse and print; fixtures declare Twins and programs; honest nodes refuse programs | `byzantine::programs_round_trip_through_text`, `twins_share_a_key_and_mark_it_byzantine`; `byzantine_fixtures_declare_twins_and_programs`, `an_honest_node_cannot_be_given_a_program` |
+
+Negative controls: accepting every signature in the certificate verifier
+fails the forgery test with `ForgedAttribution`. Allowing a second vote per
+view *and* a second proposal per round in the tree fails the Twins test with
+honest `DoubleSign`s. Disabling the vote rule alone passes, because the tree
+keeps only one proposal per round, so a second proposal never reaches the vote.
+
+### Committed-range sync (D-60, D-65 to D-68)
+
+| Property | Tests |
+| --- | --- |
+| Stores keep a commit proof per batch tip, refuse proofs that do not prove the batch, and prune them with the chain (D-65) | `testkit/mocks::store_finalizes_atomically_and_prunes_forks`, `commit_proofs_check_every_link` |
+| A proposal more than half a window ahead starts range sync; ranges commit through C1 until the node is back within half a window (D-67) | `consensus/range_sync::a_far_proposal_starts_range_sync_and_ranges_commit_until_caught_up` |
+| A range without a valid proof (no QC, a gap, a QC for another block) commits nothing and pauses range sync until a higher proposal; a shorter but fully certified chain still commits | `consensus/range_sync::a_range_without_a_valid_proof_commits_nothing_and_stops` |
+| A failed range fetch is retried with a new fetch (another peer); committed-range requests go to storage (D-66, D-68) | `consensus/range_sync::a_failed_range_fetch_is_retried_with_a_new_fetch`, `committed_range_requests_go_to_storage` |
+| A node more than two windows behind catches up and replays execution with matching roots | `sim/sync::a_node_hundreds_of_blocks_behind_catches_up_through_ranges` |
+| The same while a validator withholds every sync answer and the network loses a fifth of messages | `sim/sync::ranges_survive_peers_that_withhold_sync_and_a_lossy_network` |
+
+Negative controls: without the range-sync trigger the lagging node never
+catches up; without the 4Δ fetch timeout, a request to the withholding peer
+stalls it.
+
+### Timeouts carry `high_qc` (D-69)
+
+| Property | Tests |
+| --- | --- |
+| A timeout with a valid higher QC moves a lagging node into the next view; no QC or a forged QC moves nothing | `consensus/reducer::a_timeout_carrying_a_higher_qc_pulls_a_lagging_node_forward` |
+| The encoding matches the independent Python vectors (`msg_timeout`) | `testkit/vectors` |
+| Honest nodes split across views by a lost or selectively shown QC reunite | `sim/byzantine::everything_at_once_with_clients_and_a_lossy_start`; catalog `lock-split`, `twins-livelessness` |
+
+Negative control: with D-69 disabled, `everything_at_once…` deadlocks in
+views 13, 20, and 21 after GST, and `lock-split` never commits again (with or
+without the leader wait). With D-69 on and the leader wait disabled, the
+catalog still passes: attaching `high_qc` to timeouts also delivers it to the
+next leader, so in these schedules D-69 subsumes the wait.
+
+### Scenario matrix and assertions (E3.5)
+
+`scenarios::Monitor` checks, after every event, over honest nodes: one block
+per height across all ledgers, equal roots at equal heights, one signed vote
+per view and proposal per round, no forged attribution, ledger, store, and
+committed tip never regressing, no halt, runtime checks, and after GST no
+honest leader's proposal refused for the lock. A run stops at the first
+violation, which is reported with its time and event number.
+
+`scenarios::catalog` holds the matrix. Every entry runs with clients sending
+every kind of transaction and must reach its height and meet the D-50 bound
+`(1 + K) · (cap + 2Δ)` after GST, where GST also waits for every restarting
+node. `K` is the number of views for a 10⁻⁹ chance of no three consecutive
+honest leaders, from the stake that is honest and up.
+
+| Scenario | Configuration | Faults |
+| --- | --- | --- |
+| healthy, healthy-seven | 4 and 7 equal | none |
+| unequal-stake | 1, 2, 3, 4 | the power-3 validator silent |
+| faulty-leader | 4 equal | one silent |
+| seven-two-faulty | 7 equal | one silent, one twinned and forging |
+| delayed-qc | 4 equal | QC-carrying messages held 300 ms (15Δ) |
+| isolated-minority, no-quorum-split, partition-healing | 4 equal | partitions until GST |
+| repeated-view-changes | 4 equal | 40% loss until GST |
+| lagging-recovery | 1, 10, 10, 10 | the low-stake node down for 7.7 s, then over 128 blocks behind |
+| crash-boundaries | 4 equal | each node crashes once, for 1 to 400 ms |
+| competing-forks | 4 equal + twin | Twins moved between partitions |
+| duplicate-traffic | 4 equal | 50% duplication, one node replaying |
+| payload-withholding, lock-split | 4 equal | proposals shown to one node only |
+| twins-livelessness | 4 equal + twin | each twin shows proposals to a different node |
+| resource-flood | 4 equal | one node sends everything 200 times; lanes of 64 |
+| beyond-the-bound (experiment) | 4 equal + 2 twins | two Byzantine of four: it forks |
+
+| Property | Tests |
+| --- | --- |
+| Every scenario passes, within the liveness bound | `sim/catalog::the_scenario_matrix_passes` |
+| Beyond the bound the run forks; the first violation is exact (one millisecond earlier finds none); the minimizer keeps the fork with one partition and two twins | `sim/catalog::beyond_the_bound_forks_and_minimizes`; `regressions/beyond-the-bound-minimized.fixture` |
+| A run that cannot progress reports the missed bound | `sim/catalog::a_missed_liveness_bound_is_reported` |
+| `K` matches exact counting; the bound scales with the cap | `liveness::k_matches_the_closed_cases_and_grows_as_honesty_falls`, `the_bound_scales_with_the_timer_cap` |
+| The minimizer reduces to the fault that matters and is idempotent | `minimize::shrinks_to_the_fault_that_matters`, `halving_keeps_ranges_non_empty` |
+
+### Demo and report (E3.6)
+
+| Property | Tests |
+| --- | --- |
+| The catalog passes and renders the report; rendering is a pure function of the outcomes | `sim/catalog::the_scenario_matrix_passes_and_renders_the_report` |
+| `list`, usage errors (exit 2), unknown scenarios (exit 1) | `sim/cli::list_names_every_scenario`, `bad_usage_exits_with_two` |
+| A run saved with its trace replays; a tampered trace fails; a stale report is refused | `sim/cli::a_run_saved_with_its_trace_replays_and_a_stale_report_is_refused` |
+| The checked-in report matches the code (debug and release builds give the same report) | CI: `cargo run -p sagittarius-sim --release -- all --check docs/m3-acceptance.md` |
+
+### M3 exit gate
+
+| Exit criterion (implementation plan) | Evidence |
+| --- | --- |
+| Invariant and property scenarios in this document pass | [M3 acceptance report](m3-acceptance.md): 18 of 18 asserted scenarios; `sim/catalog`; 25-seed sweeps of each |
+| Honest commits share one prefix | Checked after every event of every run (`scenarios::Monitor`, D-71) |
+| Honest execution roots match at equal committed heights | Checked after every event; `mocks::clients_drive_every_receipt_kind_and_roots_agree` |
+| Progress resumes after a modeled GST under explicit delay and scheduling assumptions | The report's *after GST* column, within the D-70 bound; D-50 network model |
+| Four equal with one faulty, seven with two faulty, unequal weights within the bound | `faulty-leader`, `seven-two-faulty`, `unequal-stake`, and the rest of the catalog |
+| Repeatable demo and saved fault traces | `cargo run -p sagittarius-sim --release -- all`; `crates/sim/regressions/` |
+
+Outside the claimed model, two Byzantine validators of four fork honest
+nodes (`beyond-the-bound`); the minimized counterexample is a saved fixture.
+
+## M4 coverage
+
+### Transport (E4.1)
+
+| Property | Tests |
+| --- | --- |
+| Every message kind round-trips through frames fed one byte at a time; real messages fit their caps | `network/frame::every_kind_round_trips_byte_by_byte_within_its_cap` |
+| Empty frames, unknown tags, oversized lengths (from the first five bytes), and undecodable bodies are errors | `network/frame::caps_unknown_tags_and_garbage_are_errors` |
+| An identity verifies only for its Noise key, chain, and validator set | `network/identity::identities_verify_only_for_their_key_chain_and_set` |
+| Prologue, identity statement, and identity bytes match the independent generator | `testkit/vectors` (`net_prologue`, `net_identity_statement`, `net_identity`) |
+| A mesh delivers every message in order with the authenticated sender | `network/transport::a_mesh_delivers_every_message_in_order_from_authenticated_senders` |
+| A multi-megabyte proposal crosses many Noise messages | `a_multi_megabyte_proposal_crosses_many_noise_messages` |
+| Impostor keys, another chain, and a dialer that should accept are refused (exact count) | `impostors_other_chains_and_wrong_dialers_are_refused` |
+| Only the lower ID dials | `only_the_lower_id_dials` |
+| Oversized and garbage frames close the session, which then reconnects | `oversized_and_garbage_frames_close_the_session` |
+| Outbound queues outlive sessions and peer restarts; overflow is counted | `queues_outlive_sessions_and_overflow_is_counted` |
+| A full inbound lane pauses only its peer | `a_full_lane_pauses_only_its_peer` |
+| Sync answers fit under the byte cap (D-76) | `consensus/range_sync::sync_answers_fit_under_the_byte_cap` |
+
+Negative controls: skipping `Identity::verify` fails the impostor test
+(refused count 4); reading a peer regardless of its lane fails the lane test.
+Keeping the writer half alive after a protocol error left the socket half open,
+so the peer never saw the close; the garbage-frame test caught it. The
+transport tests run on loopback and were stable across 20 repeated runs.
+
+### Durable storage (E4.2)
+
+| Property | Tests |
+| --- | --- |
+| CRC-32C matches the standard check values | `storage/crc::standard_check_values` |
+| Frame layout; every prefix or zero fill of the last frame is a torn tail; a flip in any earlier frame refuses to open | `storage/journal::frame_layout`, `torn_tails_are_cut_and_corrupt_history_is_refused` |
+| Frame and manifest bytes match the independent generator | `testkit/vectors` (`store_journal_frame`, `store_manifest`) |
+| Appends survive reopening; a torn tail on a real file is cut | `storage/tests/journal::appends_survive_reopening_and_torn_tails_are_cut` |
+| Compaction keeps the last record and its sequence | `compaction_keeps_the_last_record_and_its_sequence` |
+| Under 400 seeded power cuts, with compaction, the journal reopens with every acknowledged record and at most the one in flight | `power_cuts_never_lose_an_acknowledged_record` |
+| A failed sync or write is final; no retry acknowledges | `a_failed_sync_or_write_stops_the_journal` |
+| Bit flips never yield other records; undecodable records refuse to open | `flipped_bits_never_yield_other_records`, `records_that_do_not_decode_refuse_to_open` |
+| Anchored validation equals block-by-block validation, must link and end at its anchor, and vouches for signatures below it | `types/block::an_anchored_chain_validates_like_one_block_at_a_time`, `an_anchored_chain_must_link_and_end_at_its_anchor`, `the_anchor_vouches_for_the_certificates_below_it` |
+| The `BlockStore` contract of the mock holds across four reopenings | `storage/tests/store::the_store_keeps_the_block_store_contract_across_reopening` |
+| A data directory is locked and bound to its chain and format | `a_directory_is_locked_and_bound_to_its_chain` |
+| Seeded power cuts keep acknowledged finality; every finalized block reads back exactly | `power_cuts_keep_acknowledged_finality` |
+| Bit flips in the database are refused, stop the engine, or are harmless; never other blocks | `flipped_bits_never_yield_other_blocks` |
+| A failed sync stops the store | `a_failed_sync_stops_the_store` |
+| Killing the process at each of 64 crash points (directory, journal append and compaction, store insert and finality) loses no acknowledged vote or finality, and the restart refuses a conflicting vote in every view it voted in | `storage/tests/crash::kills_at_every_crash_point_lose_no_vote_and_allow_no_conflict` |
+
+Negative controls, each caught: an append without sync (power-cut test); a bad
+frame before the end treated as torn, and the forward scan for a good frame
+skipped (bit-flip test); the anchor check removed, and quorum unchecked when
+vouching (anchored tests); finality committed without durability (store
+power-cut test); an open that drops the last acknowledged record, and a tip
+not recovered on open (kill test). A flipped bit inside a `redb` page can make
+the engine panic, which stops the node; no flip produced different data. The
+storage tests were stable across 5 repeated runs.
+
+### Sync and recovery (E4.3)
+
+| Property | Tests |
+| --- | --- |
+| A range ends at a batch tip followed by its child and QC; `max` counts the child; nothing provable gives an empty answer | `consensus/sync::a_range_ends_at_a_batch_tip_followed_by_its_child` |
+| A range too large for the byte cap ends at an earlier tip (D-76) | `consensus/sync::a_range_shrinks_to_an_earlier_tip_under_the_byte_cap` |
+| The simulator serves through the shared function with an unchanged M3 report | CI: `all --check docs/m3-acceptance.md` |
+| Retries rotate peers; only the asked peer's answer counts, once, before the deadline | `node/fetch::retries_rotate_and_only_the_asked_peer_answers_in_time` |
+| Four nodes over loopback, each with its own data directory, commit and finalize one chain | `node/tests/sync::four_nodes_commit_one_chain_and_execute_it` |
+| A validator started four sync windows late catches up from genesis by verified committed ranges, executes to the same root, then follows consensus | `a_node_started_late_syncs_from_genesis_by_ranges` |
+| A killed validator restarts at no lower a tip, last vote, and lock than it reported, replays its executor, and rejoins | `a_killed_node_restarts_at_its_tip_and_lock` |
+| A data directory runs one node; a key outside the set is refused | `a_data_directory_runs_one_node` |
+| Sync answers from a validator nobody asked are dropped and counted; the others commit | `sync_answers_from_peers_not_asked_are_dropped` |
+
+Negative controls, each caught: answers accepted from any peer (rogue test);
+the reducer rooted at genesis instead of the store's tip (restart test);
+executor replay skipped (the start-up consistency check refuses the store);
+nothing served from storage (the late node never catches up). The node tests
+take about 15 s and passed 3 repeated runs.
+
+### Mempool and submission (E4.4)
+
+| Property | Tests |
+| --- | --- |
+| Admission checks encoding, signature, stale and too-far nonces, taken nonces, per-sender bounds; duplicates are known, not errors | `mempool/tests/mempool::admission_checks_encoding_signature_nonce_window_and_duplicates` |
+| Reaping is round-robin and contiguous; gaps wait; reaped transactions stay in flight until commit or 8 views | `reaping_is_round_robin_contiguous_and_holds_transactions_in_flight` |
+| Reaping respects count and byte limits and rotates the starting sender | `reaping_respects_its_limits_and_rotates_between_reaps` |
+| A full pool evicts the largest sender's highest nonce, never a sender's own lower nonce, never in-flight entries | `a_full_pool_evicts_the_largest_senders_highest_nonce` |
+| Transactions in a proposal are in flight, also when gossip delivers them later | `a_proposal_puts_held_transactions_in_flight` |
+| Under any operation sequence: bounds hold; reaps carry ascending contiguous nonces per sender; nothing is reaped twice while in flight | `invariants_hold_under_any_sequence` (proptest) |
+| The `Transactions` message round-trips, is capped like a payload, and matches the generator | `types/message::envelope_round_trips_every_variant_and_rejects_unknown_tags`, `network/frame` tests, `testkit/vectors` (`msg_transactions`) |
+| 40 transactions submitted over HTTP to one of four nodes are gossiped, committed, and executed exactly once on every node with `applied` receipts; pools drain; one chain | `node/tests/mempool::submitted_transactions_commit_once_on_every_node` |
+| The endpoint reports bad hex, bad signatures, too-far and stale nonces, duplicates, unknown IDs, and status; it listens on localhost by default | `the_endpoint_reports_rejections_duplicates_and_unknowns` |
+
+Negative controls, each caught: reaped transactions not held in flight
+(mempool tests); gossip disabled (no node admits from gossip); signature
+failures misreported. Without the memory of proposals seen before gossip
+arrives, the end-to-end test committed 2 to 12 duplicate transactions per run
+(executed as stale), which led to that rule. The end-to-end test passed 15
+repeated runs.
+
+### Node binary and operations (E4.5)
+
+| Property | Tests |
+| --- | --- |
+| Generated keys load; key files are never overwritten | `node/keys::generated_keys_load_and_are_never_overwritten` |
+| Key files readable by others, test seeds, and malformed files are refused | `node/keys::loose_permissions_test_seeds_and_junk_are_refused` |
+| `node.toml` parses with paths resolved against its directory; unknown fields and bad values are refused | `node/config::a_full_file_parses_and_resolves_paths`, `defaults_and_errors` |
+| `keygen`, `genesis`, and `tx` compose; the same validators give the same chain ID and file | `node/tests/cli::keygen_genesis_and_tx_compose` |
+| Bad usage exits with 2, runtime errors with 1 | `node/tests/cli::bad_usage_exits_with_two` |
+| `/metrics` is valid Prometheus text | `node/api::metrics_are_prometheus_text` |
+| Four validator processes finalize; 30 transactions commit with `applied` receipts on every node; a validator killed with SIGKILL restarts, replays its store, catches up, and reports every transaction; all four agree on finalized blocks; survivors exit 0 on SIGTERM; the restarted node logged two starts | CI: `scripts/devnet.py` (about 3 s after the build) |
+
+Negative controls, each caught: the commit index not rebuilt on replay (the
+restarted node never reports earlier transactions); key permissions unchecked
+(key tests). `redb` is pinned to 4.1 because later releases need Rust 1.90 and
+CI builds with 1.89 (D-08).
+
+### Performance baseline (E4.6)
+
+| Property | Tests |
+| --- | --- |
+| Latency samples pair starts with ends, and count only views left by timing out | `node/samples::samples_pair_starts_with_ends_and_count_only_timed_out_views` |
+| The load generator's batches are admitted and committed on every node; nodes record inclusion and finality samples; a drain clears them | `node/tests/mempool::the_load_generator_feeds_batches_and_nodes_record_samples` |
+| The baseline harness runs end to end | CI: `scripts/bench.py --smoke` |
+| Targets (D-96) judged against exact percentiles | [`m4-baseline.md`](m4-baseline.md), from `scripts/bench.py` |
+
+Findings recorded with the first baseline (2-core container, release build),
+and what fixed them:
+
+- Throughput saturates near 4,000 tx/s. Offered 8,000 tx/s, the open-loop
+  generator's later nonces run past the 64-nonce window and are rejected, which
+  leaves gaps that stall those accounts. This is the mempool's back-pressure
+  working (D-86), not loss, and not a target.
+- One crashed validator of four cut finality by a factor of 50 to 500 and
+  timed-out views reached 17 s at p99. Routing votes to two leaders (D-98)
+  helped little: every view the down validator led still cost a full timeout.
+  Leader reputation (D-102 to D-104) fixed it: the rerun keeps 92% of the
+  healthy rate, and the three timed-out views last about 1 s each.
+- The toy state root hashed the whole state every block, and restart replayed
+  all history: 7,389 blocks took 25 s. The incremental root (D-99) and executor
+  checkpoints (D-100) bring a restart at height 19,000 to 3.8 s and the catch-up
+  of a 1,054-block gap to 6.9 s; inclusion p99 at 4,000 tx/s fell from 1.4 s to
+  0.5 s.
+
+### Baseline fixes (E4.7, E4.8)
+
+| Property | Tests |
+| --- | --- |
+| A silent validator is replaced as leader once the activity window passes; only its own views before that time out | `consensus/tests/reducer::a_silent_validator_is_replaced_once_the_window_passes` |
+| A TC view whose D-13 leader is down is proposed by the backup; no two views in a row time out | `consensus/tests/reducer::a_backup_proposes_when_the_d13_leader_of_a_tc_view_is_down` (fails with the backup disabled) |
+| The sample among a subset equals D-13 over everyone and respects the mask; Rust matches the Python generator | `crypto/leader::leader_among_everyone_is_the_d13_leader_and_respects_the_mask`; vectors `leader_among_*` |
+| Activity window and at-risk validators | `consensus/reputation::activity_window_and_risk` |
+| One validator down keeps at least half the healthy rate (D-101) | sim `crashed-validator` and the catalog test (82%; 18% with reputation disabled) |
+| A slow low-stake honest validator keeps its D-13 views; also against a Byzantine QC builder | sim `slow-validator`, `dropped-votes` (`slow-validator` fails without the at-risk wait) |
+| The incremental root equals the root recomputed from the contents; the root commits to height, block and the multiset | `execution/tests/executor` (proptest and an independent BLAKE3 recomputation); vectors `exec_state_root*` |
+| A snapshot restores to the same state and roots; tampered, truncated, misplaced snapshots are refused | `execution/tests/executor::a_restored_snapshot_continues_with_the_same_roots_and_bad_ones_are_refused` |
+| Snapshots are stored at finalized heights only, newest two kept, across reopening | `storage/tests/store::snapshots_are_kept_newest_first_at_finalized_heights` |
+| A restart resumes from the newest valid checkpoint and matches replay from genesis; a corrupt snapshot falls back to the older one | `node/tests/checkpoint::a_restart_resumes_from_the_newest_valid_checkpoint` |
+
+### Throughput and overload (E4.9)
+
+| Property | Tests |
+| --- | --- |
+| The verifier memory answers exactly as `verify_strict`, remembers only successes, is shared by clones, and forgets the oldest first | `crypto/cache::same_answers_as_the_plain_verifier_and_only_successes_are_remembered`, `crypto/cache::the_oldest_entries_are_forgotten_first` |
+| Each node checks each transaction's signature once | node metrics `sagittarius_signature_checks_total` and `..._cache_hits_total` (about 1 check and 2.75 hits per transaction under load) |
+| A full pool evicts only waiting transactions; a waiting newcomer evicts nothing; in-flight ones stay | `mempool/tests/mempool::a_full_pool_evicts_only_transactions_waiting_behind_a_gap` |
+| Admission never evicts a ready transaction, under any sequence | `mempool/tests/mempool::invariants_hold_under_any_sequence` (proptest) |
+| Throughput target per core, and recovery after an overload step | [`m4-baseline.md`](m4-baseline.md), from `scripts/bench.py` |
+
+Findings (2-core container): one Ed25519 check costs about 50 µs, so at 8,000 tx/s
+with four validators the unavoidable single check per node is about 1.6 cores. After
+the changes the 4,000 tx/s step passes at about 1.7 cores; an 8,000 tx/s step commits
+at 2,000 to 5,000 tx/s depending on the run, and the step at half the sustained rate
+that follows it passes. Restart takes 3.4 to 5.4 s at about 12,000 to 15,000 blocks
+with several hundred thousand state entries, which leaves the catch-up target (6.9 to
+9.7 s) with little margin: restoring a snapshot rehashes every entry (D-100).
 
 ## Simulator contract
 

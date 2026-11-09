@@ -61,15 +61,16 @@ fn store_finalizes_atomically_and_prunes_forks() {
     assert_eq!(store.qc_for(&chain[3].id()), Ok(Some(qc)));
 
     // Skipping height 1 fails and changes nothing.
+    let proof = |tip| net.commit_proof(&chain, tip);
     assert_eq!(
-        store.finalize(CommitId::new(1), &[chain[1].id()]),
+        store.finalize(CommitId::new(1), &[chain[1].id()], proof(1)),
         Err(StoreError::NotExtendingFinalized {
             block: chain[1].id()
         })
     );
     let ids: Vec<_> = chain[..3].iter().map(ValidatedBlock::id).collect();
     assert_eq!(
-        store.finalize(CommitId::new(1), &[ids[0], ids[1], fork.id()]),
+        store.finalize(CommitId::new(1), &[ids[0], ids[1], fork.id()], proof(2)),
         Err(StoreError::NotExtendingFinalized { block: fork.id() })
     );
     assert_eq!(
@@ -77,8 +78,20 @@ fn store_finalizes_atomically_and_prunes_forks() {
         Ok((Height::ZERO, net.genesis().genesis_id()))
     );
 
-    store.finalize(CommitId::new(1), &ids).unwrap();
+    // A proof for another block is refused, atomically.
+    assert_eq!(
+        store.finalize(CommitId::new(1), &ids, proof(1)),
+        Err(StoreError::BadProof { tip: ids[2] })
+    );
+    assert_eq!(store.commit_proof(Height::new(3)), Ok(None));
+    store.finalize(CommitId::new(1), &ids, proof(2)).unwrap();
     assert_eq!(store.finalized_tip(), Ok((Height::new(3), ids[2])));
+    assert_eq!(store.commit_proof(Height::new(3)), Ok(Some(proof(2))));
+    assert_eq!(
+        store.commit_proof(Height::new(2)),
+        Ok(None),
+        "only batch tips"
+    );
     assert_eq!(store.finalized_at(Height::new(2)), Ok(Some(ids[1])));
 
     assert_eq!(
@@ -95,6 +108,33 @@ fn store_finalizes_atomically_and_prunes_forks() {
     assert!(store.get(&chain[3].id()).unwrap().is_some());
     assert_eq!(store.finalized_at(Height::new(1)), Ok(None));
     assert_eq!(store.finalized_tip(), Ok((Height::new(3), ids[2])));
+    assert_eq!(store.commit_proof(Height::new(3)), Ok(Some(proof(2))));
+    store.prune(Height::new(3)).unwrap();
+    assert_eq!(
+        store.commit_proof(Height::new(3)),
+        Ok(Some(proof(2))),
+        "kept at the tip"
+    );
+}
+
+#[test]
+fn commit_proofs_check_every_link() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let chain = net.chain(4);
+    let good = net.commit_proof(&chain, 1);
+    assert!(good.proves(&chain[1].id()));
+    assert!(!good.proves(&chain[0].id()));
+    // The child must be in the very next round (C1): chain[3] is not
+    // chain[1]'s child at all.
+    let mut skipped = good.clone();
+    skipped.child = chain[3].clone();
+    assert!(!skipped.proves(&chain[1].id()));
+    let mut wrong_qc = good.clone();
+    wrong_qc.child_qc = good.tip_qc.clone();
+    assert!(!wrong_qc.proves(&chain[1].id()));
+    let mut wrong_tip_qc = good;
+    wrong_tip_qc.tip_qc = net.commit_proof(&chain, 0).tip_qc;
+    assert!(!wrong_tip_qc.proves(&chain[1].id()));
 }
 
 #[test]

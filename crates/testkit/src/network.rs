@@ -1,8 +1,8 @@
 use sagittarius_config::{GenesisConfig, ValidatedGenesis};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
 use sagittarius_types::{
-    Block, BlockHeader, BlockId, BlockValidator, CertVerifier, CertificateProof, EpochNumber,
-    ParentCertificate, ParentRef, Payload, Proposal, ProtocolContext, ProtocolLimits,
+    Block, BlockHeader, BlockId, BlockValidator, CertVerifier, CertificateProof, CommitProof,
+    EpochNumber, ParentCertificate, ParentRef, Payload, Proposal, ProtocolContext, ProtocolLimits,
     QuorumCertificate, Round, SignerBitmap, Statement, Timeout, TimeoutCertificate,
     TimeoutStatement, Timing, ValidatedBlock, ValidatorId, ValidatorSet, Vote, VoteStatement,
 };
@@ -21,6 +21,8 @@ pub struct TestNetwork {
     genesis: ValidatedGenesis,
     /// `signers[i]` holds the key of canonical index `i`.
     signers: Vec<Ed25519Signer>,
+    /// `key_seeds[i]` is the seed of `signers[i]`.
+    key_seeds: Vec<u8>,
 }
 
 impl TestNetwork {
@@ -49,20 +51,24 @@ impl TestNetwork {
             .limits(limits)
             .build();
         let genesis = config.validate().expect("test genesis is valid");
-        let signers = genesis
+        let key_seeds: Vec<u8> = genesis
             .validator_set()
             .validators()
             .iter()
             .map(|v| {
-                let seed = seeds
+                seeds
                     .iter()
                     .copied()
                     .find(|&s| signer(s).public_key() == *v.public_key())
-                    .expect("every validator has a test seed");
-                signer(seed)
+                    .expect("every validator has a test seed")
             })
             .collect();
-        Self { genesis, signers }
+        let signers = key_seeds.iter().map(|&s| signer(s)).collect();
+        Self {
+            genesis,
+            signers,
+            key_seeds,
+        }
     }
 
     pub fn genesis(&self) -> &ValidatedGenesis {
@@ -83,6 +89,12 @@ impl TestNetwork {
 
     pub fn is_empty(&self) -> bool {
         self.signers.is_empty()
+    }
+
+    /// A new, owned copy of validator `index`'s signing key, for a node
+    /// runtime that keeps its own.
+    pub fn owned_signer(&self, index: usize) -> Ed25519Signer {
+        signer(self.key_seeds[index])
     }
 
     pub fn signer(&self, index: usize) -> &Ed25519Signer {
@@ -266,12 +278,44 @@ impl TestNetwork {
     ///
     /// Never for `len` below `u64::MAX`.
     pub fn chain(&self, len: u64) -> Vec<ValidatedBlock> {
+        self.chain_of((1..=len).map(|round| vec![round.to_be_bytes().to_vec()]))
+    }
+
+    /// The C1 proof that `chain[tip]` is final: its full QC, its child
+    /// `chain[tip + 1]`, and the child's full QC.
+    ///
+    /// # Panics
+    ///
+    /// If `chain[tip + 1]` does not exist.
+    pub fn commit_proof(&self, chain: &[ValidatedBlock], tip: usize) -> CommitProof {
+        let certs = self.cert_verifier();
+        let qc = |b: &ValidatedBlock| {
+            certs
+                .verify_qc(&self.full_qc(b.round(), b.id()))
+                .expect("full QC verifies")
+        };
+        CommitProof {
+            tip_qc: qc(&chain[tip]),
+            child: chain[tip + 1].clone(),
+            child_qc: qc(&chain[tip + 1]),
+        }
+    }
+
+    /// Like [`TestNetwork::chain`], with the given payload entries per block.
+    ///
+    /// # Panics
+    ///
+    /// If a payload exceeds the genesis limits.
+    pub fn chain_of(
+        &self,
+        payloads: impl IntoIterator<Item = Vec<Vec<u8>>>,
+    ) -> Vec<ValidatedBlock> {
         let validator = self.block_validator();
         let mut parent = self.genesis_parent();
         let mut justify = ParentCertificate::Genesis;
         let mut blocks = Vec::new();
-        for round in 1..=len {
-            let payload = Payload::new(vec![round.to_be_bytes().to_vec()]);
+        for (round, entries) in (1..).zip(payloads) {
+            let payload = Payload::new(entries);
             let block = self.block(&parent, justify, Round::new(round), payload);
             let block = validator
                 .validate_block(block, &parent)

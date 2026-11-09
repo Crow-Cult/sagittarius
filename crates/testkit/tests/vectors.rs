@@ -2,11 +2,12 @@
 //! Python implementation (`tools/vectors/gen.py`) generates from the spec.
 
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
+use sagittarius_execution::{Body, BodyLimits, KvState, Op, Receipt};
 use sagittarius_testkit::{TestNetwork, signer};
 use sagittarius_types::{
-    ConsensusMsg, Domain, Encode, EpochNumber, Height, NewView, ParentCertificate, Payload,
-    ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest, SyncResponse,
-    Transaction, account_id, decode_exact_with, genesis_header,
+    ConsensusMsg, Domain, Encode, EpochNumber, Height, JournalSequence, NewView, ParentCertificate,
+    Payload, ProposalStatement, ProtocolLimits, RequestId, Round, SyncKind, SyncRequest,
+    SyncResponse, TimeoutMsg, Transaction, account_id, decode_exact_with, genesis_header,
 };
 
 const VECTORS: &str = include_str!("vectors/v0.txt");
@@ -54,6 +55,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     let payload = Payload::new(vec![tx_bytes]);
     emit("payload", &payload.to_canonical_bytes());
     emit("payload_hash", payload.hash(&Blake3Hasher).as_bytes());
+    let gossip = payload.clone();
 
     let validator = net.block_validator();
     let genesis_parent = net.genesis_parent();
@@ -143,7 +145,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     let sync_response = SyncResponse {
         request_id: RequestId::new(7),
         blocks: vec![block1],
-        tip_qc: Some(qc1),
+        tip_qc: Some(qc1.clone()),
     };
     emit("new_view", &new_view.to_canonical_bytes());
     emit(
@@ -159,7 +161,13 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     let messages = [
         ("msg_proposal", ConsensusMsg::Proposal(Box::new(proposal))),
         ("msg_vote", ConsensusMsg::Vote(vote)),
-        ("msg_timeout", ConsensusMsg::Timeout(timeout)),
+        (
+            "msg_timeout",
+            ConsensusMsg::Timeout(TimeoutMsg {
+                timeout,
+                high_qc: ParentCertificate::Quorum(qc1),
+            }),
+        ),
         (
             "msg_timeout_certificate",
             ConsensusMsg::TimeoutCertificate(tc2),
@@ -173,6 +181,8 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
             "msg_sync_response",
             ConsensusMsg::SyncResponse(sync_response),
         ),
+        // D-87: transaction gossip reuses the payload encoding.
+        ("msg_transactions", ConsensusMsg::Transactions(gossip)),
     ];
     for (name, message) in messages {
         let bytes = message.to_canonical_bytes();
@@ -188,6 +198,104 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         .map(|v| u8::try_from(net.leader_index(Round::new(v))).unwrap())
         .collect();
     emit("leader_indices_v1_v32", &leaders);
+    // Leader reputation (D-104): the sample among a subset.
+    for (name, mask) in [
+        ("leader_among_without_0_v1_v32", [false, true, true, true]),
+        ("leader_among_1_3_v1_v32", [false, true, false, true]),
+    ] {
+        let among: Vec<u8> = (1..=32)
+            .map(|v| {
+                let chosen = net.genesis().leader_among(Round::new(v), &mask).unwrap();
+                u8::try_from(net.set().index_of(&chosen.id()).unwrap()).unwrap()
+            })
+            .collect();
+        emit(name, &among);
+    }
+
+    // Toy executor (D-52): body, transaction, receipts, state root.
+    let body = Body::new(vec![
+        Op::Put {
+            key: b"a".to_vec(),
+            value: b"xy".to_vec(),
+        },
+        Op::Delete { key: b"b".to_vec() },
+    ]);
+    let body_bytes = body.to_canonical_bytes();
+    assert_eq!(
+        Body::decode(&body_bytes, &BodyLimits::DEFAULT),
+        Ok(body.clone())
+    );
+    let exec_tx = Transaction::sign(&signer(9), context, 0, body_bytes.clone());
+    emit("exec_body", &body_bytes);
+    emit("exec_tx", &exec_tx.to_canonical_bytes());
+    for (name, receipt) in [
+        ("exec_receipt_applied", Receipt::Applied),
+        (
+            "exec_receipt_stale",
+            Receipt::StaleNonce {
+                expected: 2,
+                got: 1,
+            },
+        ),
+        (
+            "exec_receipt_gapped",
+            Receipt::GappedNonce {
+                expected: 1,
+                got: 5,
+            },
+        ),
+        ("exec_receipt_bad_signature", Receipt::BadSignature),
+        ("exec_receipt_malformed", Receipt::Malformed),
+    ] {
+        emit(name, &receipt.to_bytes());
+    }
+    let account = account_id(&Blake3Hasher, &exec_tx.sender);
+    let mut state = KvState::default();
+    state.advance_nonce(&Blake3Hasher, account);
+    state.apply(&Blake3Hasher, account, body.ops);
+    let height = Height::new(1);
+    emit(
+        "exec_state_root_preimage",
+        &state.root_preimage(height, &block1_id),
+    );
+    emit(
+        "exec_state_root",
+        state.root(&Blake3Hasher, height, &block1_id).as_bytes(),
+    );
+    emit("exec_state_snapshot", &state.to_bytes());
+    let snapshot = sagittarius_types::ExecutorSnapshot {
+        height,
+        block_id: block1_id,
+        state_root: state.root(&Blake3Hasher, height, &block1_id),
+        state: state.to_bytes(),
+    };
+    emit("exec_snapshot", &snapshot.to_bytes());
+
+    // Transport (D-75).
+    let noise_key = [0x42u8; 32];
+    emit(
+        "net_prologue",
+        &sagittarius_network::identity::prologue(context),
+    );
+    emit(
+        "net_identity_statement",
+        &sagittarius_network::identity::statement(context, &noise_key),
+    );
+    let identity = sagittarius_network::Identity::sign(&signer(1), context, &noise_key);
+    emit("net_identity", &identity.to_bytes());
+
+    // Storage (D-78, D-79).
+    emit(
+        "store_manifest",
+        sagittarius_storage::dir::manifest(context).as_bytes(),
+    );
+    emit(
+        "store_journal_frame",
+        &sagittarius_storage::journal::encode_frame(
+            JournalSequence::new(7),
+            b"sagittarius journal",
+        ),
+    );
     out
 }
 

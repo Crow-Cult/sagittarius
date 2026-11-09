@@ -11,6 +11,11 @@ use crate::primitives::{Digest, PublicKeyBytes, SignatureBytes};
 
 pub trait Hasher {
     fn digest(&self, domain: Domain, bytes: &[u8]) -> Digest;
+
+    /// Fills `out` with the extendable output for `bytes` under `domain`; its
+    /// first 32 bytes equal [`Hasher::digest`]. The toy state root's
+    /// multiset hash uses 2,048 bytes per element (D-99).
+    fn expand(&self, domain: Domain, bytes: &[u8], out: &mut [u8]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

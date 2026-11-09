@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-10-31. M0 and M1 are complete; M2 is next. This document
+Status: updated 2026-11-05. M0 to M4 are complete: E4.7 and E4.8 fixed the two baseline misses, and every D-96 target is met; E4.9 raised throughput per core and fixed mempool overload. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -26,9 +26,9 @@ decisions log.
 | --- | --- | --- | --- |
 | M0 | Protocol contract frozen | Done | Reviewed protocol, transition table, signed bytes, TLC safety check |
 | M1 | Domain types and contracts | Done | Domain invariants tested, golden vectors stable, consensus crates free of I/O |
-| M2 | Deterministic consensus reducer and safety journal | Not started | Deterministic traces, healthy commits, crash-safe signing |
-| M3 | Adversarial simulator: **consensus MVP** | Not started | Verification scenarios pass, prefix-compatible commits, progress after GST |
-| M4 | Durable multi-process devnet | Not started | Real crashes stay safe, lagging nodes catch up, measured baseline |
+| M2 | Deterministic consensus reducer and safety journal | Done | Deterministic traces, healthy commits, crash-safe signing |
+| M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
+| M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Not started | Replay equivalence, conservation, deterministic matching |
 | Later | Perpetuals, epoch reconfiguration, certified state, scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -57,10 +57,38 @@ In order, the work that unblocks the most:
 
 1. Make the CI workflow a required check on the main branch (repository setting;
    closes E1.1).
-2. E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.
-3. E2.1 pacemaker view timer and view entry.
-4. E2.3 block tree, then E2.4 reducer transitions and E2.5 protocol traces.
-5. In parallel: E3.1 virtual scheduler and E3.4 toy executor, which need only M1.
+2. ~~E2.2 safety rules and durable intents (SAFE-01), the core of crash-safe signing.~~ Done.
+3. ~~E2.1 pacemaker view timer and view entry.~~ Done.
+4. ~~E2.3 block tree, E2.4 reducer, and E2.5 protocol traces.~~ Done: M2 complete.
+5. ~~E3.1 virtual scheduler.~~ Done: `sagittarius-sim`.
+6. ~~E3.2 network, journal, and store mocks; seeded clients.~~ Done.
+7. ~~E3.3 Byzantine actors and E3.4 toy executor.~~ Done.
+8. ~~E3.5 scenarios and assertions, including verified committed-range sync (D-60).~~ Done.
+9. ~~E3.6 demo command and generated M3 acceptance report (D-55).~~ Done: M3 complete.
+10. ~~E4.1 transport: framing, authenticated peers, bounded queues (D-74 to D-77).~~ Done:
+    `sagittarius-network`.
+11. ~~E4.2 durable storage: data directory, safety journal, block store, crash tests (D-78 to
+    D-81).~~ Done: `sagittarius-storage`.
+12. ~~E4.3 sync and recovery: the node runtime, shared range serving, fetch routing, restart
+    (D-82 to D-85).~~ Done: `sagittarius-node`.
+13. ~~E4.4 mempool, gossip, and submission endpoint (D-86 to D-89).~~ Done: `sagittarius-mempool`
+    and the node's HTTP endpoint.
+14. ~~E4.5 node binary, configuration, keys, logs and metrics, and the devnet script (D-90 to
+    D-93).~~ Done: `sagittarius-node` binary and `scripts/devnet.py`.
+15. ~~E4.6 performance baseline (D-94 to D-97).~~ Done: `scripts/bench.py` and
+    [`docs/m4-baseline.md`](m4-baseline.md); three targets met, two missed.
+16. ~~E4.7 fix the two misses before closing M4 (D-98 to D-101).~~ Done: vote routing to two
+    leaders with a QC relay, an incremental state root, and executor checkpoints. Restart met
+    its target; crashed-validator liveness did not (D-101's rate assertion was out of reach).
+17. ~~E4.8 leader reputation (D-102 to D-105).~~ Done: a down validator is replaced as leader
+    once the activity window passes; the baseline meets every target and M4 closes.
+18. ~~E4.9 throughput past 4,000 tx/s (D-106 to D-110).~~ Done: one signature check per node,
+    checks off the loop, a realistic generator, a per-core target, and a mempool that survives
+    overload. 8,000 tx/s needs at least 8 host cores; the 2-core container reaches 4,000.
+19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109),
+    CI as a required check (E1.1), and batch signature verification as its own decision.
+20. E5.1 order-book specification: put the M5 design decisions (numbers, order types,
+    self-trade, fees, deposits, state root) to review before any code.
 
 ---
 
@@ -218,130 +246,226 @@ Crates: `sagittarius-types` (traits), `sagittarius-testkit` (test support).
 
 ---
 
-## M2 — Deterministic consensus and safety journal
+## M2 — Deterministic consensus and safety journal (done)
 
-### E2.1 Pacemaker (part of CORE-01)
+### E2.1 Pacemaker (part of CORE-01) — done
 
-Crate: `sagittarius-pacemaker` (new).
+Crate: `sagittarius-pacemaker`. Depends on `sagittarius-types` only; the
+leader schedule is injected through `LeaderSchedule` (D-32). Tests are listed
+in the [M2 coverage map](verification.md#m2-coverage).
 
-- **E2.1.1 View timer**
-  - [ ] `d_0 = base`, `d_{j+1} = min(d_j * 3/2, cap)` in integer arithmetic; `k = current_view - high_qc.view - 1`.
-  - [ ] Huge `k` saturates at the cap without looping or overflow.
-- **E2.1.2 View entry (E1)**
-  - [ ] Enter on `Qc(v-1)` or `Tc(v-1)` evidence only; views are monotonic.
-  - [ ] Timer generations so a stale expiry after cancellation is ignored.
-- **E2.1.3 Leader wait (P1, P1a, P1b)**
-  - [ ] Wait `max(2Δ, d_k / 3)` after entry by TC; propose at once on a previous-view QC.
-  - [ ] Recompute the deadline when `high_qc` rises; propose at once if it has passed.
-- **E2.1.4 Timeouts (O1, O2, T2)**
-  - [ ] Own timeout on expiry; join at weak-quorum power; form TC at quorum power.
-  - [ ] Retransmission timer.
+- **E2.1.1 View timer** — done (`timer.rs`)
+  - [x] `d_0 = base`, `d_{j+1} = min(d_j * 3/2, cap)` in integer arithmetic; `k = current_view - high_qc.view - 1`.
+  - [x] Huge `k` saturates at the cap without looping or overflow.
+- **E2.1.2 View entry (E1)** — done
+  - [x] Enter on `Qc(v-1)` or `Tc(v-1)` evidence only; views are monotonic.
+  - [x] Timer generations so a stale expiry after cancellation is ignored: every
+        armed timer gets a fresh `TimerId`; exhausting them stops the pacemaker (D-32).
+- **E2.1.3 Leader wait (P1, P1a, P1b)** — done
+  - [x] Wait `max(2Δ, d_k / 3)` after entry by TC; propose at once on a previous-view QC.
+  - [x] Recompute the deadline when `high_qc` rises; propose at once if it has passed.
+        Elapsed time comes from a ladder of timers, not a clock (D-33).
+- **E2.1.4 Timeouts (O1, O2, T2)** — done
+  - [x] Own timeout on expiry; join at weak-quorum power; form TC at quorum power
+        (`CertVerifier::assemble_tc` in `sagittarius-types`).
+  - [x] Retransmission timer at the view timer interval (D-34).
+  - [x] Timeout buffer bounded to two entries per validator (D-35).
 
-Done when: the "Rounds/timers" and "HotStuff-2 view change" rows of the verification matrix pass.
+Done when: the "Rounds/timers" and "HotStuff-2 view change" rows of the
+verification matrix pass. Met for the pacemaker's share of both rows; the lock
+half of the withheld-QC case is E2.2, and the reducer wiring (feeding
+certificates, own timeouts, and `NewView` into the pacemaker) is E2.4.
 
-### E2.2 Safety rules and journal (SAFE-01)
+### E2.2 Safety rules and journal (SAFE-01) — done
 
-Crate: `sagittarius-safety` (new).
+Crate: `sagittarius-safety`. Depends on `sagittarius-types` only. Tests are
+listed in the [M2 coverage map](verification.md#m2-coverage); design choices
+are D-36 to D-39.
 
-- **E2.2.1 Vote authorization (V2)**
-  - [ ] Rule: not halted, current view, `v > last_voted_view`, `justify.view >= locked_qc.view`.
-  - [ ] Update: `last_voted_view := v`, `locked_qc := justify`, never moving the lock backwards.
-- **E2.2.2 Proposal and timeout authorization (P2, O1)**
-  - [ ] `last_proposed_view` and timeout updates as intents.
-- **E2.2.3 Durable intents**
-  - [ ] Reserve exact signable bytes and the next safety state in a pending intent.
-  - [ ] Sign only after the matching journal acknowledgment; release only after the matching signature.
-  - [ ] An in-memory reservation blocks concurrent authorization while persistence is pending.
-- **E2.2.4 Recovery and halting (H1)**
-  - [ ] Recovery restores the exact pending intent; a retry never signs a different block.
-  - [ ] Halt flag and evidence persisted atomically; survives restart.
-- **E2.2.5 Crash model**
-  - [ ] Crashable in-memory journal separating volatile from acknowledged records
-        (start from `sagittarius_testkit::mocks::MemoryJournal`).
-  - [ ] Crash at each signing boundary: before persist, after persist, after sign, before send.
+- **E2.2.1 Vote authorization (V2)** — done
+  - [x] Rule: not halted, current view, `v > last_voted_view`, `justify.view >= locked_qc.view`.
+  - [x] Update: `last_voted_view := v`, `locked_qc := justify`, never moving the lock backwards.
+  - [x] A justify and lock in the same view for different blocks return H1 evidence instead of a vote.
+- **E2.2.2 Proposal and timeout authorization (P2, O1)** — done
+  - [x] `last_proposed_view` and timeout updates as intents; only the round's proposer signs.
+- **E2.2.3 Durable intents** — done
+  - [x] Reserve exact signable bytes and the next safety state in a pending intent.
+  - [x] Sign only after the matching journal acknowledgment; release only after the matching
+        signature, which is verified against the node's key and the durable statement (D-39).
+  - [x] An in-memory reservation blocks concurrent authorization while persistence is pending;
+        non-conflicting intents stack, at most `MAX_PENDING` = 8 in flight (D-37).
+  - [x] Out-of-order or non-increasing acknowledgments and any write failure stop signing until restart.
+- **E2.2.4 Recovery and halting (H1)** — done
+  - [x] Recovery restores the exact pending intent; a retry never signs a different block (D-38).
+  - [x] Halt flag and evidence persisted atomically; survives restart.
+  - [x] Records are versioned snapshots with a canonical encoding; recovery re-verifies every
+        certificate and rejects lost or rewritten records (D-36).
+- **E2.2.5 Crash model** — done
+  - [x] `MemoryJournal` needed no change: `BeforeWrite`, `AfterWrite`, and `restart()` already
+        separate volatile from acknowledged records. Tests store records as encoded bytes.
+  - [x] Crash at each signing boundary: before persist, write lost, written but not acknowledged,
+        acknowledged but not signed, signed but not delivered, released but not sent, sent.
 
-Done when: crash and retry tests at every boundary show no conflicting signature, and concurrent inputs cannot authorize two votes.
+Done when: crash and retry tests at every boundary show no conflicting signature, and concurrent
+inputs cannot authorize two votes. Met: `safety/recovery` (every boundary, votes and proposals)
+and `safety/crash_model` (generated runs with crashes, faults, and reordering). Negative controls:
+ten deliberate rule breakages in `rules.rs` each fail the suite.
 
-### E2.3 Block tree
+### E2.3 Block tree — done
 
-Crate: `sagittarius-consensus` (new).
+Crate: `sagittarius-consensus` (`BlockTree`). Depends on `types` and `safety`.
+Tests are listed in the [M2 coverage map](verification.md#m2-coverage); design
+choices are D-40 to D-43.
 
-- [ ] Insert validated blocks; ancestry queries; conflict detection against the committed tip.
-- [ ] Buffer blocks with missing ancestors and emit bounded fetch effects.
-- [ ] QC index and `high_qc` tracking (T1).
-- [ ] Pruning that keeps lock and sync dependencies.
+- [x] Insert validated blocks; ancestry queries; conflict detection against the committed tip.
+      Blocks enter only as leader-signed proposals or as wanted fetches (D-40); a block that
+      cannot extend the committed tip is refused and never fetched (D-42).
+- [x] Buffer blocks with missing ancestors and emit bounded fetch effects: orphans need a
+      `justify` that certifies their parent; pool, fetches in flight, and blocks per round are
+      bounded; failed fetches requeue (D-41).
+- [x] QC index and `high_qc` tracking (T1); two QCs for one view and different blocks return
+      H1 evidence, identical ones do not.
+- [x] Pruning that keeps lock and sync dependencies: the committed chain from the retention
+      height (lowered to any kept block) and every descendant of the tip (D-43).
+- [x] `types`: `SignedProposal` and `BlockValidator::verify_proposal_signature` /
+      `validate_signed_proposal`, so a proposal's signature is checked before its parent is
+      known, once.
 
-### E2.4 Consensus reducer (CORE-01)
+### E2.4 Consensus reducer (CORE-01) — done
 
-Crate: `sagittarius-consensus`.
+Crate: `sagittarius-consensus` (`Engine`, `ConsensusState`, `Input`, `Effect`).
+Depends on `types`, `safety`, and `pacemaker`. Tests are listed in the
+[M2 coverage map](verification.md#m2-coverage); design choices are D-44 to D-47.
 
-- **E2.4.1 Reducer skeleton**
-  - [ ] `Input` and `Effect` enums carrying the M1 correlation IDs (moved from E1.7).
-  - [ ] `transition(state, input) -> (state, effects)` with no I/O, clock, or randomness.
-  - [ ] Stable effect order.
-- **E2.4.2 Transitions**
-  - [ ] Proposal handling V1, vote collection Q1, NewView N1.
-  - [ ] Proposal construction P2: payload request, parent = `high_qc` block, entry TC when needed.
-  - [ ] Commit check C1: two-chain rule, finality in height order, waiting on missing ancestors.
-  - [ ] Halt H1 on conflicting QCs or a non-extending commit.
-- **E2.4.3 Finality output**
-  - [ ] `PersistFinality` then `ApplyCommitted`; duplicate finality ignored.
+- **E2.4.1 Reducer skeleton** — done
+  - [x] `Input` and `Effect` enums carrying the M1 correlation IDs (moved from E1.7).
+        Messages arrive decoded with their sender and are verified in the reducer (D-44).
+  - [x] `transition(state, input) -> (state, effects)` with no I/O, clock, or randomness
+        (`Engine::transition`, and `Engine::step` in place).
+  - [x] Stable effect order: each input runs to completion; effects are emitted in the
+        transition table's order.
+- **E2.4.2 Transitions** — done
+  - [x] Proposal handling V1, vote collection Q1, NewView N1. The next leader collects votes
+        for a window of views and forms the QC with `CertVerifier::assemble_qc` (D-45).
+  - [x] Proposal construction P2: payload request, parent = `high_qc` block, entry TC when needed;
+        waits for the `high_qc` block if it is still being fetched.
+  - [x] Commit check C1: two-chain rule, finality in height order, waiting on missing ancestors.
+        C1 runs on every block that becomes both stored and certified (D-46).
+  - [x] Halt H1 on conflicting QCs or a non-extending commit; sync requests are still answered.
+  - [x] Restart from the safety journal and the finality tip; a resumed vote or timeout is
+        released, a resumed proposal is dropped (D-47).
+- **E2.4.3 Finality output** — done
+  - [x] `PersistFinality` then `ApplyCommitted`; duplicate finality ignored; batches apply strictly
+        in order. `FinalityRecord` carries the blocks and both certificates of the commit rule.
 
-### E2.5 Protocol trace tests
+### E2.5 Protocol trace tests — done
 
-- [ ] For every lock-updating or committing transition, a positive multi-view trace and a near-miss negative trace taken from the protocol, not from the code's own predicate.
-- [ ] Replay the TLC counterexample from `nolock.cfg` as a reducer trace; V2 must refuse the vote that breaks the lock.
-- [ ] Determinism: identical input sequences give identical effects.
-- [ ] Duplicate and reordered inputs never double-vote or double-apply.
+Tests: `crates/consensus/tests/traces.rs`, listed in the [M2 coverage map](verification.md#m2-coverage).
 
-Done when: the M2 exit gate in the implementation plan passes.
+- [x] For every lock-updating or committing transition, a positive multi-view trace and a near-miss negative trace taken from the protocol, not from the code's own predicate.
+      V2 lock (across a view change; justify one below the lock refused, equal accepted; an observed
+      QC raises `high_qc` but not the lock), C1 (consecutive certificates commit ancestors in height
+      order; a child two views later does not; commits wait for missing ancestors), and H1 (a
+      conflicting commit halts, a certified fork that commits nothing does not; duplicate QCs with
+      other signers do not).
+- [x] Replay the TLC counterexample from `nolock.cfg` as a reducer trace; V2 must refuse the vote that breaks the lock.
+      TLC 1.7.4 reproduces the 8-step trace; three honest reducers replay it with every certificate
+      assembled from what they actually signed. Step 6 is refused and `QC_3` cannot form.
+- [x] Determinism: identical input sequences give identical effects
+      (`consensus/reducer::identical_inputs_give_identical_effects`; also per crate).
+- [x] Duplicate and reordered inputs never double-vote or double-apply
+      (`consensus/reducer::duplicated_and_reordered_delivery_never_double_votes_or_double_applies`,
+      `duplicate_inputs_neither_vote_nor_apply_twice`).
+
+Done when: the M2 exit gate in the implementation plan passes. Met; evidence in the
+[M2 coverage map](verification.md#m2-coverage). CI on the pinned 1.89.0 toolchain is the final check.
 
 ---
 
-## M3 — Adversarial simulator: consensus MVP
+## M3 — Adversarial simulator: consensus MVP (done)
 
-### E3.1 Virtual scheduler (SIM-01)
+Design decisions for M3: D-48 to D-73.
 
-Crate: `sagittarius-sim` (new). Depends on M1 only.
+### E3.1 Virtual scheduler (SIM-01) — done
 
-- [ ] Event queue keyed by `(virtual_time, insertion_sequence)`.
-- [ ] Seeded schedule generator outside consensus; event budget.
-- [ ] Trace recording (seed, events, state and effect digests) and exact replay.
-- [ ] Minimized failing traces saved as regression fixtures.
+Crate: `sagittarius-sim` (new). The generic core depends on M1 only (a `SimNode`
+trait over `types`); the `scenarios` module adapts the M2 reducer (D-48).
 
-### E3.2 Network, journal, and store mocks
+- [x] Event queue keyed by `(virtual_time, insertion_sequence)`.
+- [x] Seeded schedule generator outside consensus; event budget (in-house PRNG, D-56).
+- [x] Trace recording (seed, events, state and effect digests) and exact replay: a BLAKE3
+      digest chain per event; replay reports the first divergent event (D-51).
+- [x] Regression fixtures in `crates/sim/regressions/`, replayed by `cargo test` with a pinned trace head.
+- Minimizing failing traces moves to E3.5: it shrinks fault programs, which arrive with E3.2 and E3.3.
+- [x] Optimized third-party crates in the dev profile (D-54): the workspace suite runs about 46× faster.
 
-- [ ] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ.
-- [ ] Crashable journal and block store wired into node restarts.
-- [ ] Bounded queues with explicit overflow behavior.
+### E3.2 Network, journal, and store mocks — done
 
-### E3.3 Byzantine actors
+- [x] Network mock with loss, delay, duplication, reordering, partitions, and a GST switch with delay bound Δ
+      (after GST: delay in `[1, δ]`, `δ ≤ Δ`, no loss; D-50). Fault programs are phase timelines in
+      fixtures (D-59).
+- [x] Seeded clients and per-node transaction queues feeding `RequestBatch` (D-53). The transaction
+      body is a placeholder until E3.4 defines the D-52 `Put`/`Delete` encoding.
+- [x] Crashable journal and block store wired into node restarts (D-57).
+- [x] Bounded queues with explicit overflow behavior: per-sender lanes and full-queue rejection (D-58).
 
-- [ ] Equivocating proposer; split proposals to different peers.
-- [ ] Withholding votes, QCs, and payloads; revealing a QC late (the leader-wait attack).
-- [ ] Replaying old messages and sending malformed data.
-- [ ] Signing only with compromised keys.
+Finding for E3.5: a node that falls more than `max_sync_blocks` (64) finalized blocks behind
+never catches up. The reducer fetches only ancestors, and peers prune their trees to that
+window, so the node keeps a vote out of every quorum. The reducer can serve `SyncKind::Committed`
+but never requests it. Catch-up from the store is planned for E4.3; the "lagging recovery"
+scenario needs either that pulled into M3 or a lag bound below the window. Resolved by D-60:
+verified committed-range sync moves into M3 (E3.5 below).
 
-### E3.4 Toy executor (EXEC-01)
+### E3.3 Byzantine actors — done
+
+Twins for equivocation, effect filters on real reducers for everything else (D-49).
+
+- [x] Equivocating proposer (Twins); split proposals to different peers (`split=`).
+- [x] Withholding votes, QCs, and payloads (`withhold=`; payloads are inline, so withholding one
+      means withholding its proposal); revealing a QC late, the leader-wait attack (`delay=`).
+- [x] Replaying old messages (`replay=`) and sending malformed data (`corrupt=`).
+- [x] Signing only with compromised keys: forged votes (`impersonate`) are rejected, and every honest
+      signature in a committed QC is re-verified (D-63).
+- Programs and Twins are declared in fixtures (D-64).
+
+### E3.4 Toy executor (EXEC-01) — done
 
 Crate: `sagittarius-execution` (new). Depends on M1 only.
 
-- [ ] Key-value state applying the D-17 transaction envelope; stale and gapped nonces rejected with receipts.
-- [ ] Local state root and receipts (not certified, D-19).
-- [ ] Commit cursor: idempotent replay; a different block at an applied height is fatal.
+- [x] Key-value state applying the D-17 transaction envelope; stale and gapped nonces rejected with receipts.
+      Body: canonical `Put`/`Delete` operations on sender-scoped keys (D-52, D-61).
+- [x] Local state root and receipts (not certified, D-19); golden vectors from the Python generator.
+- [x] Commit cursor: idempotent replay; a different block at an applied height is fatal.
+- [x] Wired into the simulator: every node executes, the reducer receives `ExecutionApplied`, and
+      state roots must match at equal heights. Clients send real bodies (D-62).
 
-### E3.5 Scenarios and assertions
+### E3.5 Scenarios and assertions — done
 
-- [ ] Per-event assertions: prefix-compatible commits, one authorized block per honest slot, equal roots at equal heights, cursors never regress.
-- [ ] Scenarios from the verification strategy: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods.
-- [ ] The Twins two-phase livelessness schedule; the leader wait must defeat it.
-- [ ] Liveness: progress within the derived bound after GST.
-- [ ] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound.
+- [x] Per-event assertions (`scenarios::Monitor`): prefix-compatible commits, one authorized block per
+      honest slot, equal roots at equal heights, cursors never regress, no forged attribution, no
+      halt, and after GST no honest leader's proposal refused for the lock.
+- [x] Scenarios from the verification strategy, in `scenarios::catalog`: healthy, faulty leader, delayed QC, isolated minority, no-quorum split, partition healing, repeated view changes, lagging recovery, crashes at each boundary, competing forks, duplicate traffic, payload withholding, unequal stake, resource floods (`flood=`).
+- [x] The two-phase livelessness schedule (`lock-split`, and `twins-livelessness` with Twins): a
+      Byzantine leader shows its proposal, and so its QC, to one honest node only. Without D-69 the
+      chain never commits again; with it, it does, and no honest leader is refused for the lock.
+- [x] Minimize failing traces (`sagittarius_sim::minimize`): shrinks the fault program and schedule;
+      the beyond-the-bound fork is saved minimized as a regression fixture.
+- [x] Verified committed-range sync (D-60, D-65 to D-68): a node hundreds of blocks behind catches up,
+      also when a peer withholds sync and the network loses messages.
+- [x] Liveness: progress within the derived bound after GST (D-50): `(1 + K) · (cap + 2Δ)`, `K` for
+      a 10⁻⁹ chance of no three consecutive honest leaders, from the stake that is honest and up.
+- [x] Configurations: 4 equal with 1 faulty, 7 with 2 faulty, unequal weights within the bound; a separate experiment beyond the bound (it forks).
+- Found and fixed: honest nodes split across views by a QC only some received (D-69).
 
-### E3.6 MVP demonstration (MVP-01)
+### E3.6 MVP demonstration (MVP-01) — done
 
-- [ ] Repeatable demo command and saved fault traces.
-- [ ] M3 acceptance report listing each scenario, its seed, and its result.
+- [x] Repeatable demo command and saved fault traces: `cargo run -p sagittarius-sim --release -- all` (D-55).
+      Also `list`, `run NAME [--seed N] [--save PATH]`, `replay PATH`, `sweep NAME --seeds N`, and
+      `minimize PATH`; argument parsing uses `std` only.
+- [x] M3 acceptance report listing each scenario, its seed, and its result, generated as
+      [`docs/m3-acceptance.md`](m3-acceptance.md). It contains no clock or host data; CI regenerates
+      it and fails if the checked-in copy differs.
+- [x] A sweep of 25 seeds for every asserted scenario (450 runs) meets every expectation.
 
 Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deployable blockchain.
 
@@ -349,46 +473,155 @@ Done when: the M3 exit gate passes. This is the consensus MVP; it is not a deplo
 
 ## M4 — Durable multi-process devnet
 
-### E4.1 Transport
+Design decisions for M4: D-74 onward (E4.1: D-74 to D-77; E4.2: D-78 to D-81; E4.3: D-82 to D-85; E4.4: D-86 to D-89; E4.5: D-90 to D-93; E4.6: D-94 to D-97; E4.7: D-98 to D-101; E4.8: D-102 to D-105; E4.9: D-106 to D-110).
 
-Crate: `sagittarius-network` (new).
+### E4.1 Transport (done)
 
-- [ ] Length-framed messages with per-kind size limits; authenticated peers.
-- [ ] Bounded per-peer queues and backpressure.
-- [ ] Retransmission matching the simulator's delivery assumptions.
+Crate: `sagittarius-network` (new). Runtime: Tokio (D-74); core crates stay free of it.
 
-### E4.2 Durable storage
+- [x] Length-framed messages with per-kind size limits (D-76): `u32` length plus one canonical
+      `ConsensusMsg`; the cap for the message tag is checked from the first five bytes, before
+      the body is buffered. Sync responses are capped at `max(16 MiB, two maximal blocks plus a
+      QC)`; the reducer and the simulator's storage return fewer blocks to fit.
+- [x] Authenticated peers (D-75): Noise `XX_25519_ChaChaPoly_BLAKE2s` with the protocol
+      context in the prologue; each side proves its validator by a consensus-key signature
+      over `context ‖ Noise static key` under the new `NetworkIdentity` domain. Golden vectors
+      from the Python generator.
+- [x] Bounded per-peer queues and backpressure (D-77): outbound queues that outlive sessions
+      (tail drop, counted); per-peer inbound lanes, so a full lane pauses only that peer's
+      reader; dials with capped exponential backoff and jitter; the lower ID dials.
+- [x] Retransmission matching the simulator's delivery assumptions (D-77): queued frames go
+      out on reconnect; frames on a dying socket are lost, as before GST in the simulator, and
+      timeouts, D-69, and range sync recover. No acknowledgments.
 
-Crate: `sagittarius-storage` (new).
+### E4.2 Durable storage (done)
 
-- [ ] Safety journal with fsync ordering and checksummed records; write failure halts signing.
-- [ ] Block store and committed ledger with atomic finality.
-- [ ] Kill-the-process tests around every write and signing step.
+Crate: `sagittarius-storage` (new). Engine: `redb` 4 for blocks; the journal is our own file.
 
-### E4.3 Sync and recovery
+- [x] Data directory (D-78): an exclusive OS lock and a manifest naming the chain and format;
+      another process, chain, or format is refused. The manifest is written by write, sync,
+      rename, sync directory.
+- [x] Safety journal with fsync ordering and checksummed records; write failure halts signing
+      (D-79): CRC-32C frames with a header checksum, synced before acknowledgment; a torn last
+      frame is cut, corrupt history refuses to open; any write or sync error is final;
+      compaction to the last record by write, sync, rename. Frame and manifest bytes are golden
+      vectors from the Python generator.
+- [x] Block store and committed ledger with atomic finality (D-78, D-80): `BlockDb` implements
+      `BlockStore`; each finality batch is one durable transaction, other writes are not forced.
+      Finalized blocks are read back by anchored validation (`BlockValidator::validate_anchored`)
+      up to their batch's commit proof; pending blocks are revalidated in full on open;
+      `BlockDb::range` serves a finalized range with its proof for two QC checks.
+- [x] Kill-the-process tests around every write and signing step (D-81): a child process aborts
+      at each of 64 crash points of a voting and finalizing workload, then restarts; plus seeded
+      power cuts, failed syncs and writes, and bit flips on faulty disks.
 
-- [ ] Incremental sync from genesis or a known finalized height; untrusted responses verified.
-- [ ] Restart recovery to the correct tip and lock.
+### E4.3 Sync and recovery (done)
 
-### E4.4 Mempool and submission
+Crate: `sagittarius-node` (new; library now, binary in E4.5).
 
-Crate: `sagittarius-mempool` (new).
+- [x] Node runtime (D-82): one reducer on a Tokio task; effects executed over the transport, the
+      journal, the block store, the toy executor, and timers; proposals carry empty payloads until
+      E4.4.
+- [x] Incremental sync from genesis or the node's finalized tip; untrusted responses verified
+      (D-83, D-84): committed ranges served by one pure function over `BlockStore`
+      (`serve_committed`), shared with the simulator (the M3 report is unchanged), with the
+      durable store answering `finalized_range` in one anchored read; fetches go to a connected
+      peer chosen by fetch ID, only the asked peer's answer reaches the reducer, and fetches fail
+      after 4Δ. Every block and certificate in a response is verified by the reducer (D-60).
+      Checkpoint sync from a known height waits for certified state roots (M5).
+- [x] Restart recovery to the correct tip and lock (D-85): data-directory lock, journal recovery,
+      store tip checked against its proof, executor replay through anchored ranges, reducer rooted
+      at the store's tip. Nodes keep every finalized block.
 
-- [ ] Bounded admission, deduplication, per-sender nonce eligibility, eviction.
-- [ ] Transaction submission endpoint for the devnet.
+### E4.4 Mempool and submission (done)
 
-### E4.5 Node binary and operations
+Crate: `sagittarius-mempool` (new, core: no I/O, no clock; D-89).
 
-- [ ] `sagittarius-node` wiring reducer, adapters, and timers; key handling separate from simulation keys.
-- [ ] Structured logs and metrics (view, commits, timeouts, queue depth).
-- [ ] Local four-validator devnet script with a kill and restart.
+- [x] Bounded admission, deduplication, per-sender nonce eligibility, eviction (D-86): size and
+      signature checks, a 64-nonce window from the committed nonce, first seen wins per sender and
+      nonce; round-robin reaping of contiguous runs; in-flight holds for reaped transactions and
+      for those seen in proposals, expiring after 8 views; 10,000 transactions / 64 MiB / 64 per
+      sender, evicting the largest sender's highest nonce; commits clear lanes. The mempool is
+      volatile.
+- [x] Dissemination (D-87): client transactions are gossiped once to every validator in a new
+      `Transactions` message (tag 0x07, payload encoding and cap, golden vector).
+- [x] Transaction submission endpoint for the devnet (D-88): `axum` on localhost by default;
+      `POST /tx`, `GET /tx/{id}` with receipts from a bounded index, `GET /status`.
 
-### E4.6 Performance baseline (D-20)
+### E4.5 Node binary and operations (done)
 
-- [ ] Define workload, hardware, and topology; then set targets.
-- [ ] Measure proposal-to-finality, submission-to-receipt, throughput, view-change and catch-up duration, with p50, p95, and p99.
+- [x] `sagittarius-node` wiring reducer, adapters, and timers; key handling separate from
+      simulation keys (D-90, D-91): `keygen`, `genesis`, `tx`, and `run --config node.toml`; the
+      genesis file is the canonical bytes in hex; key files are 0600 hex, refused if readable by
+      others or if they are test seeds; SIGTERM or Ctrl-C stops the node cleanly.
+- [x] Structured logs and metrics (view, commits, timeouts, queue depth) (D-92): `tracing` JSON or
+      text logs; Prometheus text at `GET /metrics`; `GET /block/{height}` for finalized block IDs.
+- [x] Local four-validator devnet script with a kill and restart (D-93): `scripts/devnet.py`,
+      run by CI.
 
-Done when: the M4 exit gate passes and the baseline report states its conditions.
+### E4.6 Performance baseline (D-20) (done)
+
+- [x] Define workload, hardware, and topology; then set targets (D-94 to D-96): four validator
+      processes on one host over loopback, default timing; open-loop `sagittarius-node load`
+      through `POST /txs`; targets fixed before measuring.
+- [x] Measure proposal-to-finality, submission-to-receipt, throughput, view-change and catch-up
+      duration, with p50, p95, and p99 (D-97): exact node samples at `GET /samples`;
+      `scripts/bench.py` writes [`docs/m4-baseline.md`](m4-baseline.md); CI runs a smoke version.
+
+Result on a 2-core container: sustained 3,863 tx/s (submission-to-receipt p99 1.4 s),
+proposal-to-finality p99 674 ms: met. With one of four validators killed, finality fell from
+about 20 to under 0.3 blocks/s and timed-out views reached 17 s at p99; a restart replayed 7,389
+blocks in 25 s: missed.
+
+### E4.7 Fix the baseline misses (done)
+
+- [x] Crashed-validator liveness, first step (D-98): votes for `v` go to the leaders of `v + 1`
+      and `v + 2`, and the second relays the QC after Δ in a `NewView`; the D-70 bound counts the
+      `H H H` or `H H F H` leader patterns. Finality with one of four down rose from under 0.3 to
+      about 1 block/s on the node, not enough: a down leader still costs a full timeout per view
+      it holds (D-101's half-the-healthy-rate assertion measured 15 to 28%).
+- [x] Execution cost (D-99): an LtHash16 multiset hash over entries and nonces, updated per
+      change; golden vectors from the Python generator.
+- [x] Restart cost (D-100): executor snapshots every 1,000 finalized blocks in the block store
+      (newest two), restored on boot after checking the block and the root; replay only above it.
+- [x] Rerun the baseline: throughput, finality and restart met; one validator down still missed,
+      which E4.8 fixed.
+
+### E4.8 Leader reputation (done)
+
+- [x] Two schedules (D-102): on track, the leader follows from the chain under `QC_{v-1}`;
+      after a timeout certificate, the D-13 leader, with a backup that proposes if it has not.
+      Votes also go to the block's proposer, which relays the QC.
+- [x] Activity (D-103): signers of the `justify` QCs of the last 10 blocks; full QCs, and a wait of
+      at most Δ for a live validator at the edge of the window; root activity rebuilt on restart.
+- [x] Selection (D-104): active validators keep their D-13 views; only views of inactive ones go
+      to the D-13 sample among the active, leaving out the parent's proposer.
+- [x] Verification (D-105): bound `(1 + W + K) · (cap + 2Δ)`; golden vectors for the sample among
+      a subset; scenarios `crashed-validator` (82% of the healthy rate, at least 50% asserted),
+      `slow-validator` and `dropped-votes`; reducer tests for replacement and the backup;
+      re-pinned traces and a re-minimized fork fixture; baseline rerun with every target met.
+
+Done when: the M4 exit gate passes and the baseline report states its conditions. Met.
+
+### E4.9 Throughput past 4,000 tx/s (done)
+
+The 8,000 tx/s step failed on the 2-core container. Profiling: 85% of a validator's CPU in
+Ed25519 checks, every transaction checked twice per node; and the generator stalled accounts on
+the first refusal, while full mempools filled with transactions stranded behind nonce gaps.
+
+- [x] One signature check per node (D-106): a shared, bounded verifier memory for the mempool
+      and the executor, with parsed public keys kept.
+- [x] Checks off the consensus loop (D-107): HTTP, gossip and proposal transactions are checked
+      on the blocking pool first.
+- [x] Workload (D-108): accounts scale with the rate, one validator per account in order, and
+      retryable refusals are resent.
+- [x] Target per host core (D-109): 2,000 tx/s per core, up to 8,000 tx/s; the container (2
+      cores) passes its 4,000 tx/s step. 8,000 tx/s is to be judged on an 8-core host.
+- [x] Mempool overload (D-110): ready transactions are never evicted, refusals that need no
+      signature come first, and the baseline requires recovery after an overload step.
+
+Done when: the baseline meets the per-core target and recovers from overload. Met on the
+container; the 8,000 tx/s step itself is still to be run on an 8-core host.
 
 ---
 

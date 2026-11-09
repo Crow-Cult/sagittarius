@@ -1,0 +1,267 @@
+//! Frames (D-76): `u32` big-endian length, then one canonical
+//! `ConsensusMsg`. The first body byte is the message tag, and each tag has
+//! a cap derived from the genesis limits, checked before the body is
+//! buffered. A frame that breaks its cap or does not decode exactly is a
+//! protocol error, and the connection is dropped.
+
+use std::fmt;
+
+use sagittarius_types::{ConsensusMsg, DecodeError, Encode, ProtocolLimits, decode_exact_with};
+
+/// Largest TC: epoch, view, bitmap, proof tag, one signature per validator.
+const MAX_TC_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 32;
+
+/// Per-kind caps on a frame body, from genesis limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameLimits {
+    caps: [u64; 8],
+    limits: ProtocolLimits,
+}
+
+impl FrameLimits {
+    pub fn new(limits: ProtocolLimits) -> Self {
+        let qc = ProtocolLimits::MAX_QC_BYTES;
+        let caps = [
+            // Proposal: block, optional entry TC, signature.
+            1 + limits.max_block_bytes() + 1 + MAX_TC_BYTES + 64,
+            // Vote: epoch, view, block ID, voter, signature.
+            1 + 8 + 8 + 32 + 32 + 64,
+            // TimeoutMsg (D-69): timeout plus a parent certificate.
+            1 + (8 + 8 + 32 + 64) + 1 + qc,
+            // TimeoutCertificate.
+            1 + MAX_TC_BYTES,
+            // NewView: view and a parent certificate.
+            1 + 8 + 1 + qc,
+            // SyncRequest: ID, kind tag, then the larger body.
+            1 + 8 + 1 + 32 + 4,
+            // SyncResponse (D-76).
+            1 + limits.max_sync_response_bytes(),
+            // Transactions (D-87): a payload at its limits.
+            1 + 4 + 4 * u64::from(limits.max_block_txs) + u64::from(limits.max_payload_bytes),
+        ];
+        Self { caps, limits }
+    }
+
+    /// The cap for a body starting with `tag`, or `None` for an unknown tag.
+    pub fn cap(&self, tag: u8) -> Option<u64> {
+        self.caps.get(usize::from(tag)).copied()
+    }
+
+    /// The largest cap of any kind.
+    pub fn max(&self) -> u64 {
+        self.caps.iter().copied().max().unwrap_or(0)
+    }
+
+    pub fn protocol(&self) -> &ProtocolLimits {
+        &self.limits
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    Empty,
+    UnknownTag(u8),
+    TooLarge { tag: u8, len: u64, cap: u64 },
+    Decode(DecodeError),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "empty frame"),
+            Self::UnknownTag(t) => write!(f, "unknown message tag {t}"),
+            Self::TooLarge { tag, len, cap } => {
+                write!(f, "frame of {len} bytes for tag {tag} exceeds {cap}")
+            }
+            Self::Decode(e) => write!(f, "undecodable frame: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+/// `len ‖ body` for one message.
+pub fn encode(msg: &ConsensusMsg) -> Vec<u8> {
+    let body = msg.to_canonical_bytes();
+    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Reassembles frames from a byte stream, enforcing the caps as soon as the
+/// length and tag are known.
+#[derive(Debug)]
+pub struct Decoder {
+    limits: FrameLimits,
+    buf: Vec<u8>,
+}
+
+impl Decoder {
+    pub fn new(limits: FrameLimits) -> Self {
+        Self {
+            limits,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Appends received bytes.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Bytes buffered but not yet returned as frames.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The next complete message, `Ok(None)` if more bytes are needed.
+    pub fn next_frame(&mut self) -> Result<Option<ConsensusMsg>, FrameError> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = u64::from(u32::from_be_bytes([
+            self.buf[0],
+            self.buf[1],
+            self.buf[2],
+            self.buf[3],
+        ]));
+        if len == 0 {
+            return Err(FrameError::Empty);
+        }
+        if self.buf.len() < 5 {
+            return Ok(None);
+        }
+        let tag = self.buf[4];
+        let cap = self.limits.cap(tag).ok_or(FrameError::UnknownTag(tag))?;
+        if len > cap {
+            return Err(FrameError::TooLarge { tag, len, cap });
+        }
+        let end = 4 + usize::try_from(len).unwrap_or(usize::MAX);
+        if self.buf.len() < end {
+            return Ok(None);
+        }
+        let msg = decode_exact_with::<ConsensusMsg>(&self.buf[4..end], &self.limits.limits)
+            .map_err(FrameError::Decode)?;
+        self.buf.drain(..end);
+        Ok(Some(msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sagittarius_testkit::TestNetwork;
+    use sagittarius_types::{
+        ConsensusMsg, ParentCertificate, Payload, RequestId, Round, SyncKind, SyncRequest,
+        SyncResponse, TimeoutMsg, ValidatedBlock,
+    };
+
+    fn messages(net: &TestNetwork) -> Vec<ConsensusMsg> {
+        let chain = net.chain(3);
+        let qc = net.full_qc(chain[1].round(), chain[1].id());
+        let block = net.block(
+            &chain[2].as_parent(),
+            ParentCertificate::Quorum(net.full_qc(chain[2].round(), chain[2].id())),
+            Round::new(5),
+            Payload::new(vec![vec![1; 100]]),
+        );
+        vec![
+            ConsensusMsg::Proposal(Box::new(
+                net.proposal(block, Some(net.full_tc(Round::new(4)))),
+            )),
+            ConsensusMsg::Vote(net.vote(0, Round::new(1), chain[0].id())),
+            ConsensusMsg::Timeout(TimeoutMsg {
+                timeout: net.timeout(1, Round::new(4)),
+                high_qc: ParentCertificate::Quorum(qc.clone()),
+            }),
+            ConsensusMsg::TimeoutCertificate(net.full_tc(Round::new(4))),
+            ConsensusMsg::NewView(sagittarius_types::NewView {
+                view: Round::new(5),
+                high_qc: ParentCertificate::Quorum(qc.clone()),
+            }),
+            ConsensusMsg::SyncRequest(SyncRequest {
+                request_id: RequestId::new(3),
+                kind: SyncKind::Ancestors {
+                    block_id: chain[2].id(),
+                    max: 64,
+                },
+            }),
+            ConsensusMsg::SyncResponse(SyncResponse {
+                request_id: RequestId::new(3),
+                blocks: chain.iter().map(ValidatedBlock::to_block).collect(),
+                tip_qc: Some(qc),
+            }),
+            ConsensusMsg::Transactions(Payload::new(vec![vec![7; 300], vec![8; 20]])),
+        ]
+    }
+
+    #[test]
+    fn every_kind_round_trips_byte_by_byte_within_its_cap() {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let limits = FrameLimits::new(*net.genesis().limits());
+        let msgs = messages(&net);
+        let stream: Vec<u8> = msgs.iter().flat_map(encode).collect();
+        let mut d = Decoder::new(limits);
+        let mut out = Vec::new();
+        for byte in stream {
+            d.push(&[byte]);
+            while let Some(m) = d.next_frame().unwrap() {
+                out.push(m);
+            }
+        }
+        assert_eq!(out, msgs);
+        assert_eq!(d.buffered(), 0);
+        for m in &msgs {
+            let body = m.to_canonical_bytes();
+            assert!(body.len() as u64 <= limits.cap(body[0]).unwrap(), "{m:?}");
+        }
+        // Full-size QCs and TCs hit the 128-validator worst case exactly.
+        assert_eq!(limits.cap(1), Some(145));
+    }
+
+    #[test]
+    fn caps_unknown_tags_and_garbage_are_errors() {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let limits = FrameLimits::new(*net.genesis().limits());
+        let frame = |len: u32, body: &[u8]| {
+            let mut v = len.to_be_bytes().to_vec();
+            v.extend_from_slice(body);
+            v
+        };
+        let mut d = Decoder::new(limits);
+        d.push(&frame(0, &[]));
+        assert_eq!(d.next_frame(), Err(FrameError::Empty));
+        let mut d = Decoder::new(limits);
+        d.push(&frame(10, &[9]));
+        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(9)));
+        // A transaction batch larger than a block payload is refused.
+        let mut d = Decoder::new(limits);
+        d.push(&frame(
+            u32::try_from(limits.cap(7).unwrap() + 1).unwrap(),
+            &[7],
+        ));
+        assert!(matches!(
+            d.next_frame(),
+            Err(FrameError::TooLarge { tag: 7, .. })
+        ));
+        // A vote frame claiming 1 MiB is refused from its first five bytes.
+        let mut d = Decoder::new(limits);
+        d.push(&frame(1 << 20, &[1]));
+        assert!(matches!(
+            d.next_frame(),
+            Err(FrameError::TooLarge { tag: 1, .. })
+        ));
+        let mut d = Decoder::new(limits);
+        d.push(&frame(3, &[1, 2, 3]));
+        assert!(matches!(d.next_frame(), Err(FrameError::Decode(_))));
+        // A sync response over 16 MiB is refused before it is buffered.
+        let mut d = Decoder::new(limits);
+        d.push(&frame(17 << 20, &[6]));
+        assert!(matches!(
+            d.next_frame(),
+            Err(FrameError::TooLarge { tag: 6, .. })
+        ));
+    }
+}

@@ -1,0 +1,29 @@
+# sagittarius-sim fixture v0
+# Validator 0 is Byzantine and twinned (nodes 0 and 4); node 4 also replays
+# old messages and forges votes in honest validators' names; node 0 delays
+# its new-view messages. Partitions move the twins between honest nodes until
+# GST at 2800 ms. Clients submit every kind of transaction. Honest nodes must
+# reach height 30 with no fork, root mismatch, honest double-sign, or forged
+# attribution.
+scenario = network
+seed = 3
+byzantine.0 = delay=newviews:100
+byzantine.4 = replay=200 impersonate
+clients = 8
+delta = 15
+duplicate = 40
+expect = pass
+gapped = 40
+height = 30
+invalid = 40
+limit_ms = 60000
+malformed = 40
+phase.0 = 700..1400 partition=0,1,2|4,3
+phase.1 = 1400..2100 partition=4,1,2|0,3 loss=100
+phase.2 = 2100..2800 partition=0,2,3|4,1 dup=200
+stale = 40
+submit_ms = 5..20
+timing = 20,100,2000
+twins = 0
+validators = 1,1,1,1
+trace = ff321a32bdd68975f0228989263f6349b59610ca14e154a796f91336855997bd

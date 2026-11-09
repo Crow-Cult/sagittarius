@@ -25,8 +25,8 @@ mod test_scheme;
 
 pub use bitmap::{BitmapError, SignerBitmap};
 pub use block::{
-    Block, BlockError, BlockHeader, BlockValidator, ParentRef, ValidatedBlock, genesis_header,
-    genesis_id,
+    AnchorError, Block, BlockError, BlockHeader, BlockValidator, ParentRef, ValidatedBlock,
+    genesis_header, genesis_id,
 };
 pub use cert::{
     CertError, CertVerifier, CertificateProof, ParentCertificate, QuorumCertificate, Timeout,
@@ -36,10 +36,12 @@ pub use cert::{
 pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact};
 pub use context::{PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
-pub use interfaces::{BlockStore, ExecutionResult, Executor, SafetyJournal};
+pub use interfaces::{
+    BlockStore, CommitProof, ExecutionResult, Executor, ExecutorSnapshot, SafetyJournal,
+};
 pub use message::{
-    ConsensusMsg, NewView, NewViewError, Proposal, ProposalError, SyncKind, SyncRequest,
-    SyncResponse, ValidatedProposal, VerifiedNewView,
+    ConsensusMsg, NewView, NewViewError, Proposal, ProposalError, SignedProposal, SyncKind,
+    SyncRequest, SyncResponse, TimeoutMsg, ValidatedProposal, VerifiedNewView,
 };
 pub use params::{DecodeWith, LimitsError, ProtocolLimits, Timing, TimingError, decode_exact_with};
 pub use payload::{InlinePayload, Payload, PayloadError};
