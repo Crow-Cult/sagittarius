@@ -5,7 +5,7 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order book](docs/orderbook.md) is specified, built, and running on the devnet and in the simulator, with validator-certified state roots and certified checkpoint sync**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order book](docs/orderbook.md) is specified, built, and running on the devnet and in the simulator, with validator-certified state roots, certified checkpoint sync, and read endpoints for books, accounts and trades**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
@@ -74,6 +74,7 @@ sagittarius-node genesis --out genesis.hex --validator <consensus public key>:1 
 sagittarius-node run --config v0/node.toml         # see crates/node/src/config.rs for the fields
 sagittarius-node tx --genesis genesis.hex --key client/consensus.key --nonce 0 --place 0:bid:6500000:1:gtc
 curl -s localhost:26700/status; curl -s localhost:26700/metrics
+curl -s localhost:26700/book/0; curl -s localhost:26700/trades/0      # order-book reads (D-132)
 ```
 
 CI (`.github/workflows/`) runs all of the above plus `cargo deny`; the full TLC

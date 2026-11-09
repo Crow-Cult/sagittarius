@@ -30,7 +30,8 @@ decisions log.
 | M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | In progress | Replay equivalence, conservation, deterministic matching |
-| Later | Perpetuals, epoch reconfiguration, certified state, scale-out | Not planned | Each needs its own protocol or configuration decision |
+| M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Not started | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
+| Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
 flowchart LR
@@ -86,7 +87,8 @@ In order, the work that unblocks the most:
     checks off the loop, a realistic generator, a per-core target, and a mempool that survives
     overload. 8,000 tx/s needs at least 8 host cores; the 2-core container reaches 4,000.
 19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109),
-    CI as a required check (E1.1), and batch signature verification as its own decision.
+    CI as a required check (E1.1), and batch signature verification as its own decision
+    (taken as D-137 on 2026-11-09).
 20. ~~E5.1 order-book specification (D-111 to D-118).~~ Done: [`orderbook.md`](orderbook.md).
 21. ~~E5.2 matching engine (D-119 to D-122).~~ Done: `sagittarius-orderbook`, a naive-model
     property test, golden vectors, and about 360,000 actions per second on one core.
@@ -94,7 +96,12 @@ In order, the work that unblocks the most:
     in the simulator, chosen by genesis; the baseline meets every target on it.
 23. ~~E5.4 state root decision (D-127 to D-130).~~ Done: state certificates every ten heights
     and certified checkpoint sync.
-24. E5.5 query and indexing: read APIs for books, orders and balances, outside consensus.
+24. ~~E5.5 query and indexing (D-131 to D-134).~~ Done: read endpoints and a bounded fill log.
+25. E5.6 ZIP-215 signatures and batch verification (D-137): one validity rule for single and
+    batch checks, batch-verified cache misses, small-order keys rejected, vectors regenerated.
+26. M5 exit gate review: replay equivalence, conservation, deterministic matching.
+27. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
+    model of the handoff, and block timestamps (D-138) in the same header change.
 
 ---
 
@@ -700,11 +707,30 @@ Decisions D-127 to D-130.
 - [x] Certified checkpoint sync (D-130): a node far behind restarts from a peer's certified
       checkpoint and range-syncs only the rest.
 
-### E5.5 Query and indexing
+### E5.5 Query and indexing (done)
 
-- [ ] Read APIs for books, orders, and balances, outside consensus.
+Decisions D-131 to D-134.
+
+- [x] Read APIs for books, orders, and balances, outside consensus: `/markets`, `/book`,
+      `/order`, `/account` (balances, nonce, orders, trades) and `/trades` on the node's HTTP API,
+      answered by the event loop, bounded, stamped with height, state root and certified height.
+- [x] Recent fills in memory (10,000 per market, 1,000 per account) with chain-position cursors for
+      polling, rebuilt by start-up replay; an owner index in the engine for account orders.
 
 Done when: the M5 exit gate passes.
+
+### E5.6 ZIP-215 signatures and batch verification
+
+Decision D-137.
+
+- [ ] One Ed25519 validity rule, ZIP-215, for transactions and consensus messages; small-order
+      public keys rejected by a separate check; golden vectors for the accepted and refused edges.
+- [ ] Batch verification of cache misses in mempool batches and block payloads, falling back to
+      single checks to name the bad signature; the D-106 cache unchanged.
+- [ ] Throughput re-measured against D-109.
+
+Done when: single and batch checks agree on every vector and a property test, and the baseline
+still meets its targets.
 
 ---
 
@@ -715,8 +741,7 @@ Each item needs its own decision and verification evidence before work starts.
 | Epic | Depends on | Note |
 | --- | --- | --- |
 | Perpetual markets | M5 | Margin, funding, liquidation, oracle. |
-| Epoch reconfiguration | M4 | Cross-epoch handoff and recovery; extend the TLA+ model first. |
 | Aggregate or threshold signatures | M4 | New proof tag (D-25); QC size and verification cost. |
 | Separate data availability (DAG or digests) | M4 | New protocol version (D-18). |
-| Certified state proofs | E5.4 | Follows the state root decision. |
-| Staking, slashing, token economics | Epoch reconfiguration | Out of MVP scope (architecture). |
+| Single-entry state proofs | E5.4 | Commitment version 2, a sparse Merkle tree (D-136), built with a proof or light-client API. |
+| Staking, slashing, token economics | M6 | Out of MVP scope (architecture). |

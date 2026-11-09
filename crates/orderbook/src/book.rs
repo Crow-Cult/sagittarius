@@ -94,6 +94,15 @@ impl Ladder {
         }
     }
 
+    /// At most `levels` levels, best first.
+    pub(crate) fn depth_top(&self, side: Side, levels: usize) -> Vec<(u64, u64)> {
+        let all = self.depth.iter().map(|(&p, &l)| (p, l));
+        match side {
+            Side::Ask => all.take(levels).collect(),
+            Side::Bid => all.rev().take(levels).collect(),
+        }
+    }
+
     pub(crate) fn depth_matches(&self) -> bool {
         let mut totals = BTreeMap::new();
         for r in self.orders.values() {

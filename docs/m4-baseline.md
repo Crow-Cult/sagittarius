@@ -8,7 +8,7 @@ fixed before the first measurement (D-96).
 
 | | |
 | --- | --- |
-| Date | 2026-11-07 16:32 UTC |
+| Date | 2026-11-09 09:48 UTC |
 | Commit | `8eaaeea (with uncommitted changes)` |
 | CPU | Intel(R) Xeon(R) Processor @ 2.10GHz (2 logical cores) |
 | Memory | 7.8 GiB |
@@ -24,13 +24,13 @@ fixed before the first measurement (D-96).
 
 | Measure | Target | Result | |
 | --- | --- | --- | --- |
-| Sustained throughput (inclusion p99 ≤ 2 s, backlog drained) | ≥ 1,000 tx/s | 3,956 tx/s | **pass** |
+| Sustained throughput (inclusion p99 ≤ 2 s, backlog drained) | ≥ 1,000 tx/s | 3,958 tx/s | **pass** |
 | Highest passing step, per host core (D-109; 2 cores) | ≥ 4,000 tx/s | 4,000 tx/s step | **pass** |
 | Overload: a step past capacity, then one at half the sustained rate (D-110) | recovers | 2,000 tx/s step passed | **pass** |
-| Submission-to-receipt p99 at that rate | ≤ 2,000 ms | 222 ms | **pass** |
-| Proposal-to-finality p99, worst step within capacity | ≤ 1,000 ms | 69 ms | **pass** |
-| Timed-out views p99, one validator down | ≤ 2,000 ms | 1,253 ms | **pass** |
-| Catch-up of a restarted validator (target: 1,000 blocks) | ≤ 10 s | 7.85 s for a 1,024-block gap | **pass** |
+| Submission-to-receipt p99 at that rate | ≤ 2,000 ms | 239 ms | **pass** |
+| Proposal-to-finality p99, worst step within capacity | ≤ 1,000 ms | 80 ms | **pass** |
+| Timed-out views p99, one validator down | ≤ 2,000 ms | 1,254 ms | **pass** |
+| Catch-up of a restarted validator (target: 1,000 blocks) | ≤ 10 s | 7.99 s for a 1,117-block gap | **pass** |
 
 ## Throughput steps
 
@@ -40,13 +40,13 @@ broadcasting its proposal to finalizing that block. Milliseconds; p50 / p95 / p9
 
 | Offered tx/s | Sent | Resent | Rejected | Committed | Committed tx/s | Drained after | Inclusion p50 / p95 / p99 | Finality p50 / p95 / p99 | Step |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 500 | 10,000 | 0 | 0 | 10,000 | 495 | 0.2 s | 30 / 71 / 98 | 12 / 17 / 19 | pass |
-| 1,000 | 20,000 | 0 | 0 | 20,000 | 990 | 0.2 s | 35 / 79 / 107 | 14 / 20 / 24 | pass |
-| 2,000 | 40,000 | 0 | 0 | 40,000 | 1,978 | 0.2 s | 43 / 101 / 131 | 18 / 26 / 31 | pass |
-| 4,000 | 80,000 | 0 | 0 | 80,000 | 3,956 | 0.2 s | 89 / 184 / 222 | 37 / 59 / 69 | pass |
-| 8,000 | 160,000 | 610,717 | 37,548 | 86,679 | 1,733 | – s | 1,425 / 9,250 / 11,741 | 14 / 21 / 131 | fail |
-| 2,000 | 40,000 | 0 | 0 | 40,000 | 1,977 | 0.2 s | 59 / 127 / 174 | 24 / 36 / 42 | pass |
+| 500 | 10,000 | 0 | 0 | 10,000 | 495 | 0.2 s | 32 / 79 / 114 | 13 / 18 / 23 | pass |
+| 1,000 | 20,000 | 0 | 0 | 20,000 | 989 | 0.2 s | 38 / 84 / 118 | 15 / 22 / 26 | pass |
+| 2,000 | 40,000 | 0 | 0 | 40,000 | 1,978 | 0.2 s | 50 / 111 / 150 | 20 / 30 / 36 | pass |
+| 4,000 | 80,000 | 0 | 0 | 80,000 | 3,958 | 0.2 s | 96 / 197 / 239 | 39 / 65 / 80 | pass |
+| 8,000 | 160,000 | 154,570 | 10,725 | 129,691 | 2,592 | – s | 1,259 / 2,178 / 2,885 | 15 / 22 / 307 | fail |
+| 2,000 | 40,000 | 0 | 0 | 40,000 | 1,980 | 0.2 s | 61 / 133 / 178 | 25 / 37 / 46 | pass |
 
 ## One validator down, then restarted
 
-Without load, all four finalized 148.1 blocks/s. With one validator killed (11 s), the other three finalized 92.67 blocks/s, and 9 views timed out on them, lasting 1,001 / 1,253 / 1,253 ms (p50 / p95 / p99). Restarted, the validator resumed from its executor checkpoint at height 21,000, replayed 347 finalized blocks above it, and was serving again after 5.63 s and reached the others' tip (1,024 blocks above its own) after 7.85 s; the others finalized their next block 5.64 s after the restart.
+Without load, all four finalized 140.4 blocks/s. With one validator killed (11 s), the other three finalized 101.12 blocks/s, and 6 views timed out on them, lasting 1,002 / 1,254 / 1,254 ms (p50 / p95 / p99). Restarted, the validator resumed from its executor checkpoint at height 19,000, replayed 597 finalized blocks above it, and was serving again after 4.83 s and reached the others' tip (1,117 blocks above its own) after 7.99 s; the others finalized their next block 4.84 s after the restart.

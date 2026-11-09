@@ -239,6 +239,31 @@ The commit cursor, replay and checkpoints behave as the toy executor's
 decodes the receipt to JSON: the per-action results, order IDs, fills, fees
 and rejection reasons.
 
+## Reads (E5.5, D-131 to D-134)
+
+Reads are answered by the node's event loop from the executor's live state,
+outside consensus. Every answer carries `height` (executed), `state_root` and
+`certified` (the highest certified height), so a client can check what it read
+against a state certificate. On a key-value chain they answer 404.
+
+| Endpoint | Answer |
+| --- | --- |
+| `GET /markets` | Assets (ID, symbol, decimals) and markets (lot size, tick value, minimum, fees) |
+| `GET /book/{market}?depth=N` | `[price, lots]` levels per side, best first; default 50, at most 1,000 |
+| `GET /order/{height}/{tx}/{action}` | The resting order, or 404 `not resting` |
+| `GET /account/{id}` | Balances (available, locked), nonce, open-order count |
+| `GET /account/{id}/orders?after=H.T.A&limit=N` | Resting orders, oldest first; `next` while more remain |
+| `GET /account/{id}/trades?limit=N` | The account's newest fills, as taker or maker |
+| `GET /trades/{market}?after=CURSOR&limit=N` | Fills after the cursor in chain order, or the newest; `next` and `truncated` |
+
+Pages default to 100 items, at most 1,000. A fill's cursor is
+`height.tx_index.action_index.fill_index`, identical on every node; clients
+poll with the last `next` they received. The node keeps the newest 10,000 fills
+per market and 1,000 per account in memory, taken from receipts as blocks
+execute and during start-up replay; older history is an indexer's job
+(D-133). Self-trade cancels are not fills. The engine keeps an index of
+resting orders by owner, which is not part of the state root.
+
 ## Invariants (E5.2)
 
 `Exchange::audit` checks all of these; snapshot loading runs it too.

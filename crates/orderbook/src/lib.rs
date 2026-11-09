@@ -20,6 +20,7 @@ mod exchange;
 mod executor;
 pub mod genesis;
 pub mod receipt;
+pub mod trades;
 pub mod types;
 
 pub use action::{Action, Body, MAX_ACTIONS, Phase};
@@ -32,4 +33,5 @@ pub use genesis::{
     GenesisError,
 };
 pub use receipt::{ActionResult, End, Fill, Reason};
+pub use trades::{Cursor, PER_ACCOUNT, PER_MARKET, Page, Trade, TradeLog};
 pub use types::{AssetId, Limits, MarketId, OrderId, Side, Tif};

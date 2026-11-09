@@ -489,6 +489,36 @@ proptest! {
             prop_assert_eq!(&got, &want);
             prop_assert_eq!(engine.to_bytes(), model.to_bytes());
             prop_assert_eq!(engine.audit(), Ok(()));
+            // D-132 reads: an account's orders and balances, as the model has them.
+            for n in [1u8, 2, 3, 4, FAUCET] {
+                let who = account(n);
+                let mut want: Vec<OrderId> = model
+                    .orders
+                    .iter()
+                    .filter(|o| o.owner == who)
+                    .map(|o| o.id)
+                    .collect();
+                want.sort();
+                let got: Vec<OrderId> =
+                    engine.orders_of(&who, None, usize::MAX).iter().map(|(id, _)| *id).collect();
+                prop_assert_eq!(&got, &want);
+                if let Some(&second) = want.get(1) {
+                    let page = engine.orders_of(&who, Some(want[0]), 1);
+                    prop_assert_eq!(page.first().map(|(id, _)| *id), Some(second));
+                }
+                let balances: Vec<(AssetId, (u128, u128))> = engine
+                    .balances_of(&who)
+                    .into_iter()
+                    .map(|(a, b)| (a, (u128::from(b.available), u128::from(b.locked))))
+                    .collect();
+                let model_balances: Vec<(AssetId, (u128, u128))> = model
+                    .balances
+                    .iter()
+                    .filter(|((a, _), _)| *a == who)
+                    .map(|((_, asset), b)| (*asset, *b))
+                    .collect();
+                prop_assert_eq!(balances, model_balances);
+            }
             prop_assert_eq!(engine.accumulator(), &engine.recompute(&H));
             for r in got.iter().flatten() {
                 let bytes = r.to_canonical_bytes();

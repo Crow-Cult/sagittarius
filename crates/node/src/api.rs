@@ -6,10 +6,21 @@
 //! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "receipt"?}`, or `404 {"status": "unknown"}`; an exchange receipt also lists its `actions` (D-124) |
 //! | `GET /status` | | `200 {...}`: the node's [`Status`] |
 //! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
+//! | `GET /markets` | | `200 {"assets", "markets"}` (D-132) |
+//! | `GET /book/{market}?depth=N` | | `200 {"market", "bids", "asks"}`: `[price, lots]` levels, best first, at most 1,000 |
+//! | `GET /order/{height}/{tx}/{action}` | | `200` the resting order, or `404 {"status": "not resting"}` |
+//! | `GET /account/{id}` | | `200 {"account", "nonce", "open_orders", "balances"}` |
+//! | `GET /account/{id}/orders?after=H.T.A&limit=N` | | `200 {"orders", "next"}`: resting orders, oldest first |
+//! | `GET /account/{id}/trades?limit=N` | | `200 {"trades", ...}`: the account's newest fills (D-133) |
+//! | `GET /trades/{market}?after=CURSOR&limit=N` | | `200 {"trades", "next", "truncated"}`: fills after the cursor, or the newest (D-134) |
 //! | `GET /certificate/{height}` | | `200 {"height", "block_id", "commitment", "state_root", "signers", "bytes"}`: the state certificate (D-127), or `404` |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
+//!
+//! Every order-book read (`/markets` to `/trades`) also carries `height`,
+//! `state_root` and `certified` (D-131), and answers 404 on a key-value
+//! chain.
 //!
 //! Handlers never touch the node's state: they send a request to the
 //! runtime's event loop and wait for its answer, so the mempool keeps one
@@ -19,7 +30,7 @@
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -74,6 +85,11 @@ pub(crate) enum ApiRequest {
     Samples {
         drain: bool,
         reply: oneshot::Sender<Value>,
+    },
+    /// D-131: an order-book read; the answer's status and body.
+    Read {
+        read: crate::reads::Read,
+        reply: oneshot::Sender<(u16, Value)>,
     },
     /// D-127: the stored state certificate at a height (canonical bytes).
     Certificate {
@@ -348,6 +364,173 @@ async fn certificate(State(api): State<Api>, Path(height): Path<u64>) -> Respons
             .into_response(),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
     }
+}
+
+/// The value of `key` in a raw query string.
+fn param<'q>(query: Option<&'q str>, key: &str) -> Option<&'q str> {
+    query?
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+/// A bounded count from `key`, `default` when absent.
+fn count(
+    query: Option<&str>,
+    key: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, Box<Response>> {
+    match param(query, key) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n.min(max))
+            .ok_or_else(|| Box::new(error(StatusCode::BAD_REQUEST, &format!("bad {key}")))),
+    }
+}
+
+fn account_param(text: &str) -> Result<sagittarius_types::AccountId, Box<Response>> {
+    unhex(text)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .map(|b| sagittarius_types::AccountId::new(Digest::new(b)))
+        .ok_or_else(|| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "expected a 32-byte hex account ID",
+            ))
+        })
+}
+
+async fn read(api: &Api, read: crate::reads::Read) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Read { read, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok((code, body)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(body),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+async fn markets(State(api): State<Api>) -> Response {
+    read(&api, crate::reads::Read::Markets).await
+}
+
+async fn book(
+    State(api): State<Api>,
+    Path(market): Path<u32>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    use crate::reads::{DEFAULT_DEPTH, MAX_DEPTH};
+    match count(query.as_deref(), "depth", DEFAULT_DEPTH, MAX_DEPTH) {
+        Ok(depth) => {
+            let market = sagittarius_orderbook::MarketId(market);
+            read(&api, crate::reads::Read::Book { market, depth }).await
+        }
+        Err(e) => *e,
+    }
+}
+
+async fn order(State(api): State<Api>, Path((h, t, a)): Path<(u64, u32, u16)>) -> Response {
+    let id = sagittarius_orderbook::OrderId::new(h, t, a);
+    read(&api, crate::reads::Read::Order(id)).await
+}
+
+async fn account(State(api): State<Api>, Path(id): Path<String>) -> Response {
+    match account_param(&id) {
+        Ok(account) => read(&api, crate::reads::Read::Account(account)).await,
+        Err(e) => *e,
+    }
+}
+
+async fn account_orders(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    use crate::reads::{DEFAULT_PAGE, MAX_PAGE, parse_order_id};
+    let account = match account_param(&id) {
+        Ok(a) => a,
+        Err(e) => return *e,
+    };
+    let limit = match count(query.as_deref(), "limit", DEFAULT_PAGE, MAX_PAGE) {
+        Ok(n) => n,
+        Err(e) => return *e,
+    };
+    let after = match param(query.as_deref(), "after") {
+        None => None,
+        Some(text) => match parse_order_id(text) {
+            Some(id) => Some(id),
+            None => return error(StatusCode::BAD_REQUEST, "bad after: expected H.T.A"),
+        },
+    };
+    read(
+        &api,
+        crate::reads::Read::AccountOrders {
+            account,
+            after,
+            limit,
+        },
+    )
+    .await
+}
+
+async fn account_trades(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    use crate::reads::{DEFAULT_PAGE, MAX_PAGE};
+    let account = match account_param(&id) {
+        Ok(a) => a,
+        Err(e) => return *e,
+    };
+    match count(query.as_deref(), "limit", DEFAULT_PAGE, MAX_PAGE) {
+        Ok(limit) => read(&api, crate::reads::Read::AccountTrades { account, limit }).await,
+        Err(e) => *e,
+    }
+}
+
+async fn trades(
+    State(api): State<Api>,
+    Path(market): Path<u32>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    use crate::reads::{DEFAULT_PAGE, MAX_PAGE};
+    let limit = match count(query.as_deref(), "limit", DEFAULT_PAGE, MAX_PAGE) {
+        Ok(n) => n,
+        Err(e) => return *e,
+    };
+    let after = match param(query.as_deref(), "after") {
+        None => None,
+        Some(text) => match text.parse::<sagittarius_orderbook::Cursor>() {
+            Ok(c) => Some(c),
+            Err(()) => return error(StatusCode::BAD_REQUEST, "bad after: expected H.T.A.F"),
+        },
+    };
+    let market = sagittarius_orderbook::MarketId(market);
+    read(
+        &api,
+        crate::reads::Read::Trades {
+            market,
+            after,
+            limit,
+        },
+    )
+    .await
 }
 
 /// Most transactions accepted by one `POST /txs`.
@@ -628,6 +811,13 @@ pub(crate) async fn serve(
         .route("/status", get(self::status))
         .route("/block/{height}", get(block))
         .route("/certificate/{height}", get(certificate))
+        .route("/markets", get(markets))
+        .route("/book/{market}", get(book))
+        .route("/order/{height}/{tx}/{action}", get(order))
+        .route("/account/{id}", get(account))
+        .route("/account/{id}/orders", get(account_orders))
+        .route("/account/{id}/trades", get(account_trades))
+        .route("/trades/{market}", get(trades))
         .route("/metrics", get(metrics))
         .route("/txs", post(submit_many))
         .route("/samples", get(get_samples))

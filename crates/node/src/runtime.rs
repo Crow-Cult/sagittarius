@@ -340,6 +340,8 @@ type Exec = sagittarius_config::AppExecutor<Blake3Hasher, CachedVerifier>;
 struct CommitIndex {
     txs: BTreeMap<TxId, (u64, Vec<u8>)>,
     order: VecDeque<TxId>,
+    /// D-133: recent fills, from exchange receipts.
+    trades: sagittarius_orderbook::TradeLog,
 }
 
 impl CommitIndex {
@@ -353,12 +355,36 @@ impl CommitIndex {
     ) -> (BTreeSet<sagittarius_types::AccountId>, Vec<TxId>) {
         let mut senders = BTreeSet::new();
         let mut ids = Vec::new();
-        for (entry, receipt) in block.payload().transactions().iter().zip(&result.receipts) {
+        let exchange = matches!(
+            genesis.application(),
+            sagittarius_config::Application::Exchange(_)
+        );
+        for (index, (entry, receipt)) in block
+            .payload()
+            .transactions()
+            .iter()
+            .zip(&result.receipts)
+            .enumerate()
+        {
             let Ok(tx) = Transaction::decode_entry(entry, genesis.limits()) else {
                 continue;
             };
             let id = tx.id(&Blake3Hasher, genesis.context());
-            senders.insert(account_id(&Blake3Hasher, &tx.sender));
+            let sender = account_id(&Blake3Hasher, &tx.sender);
+            senders.insert(sender);
+            if exchange
+                && let Ok(sagittarius_orderbook::ExchangeReceipt::Applied(results)) =
+                    sagittarius_orderbook::ExchangeReceipt::from_bytes(receipt)
+                && let Ok(body) = sagittarius_orderbook::Body::decode(&tx.body)
+            {
+                self.trades.record(
+                    block.height().get(),
+                    u32::try_from(index).unwrap_or(u32::MAX),
+                    sender,
+                    &body.actions,
+                    &results,
+                );
+            }
             ids.push(id);
             if self
                 .txs
@@ -889,6 +915,16 @@ impl Runtime<'_> {
             }
             ApiRequest::Block { height, reply } => {
                 let _ = reply.send(self.store.finalized_at(Height::new(height)).ok().flatten());
+            }
+            ApiRequest::Read { read, reply } => {
+                let view = crate::reads::View {
+                    exchange: self.executor.exchange(),
+                    trades: &self.committed.trades,
+                    height: self.executor.applied_height().get(),
+                    state_root: self.executor.last_result().map(|r| r.state_root),
+                    certified: self.status.certified,
+                };
+                let _ = reply.send(crate::reads::answer(&view, &read));
             }
             ApiRequest::Certificate { height, reply } => {
                 let _ = reply.send(self.store.state_cert(Height::new(height)).ok().flatten());

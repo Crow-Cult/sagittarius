@@ -5,7 +5,7 @@
 //! changed item, so an account touched a hundred times in a block costs two
 //! element hashes, not two hundred.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sagittarius_execution::LtHash16;
 use sagittarius_types::{AccountId, Decode, DecodeError, DecodeLimits, Encode, Hasher, Reader};
@@ -77,6 +77,9 @@ pub struct Exchange {
     books: BTreeMap<MarketId, [Ladder; 2]>,
     index: BTreeMap<OrderId, OrderRef>,
     open: BTreeMap<AccountId, u32>,
+    /// Resting orders by owner (D-132): a read index, not part of the state
+    /// root.
+    by_owner: BTreeSet<(AccountId, OrderId)>,
     acc: LtHash16,
     /// Items changed since the last commit, with the element each had then.
     dirty: BTreeMap<Key, Option<Vec<u8>>>,
@@ -97,6 +100,7 @@ impl Exchange {
             books,
             index: BTreeMap::new(),
             open: BTreeMap::new(),
+            by_owner: BTreeSet::new(),
             acc: LtHash16::default(),
             dirty: BTreeMap::new(),
         }
@@ -181,6 +185,42 @@ impl Exchange {
             .get(&market)
             .map(|b| b[side.index()].depth(side))
             .unwrap_or_default()
+    }
+
+    /// At most `levels` `(price, lots)` levels of one side, best first.
+    pub fn depth_top(&self, market: MarketId, side: Side, levels: usize) -> Vec<(u64, u64)> {
+        self.books
+            .get(&market)
+            .map(|b| b[side.index()].depth_top(side, levels))
+            .unwrap_or_default()
+    }
+
+    /// An account's balances, by asset, without zero entries.
+    pub fn balances_of(&self, account: &AccountId) -> Vec<(AssetId, Balance)> {
+        self.balances
+            .range((*account, AssetId(0))..=(*account, AssetId(u32::MAX)))
+            .map(|(&(_, asset), b)| (asset, *b))
+            .collect()
+    }
+
+    /// At most `limit` of an account's resting orders with IDs above
+    /// `after`, oldest first (D-132).
+    pub fn orders_of(
+        &self,
+        account: &AccountId,
+        after: Option<OrderId>,
+        limit: usize,
+    ) -> Vec<(OrderId, OrderView)> {
+        let start = after.map_or(
+            std::ops::Bound::Included((*account, OrderId::new(0, 0, 0))),
+            |a| std::ops::Bound::Excluded((*account, a)),
+        );
+        let end = std::ops::Bound::Included((*account, OrderId::new(u64::MAX, u32::MAX, u16::MAX)));
+        self.by_owner
+            .range((start, end))
+            .take(limit)
+            .filter_map(|&(_, id)| self.order(id).map(|o| (id, o)))
+            .collect()
     }
 
     /// Resting orders of one side, best first.
@@ -459,7 +499,7 @@ impl Exchange {
                 .reduce(maker_side, maker.price, maker_id, lots);
         if left == 0 {
             self.index.remove(&maker_id);
-            self.close(maker.owner);
+            self.close(maker.owner, maker_id);
         }
 
         let (taker_fee, maker_fee) = match side {
@@ -528,6 +568,7 @@ impl Exchange {
             },
         );
         *self.open.entry(owner).or_insert(0) += 1;
+        self.by_owner.insert((owner, id));
     }
 
     /// Removes a resting order and releases its lock.
@@ -542,7 +583,7 @@ impl Exchange {
             .remove(r.side, r.price, id)
             .expect("the index matches the book");
         self.index.remove(&id);
-        self.close(resting.owner);
+        self.close(resting.owner, id);
         let m = *self
             .config
             .market(r.market)
@@ -566,7 +607,8 @@ impl Exchange {
         }
     }
 
-    fn close(&mut self, owner: AccountId) {
+    fn close(&mut self, owner: AccountId, id: OrderId) {
+        self.by_owner.remove(&(owner, id));
         let count = self
             .open
             .get_mut(&owner)
@@ -904,6 +946,14 @@ impl Exchange {
         }
         if open != self.open {
             return Err("open counts disagree with resting orders");
+        }
+        if self.by_owner.len() != self.index.len()
+            || self
+                .by_owner
+                .iter()
+                .any(|(owner, id)| self.order(*id).is_none_or(|o| o.owner != *owner))
+        {
+            return Err("the owner index disagrees with resting orders");
         }
         Ok(())
     }

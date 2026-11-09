@@ -625,6 +625,20 @@ p99 1.25 s with one validator down, and catch-up of 1,024 blocks in 7.85 s (that
 gap is below the 1,000-block checkpoint sync threshold's next checkpoint, so it
 was range sync).
 
+### Reads (E5.5)
+
+| Property | Tests |
+| --- | --- |
+| An account's resting orders (paged) and balances match the naive model after every random block; the owner index is part of `Exchange::audit` | `orderbook/tests/model::engine_and_naive_model_agree` |
+| Fills are recorded by market and account with chain-position cursors, self-trade cancels skipped, history bounded, a stale cursor flagged | `orderbook` unit tests `trades::tests` |
+| Markets, book depth, an account's balances, nonce, orders (with paging) and fills, an order by ID, and trades polled by cursor, from a node that took no part; every node returns the same fills; a restart rebuilds them; bad parameters are 400; unknown markets and filled orders 404 | `node/tests/reads::reads_show_the_book_accounts_and_trades` |
+| A key-value chain answers 404 to order-book reads | `node/tests/reads::a_key_value_chain_has_no_order_book` |
+
+Recording fills costs a second decode of each transaction and receipt after a
+block executes; the baseline still meets every target (3,958 tx/s, inclusion
+p99 239 ms, finality p99 80 ms, catch-up of 1,117 blocks in 7.99 s), and the
+engine alone runs about 430,000 actions per second with the owner index.
+
 ## Simulator contract
 
 ```text
