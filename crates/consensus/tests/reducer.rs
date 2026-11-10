@@ -421,6 +421,84 @@ fn conflicting_certificates_halt_the_node_but_sync_is_still_answered() {
     assert_eq!(response.blocks, vec![chain[0].to_block()]);
 }
 
+/// H1 holds across a restart (verification review, 2026-11-10): a node
+/// restarted from a journal that holds a halt says so at start, arms no
+/// timer, and neither proposes, votes, nor times out in any later view,
+/// though it leads some of them; it still answers sync. A leader halted
+/// before the restart proposes nothing either. The near miss: the same
+/// node, not halted, does propose in those views.
+#[test]
+fn a_halt_survives_a_restart_and_a_halted_leader_never_proposes() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let chain = net.chain(8);
+    let me = net.leader_index(Round::new(4));
+    let proposes = |effects: &[Effect]| {
+        effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::RequestBatch { .. } | Effect::Broadcast(ConsensusMsg::Proposal(_))
+            ) || matches!(e, Effect::SignAuthorized(d) if matches!(d.authorization(), Authorization::Proposal(_)))
+        })
+    };
+    let arms = |effects: &[Effect]| effects.iter().any(|e| matches!(e, Effect::ArmTimer { .. }));
+    let halt = |solo: &mut Solo<'_>| {
+        for byte in [1, 2] {
+            solo.deliver(ConsensusMsg::SyncResponse(SyncResponse {
+                request_id: RequestId::new(900),
+                blocks: Vec::new(),
+                tip_qc: Some(net.full_qc(Round::new(50), BlockId::new(Digest::new([byte; 32])))),
+            }));
+        }
+        assert!(solo.state.halt().is_some());
+    };
+
+    // Near miss: not halted, this node proposes in a view it leads.
+    let mut control = Solo::new(&net, &validator, &leaders, me);
+    assert!(
+        chain.iter().any(|block| proposes(&control.propose(block))),
+        "the control run proposes"
+    );
+
+    // Halted before any of these views: no proposal, vote, or timer.
+    let mut solo = Solo::new(&net, &validator, &leaders, me);
+    halt(&mut solo);
+    for block in &chain {
+        let effects = solo.propose(block);
+        assert!(!proposes(&effects) && votes(&effects).is_empty() && !arms(&effects));
+    }
+
+    // Restarted from the journal: still halted.
+    let effects = solo.restart();
+    assert!(
+        matches!(effects.first(), Some(Effect::Halted(_))),
+        "{effects:?}"
+    );
+    assert!(!arms(&effects));
+    assert!(solo.state.halt().is_some());
+    let view = solo.state.current_view();
+    for block in &chain {
+        let effects = solo.propose(block);
+        assert!(!proposes(&effects) && votes(&effects).is_empty() && !arms(&effects));
+    }
+    assert_eq!(solo.state.current_view(), view, "no view change");
+    let effects = solo.deliver(ConsensusMsg::SyncRequest(SyncRequest {
+        request_id: RequestId::new(5),
+        kind: SyncKind::Ancestors {
+            block_id: chain[0].id(),
+            max: 4,
+        },
+    }));
+    assert!(
+        matches!(
+            effects.first(),
+            Some(Effect::Send { msg: ConsensusMsg::SyncResponse(r), .. }) if r.blocks == vec![chain[0].to_block()]
+        ),
+        "{effects:?}"
+    );
+}
+
 #[test]
 fn sync_requests_are_answered_from_the_tree() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);

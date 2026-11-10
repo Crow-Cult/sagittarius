@@ -130,7 +130,17 @@ fn halt_and_its_evidence_survive_restart() {
     let net = net();
     let blocks = Blocks::new(&net, 2);
     let certs = net.cert_verifier();
-    let mut node = Node::new(&net, 0);
+    // The leader of round 3, so the halt must also stop its proposal.
+    let leader = net.leader_index(r(3));
+    let proposal = blocks.child(2, 3, 1);
+    assert!(
+        Node::new(&net, leader)
+            .rules
+            .authorize_proposal(&proposal)
+            .is_ok(),
+        "near miss: without a halt the leader may propose"
+    );
+    let mut node = Node::new(&net, leader);
     node.vote(blocks.at(1)).unwrap();
     let x = blocks.child(1, 2, 1);
     let y = blocks.child(1, 2, 2);
@@ -141,6 +151,10 @@ fn halt_and_its_evidence_survive_restart() {
     .unwrap();
     let halt = node.rules.halt(evidence.clone()).unwrap();
     node.persist(&halt).unwrap();
+    assert_eq!(
+        node.rules.authorize_proposal(&proposal),
+        Err(Refusal::Halted)
+    );
 
     for _ in 0..2 {
         let resume = node.crash();
@@ -151,6 +165,10 @@ fn halt_and_its_evidence_survive_restart() {
             Err(Refusal::Halted)
         );
         assert_eq!(node.rules.authorize_timeout(r(2)), Err(Refusal::Halted));
+        assert_eq!(
+            node.rules.authorize_proposal(&proposal),
+            Err(Refusal::Halted)
+        );
     }
 }
 

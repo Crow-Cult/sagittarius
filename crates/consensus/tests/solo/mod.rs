@@ -7,7 +7,7 @@
 use sagittarius_consensus::{ConsensusState, Effect, Engine, Input, TreeLimits};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
 use sagittarius_pacemaker::TimerKind;
-use sagittarius_safety::{Authorization, SafetyConfig, SafetyRules};
+use sagittarius_safety::{Authorization, SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::MemoryJournal;
 use sagittarius_types::{
@@ -57,6 +57,31 @@ impl<'a> Solo<'a> {
         };
         solo.input(Input::Start);
         solo
+    }
+
+    /// Crashes and restarts from the durable journal at genesis (no finalized
+    /// blocks are kept), returning the effects of `Start`.
+    pub fn restart(&mut self) -> Vec<Effect> {
+        self.journal = self.journal.restart();
+        let records: Vec<_> = self
+            .journal
+            .recover()
+            .unwrap()
+            .into_iter()
+            .map(|(sequence, bytes)| (sequence, SafetyRecord::from_bytes(&bytes).unwrap()))
+            .collect();
+        let config =
+            SafetyConfig::new(*self.net.context(), self.net.set(), self.net.id(self.me)).unwrap();
+        let recovered = SafetyRules::recover(config, &self.net.cert_verifier(), &records).unwrap();
+        self.state = ConsensusState::new(
+            recovered,
+            self.net.genesis().genesis_id(),
+            self.net.genesis_parent(),
+            *self.net.genesis().timing(),
+            TreeLimits::for_protocol(self.net.genesis().limits()),
+        )
+        .unwrap();
+        self.input(Input::Start)
     }
 
     pub fn input(&mut self, input: Input) -> Vec<Effect> {

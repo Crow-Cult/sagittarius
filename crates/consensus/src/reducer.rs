@@ -117,6 +117,7 @@ pub enum Effect {
         blocks: Vec<ValidatedBlock>,
     },
     /// H1: the node stopped voting, proposing, and timing out. For operators.
+    /// Emitted again at `Start` when the recovered safety state holds a halt.
     Halted(HaltEvidence),
 }
 
@@ -251,6 +252,9 @@ impl ConsensusState {
     ) -> Result<Self, TimingError> {
         let Recovered { rules, resume } = recovered;
         let self_id = rules.config().self_id();
+        // H1 survives a restart: a durable halt keeps the node halted until
+        // an operator acts (D-23).
+        let halt = rules.durable().halt().cloned();
         let mut intents = BTreeMap::new();
         if let Some(durable) = &resume {
             let purpose = match durable.authorization() {
@@ -280,7 +284,7 @@ impl ConsensusState {
             next_commit: CommitId::new(1),
             next_request: RequestId::new(1),
             applied: None,
-            halt: None,
+            halt,
             started: false,
             lock_refusals: Vec::new(),
             relays: BTreeMap::new(),
@@ -471,6 +475,15 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         if let VerifiedParent::Quorum(qc) = st.safety.durable().locked_qc().clone() {
             let events = st.tree.observe_qc(&qc);
             self.tree_events(st, events, out);
+        }
+        // Restarted halted (H1): say so again, and leave the pacemaker
+        // stopped, so no timer, view change, proposal, vote or timeout
+        // follows. Committed history and sync answers continue.
+        if let Some(evidence) = &st.halt {
+            out.push(Effect::Halted(evidence.clone()));
+            let actions = st.pacemaker.halt();
+            self.pacemaker_actions(st, actions, out);
+            return;
         }
         let high_qc = st.tree.high_qc().clone();
         let leaders = self.view_leaders(&st.tree);
