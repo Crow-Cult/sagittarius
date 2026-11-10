@@ -80,6 +80,10 @@ mod tests {
     use sagittarius_types::{EpochNumber, ValidatorEntry, ValidatorIdScheme, VotingPower};
 
     fn validator_set(powers: &[u64]) -> ValidatorSet {
+        validator_set_in(EpochNumber::ZERO, powers)
+    }
+
+    fn validator_set_in(epoch: EpochNumber, powers: &[u64]) -> ValidatorSet {
         let mut entries: Vec<_> = powers
             .iter()
             .zip(1u8..)
@@ -93,7 +97,7 @@ mod tests {
             })
             .collect();
         entries.sort_by_key(|e| e.id);
-        ValidatorSet::try_new(EpochNumber::ZERO, entries, &Blake3IdScheme).unwrap()
+        ValidatorSet::try_new(epoch, entries, &Blake3IdScheme).unwrap()
     }
 
     #[test]
@@ -166,6 +170,29 @@ mod tests {
         };
         assert_eq!(schedule(&hash), schedule(&hash));
         assert_ne!(schedule(&hash), schedule(&Digest::new([0; 32])));
+    }
+
+    /// The epoch is part of the sampled digest: the same validators, at the
+    /// same views, are scheduled differently in another epoch (M6), for the
+    /// D-13 leader and for the sample among a subset.
+    #[test]
+    fn schedule_depends_on_the_epoch() {
+        let zero = validator_set(&[1, 2, 3, 4]);
+        let one = validator_set_in(EpochNumber::new(1), &[1, 2, 3, 4]);
+        let hash = validator_set_hash(&zero);
+        let schedule = |set: &ValidatorSet| -> Vec<_> {
+            (0..64)
+                .map(|v| leader(set, &hash, Round::new(v)).id())
+                .collect()
+        };
+        assert_ne!(schedule(&zero), schedule(&one));
+        let some = [true, true, false, true];
+        let among = |set: &ValidatorSet| -> Vec<_> {
+            (0..64)
+                .map(|v| leader_among(set, &hash, Round::new(v), &some).map(Validator::id))
+                .collect()
+        };
+        assert_ne!(among(&zero), among(&one));
     }
 
     #[test]

@@ -185,6 +185,146 @@ impl ProposerRule for FixedLeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sagittarius_testkit::TestNetwork;
+
+    /// The genesis D-13 schedule, as the runtime supplies it.
+    struct Schedule<'a>(&'a TestNetwork);
+
+    impl LeaderSchedule for Schedule<'_> {
+        fn leader(&self, view: Round) -> ValidatorId {
+            self.0.id(self.0.leader_index(view))
+        }
+
+        fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+            self.0
+                .genesis()
+                .leader_among(view, eligible)
+                .map(sagittarius_types::Validator::id)
+        }
+    }
+
+    /// D-104, branch by branch (verification review, 2026-11-10), after a
+    /// block at height 30 (active: signed a certificate at height 20 or
+    /// above).
+    #[test]
+    fn on_track_leaders_follow_the_d104_rule_in_every_branch() {
+        let net = TestNetwork::new(&[1, 2, 3, 4]);
+        let schedule = Schedule(&net);
+        let set = net.set();
+        let index = |id: ValidatorId| set.index_of(&id).unwrap();
+        let meta = |proposer: usize, seen: Vec<u64>| ChainMeta {
+            height: Height::new(30),
+            proposer: Some(net.id(proposer)),
+            activity: Activity(seen),
+        };
+        let (mut kept, mut moved, mut fallback) = (0, 0, 0);
+        for v in 1..300 {
+            let view = Round::new(v);
+            let d13 = index(schedule.leader(view));
+            let parent = (d13 + 1 + usize::try_from(v).unwrap() % 3) % 4;
+            assert_ne!(parent, d13);
+
+            // An active D-13 leader keeps its view, even as the parent's proposer.
+            for proposer in [parent, d13] {
+                let leader = on_track_leader(&schedule, set, view, &meta(proposer, vec![25; 4]));
+                assert_eq!(index(leader), d13);
+                kept += 1;
+            }
+
+            // An inactive one hands it to the D-13 sample among the active
+            // validators other than the parent's proposer.
+            let mut seen = vec![25; 4];
+            seen[d13] = 0;
+            let leader = index(on_track_leader(
+                &schedule,
+                set,
+                view,
+                &meta(parent, seen.clone()),
+            ));
+            let mut candidates = vec![true; 4];
+            candidates[d13] = false;
+            candidates[parent] = false;
+            assert_eq!(
+                Some(net.id(leader)),
+                schedule.leader_among(view, &candidates)
+            );
+            assert!(leader != d13 && leader != parent);
+            moved += 1;
+
+            // If the parent's proposer is the only active validator, it leads.
+            let mut alone = vec![0; 4];
+            alone[parent] = 25;
+            let leader = on_track_leader(&schedule, set, view, &meta(parent, alone));
+            assert_eq!(index(leader), parent);
+            fallback += 1;
+
+            // With no one active (unreachable after a valid QC), the D-13 leader.
+            let leader = on_track_leader(&schedule, set, view, &meta(parent, vec![0; 4]));
+            assert_eq!(index(leader), d13);
+        }
+        assert!(kept > 0 && moved > 0 && fallback > 0);
+    }
+
+    #[test]
+    fn a_backup_is_never_the_d13_leader_unless_it_is_alone() {
+        let net = TestNetwork::new(&[1, 2, 3, 4]);
+        let schedule = Schedule(&net);
+        for v in 1..300 {
+            let view = Round::new(v);
+            assert_ne!(
+                backup_leader(&schedule, net.set(), view),
+                schedule.leader(view)
+            );
+        }
+        let solo = TestNetwork::new(&[5]);
+        let schedule = Schedule(&solo);
+        assert_eq!(
+            backup_leader(&schedule, solo.set(), Round::new(3)),
+            solo.id(0)
+        );
+    }
+
+    #[test]
+    fn activity_records_each_certificate_signer_at_its_height_and_never_falls() {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let certs = net.cert_verifier();
+        let chain = net.chain(4);
+        let qc = |height: usize, signers: &[usize]| {
+            VerifiedParent::Quorum(
+                certs
+                    .verify_qc(&net.qc(
+                        chain[height - 1].round(),
+                        chain[height - 1].id(),
+                        signers.iter().copied(),
+                    ))
+                    .unwrap(),
+            )
+        };
+        let a = Activity::default().extend(&qc(3, &[0, 1, 2]), Height::new(3));
+        assert_eq!(
+            (0..4).map(|i| a.seen(i)).collect::<Vec<_>>(),
+            vec![3, 3, 3, 0]
+        );
+        // An older certificate does not lower what a newer one recorded.
+        let b = a.extend(&qc(2, &[0, 1, 3]), Height::new(2));
+        assert_eq!(
+            (0..4).map(|i| b.seen(i)).collect::<Vec<_>>(),
+            vec![3, 3, 3, 2]
+        );
+        // The genesis certificate records no one.
+        assert_eq!(
+            Activity::default().extend(
+                &VerifiedParent::Genesis {
+                    genesis_id: net.genesis().genesis_id()
+                },
+                Height::ZERO
+            ),
+            Activity::default()
+        );
+        // Over a chain of full certificates, everyone signed the last justify.
+        let rebuilt = Activity::from_chain(&chain);
+        assert!((0..4).all(|i| rebuilt.seen(i) == 3));
+    }
 
     #[test]
     fn activity_window_and_risk() {
