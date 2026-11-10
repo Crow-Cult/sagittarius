@@ -550,6 +550,46 @@ fn a_valid_new_view_ends_the_leader_wait_and_invalid_ones_are_ignored() {
     assert_eq!(solo.state.tree().high_qc().view(), Round::new(2));
 }
 
+/// Duplicate finality across a restart (verification review, 2026-11-10): a
+/// node restarted at its finalized tip B2 sees `QC_3`, whose C1 tip is B2
+/// itself, and must not persist that again (an empty batch); B5's
+/// certificate then commits exactly B3. The only direct test of C1's
+/// "already final" guard (removing it otherwise fails just the cluster
+/// crash sweep).
+#[test]
+fn a_node_restarted_at_its_finalized_tip_does_not_finalize_it_again() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let chain = net.chain(5);
+    let mut solo = Solo::new(&net, &validator, &leaders, follower(&net));
+    for block in &chain[..4] {
+        solo.propose(block);
+    }
+    assert_eq!(solo.finalized(), vec![chain[0].id(), chain[1].id()]);
+    solo.persist_finality();
+    let batches = |effects: &[Effect]| -> Vec<Vec<BlockId>> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::PersistFinality { record, .. } => {
+                    Some(record.blocks.iter().map(ValidatedBlock::id).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let effects = solo.restart_at(chain[1].as_parent());
+    assert!(batches(&effects).is_empty());
+    for block in &chain[2..4] {
+        // B4 carries QC_3: C1 on B3 names B2, already final.
+        assert_eq!(batches(&solo.propose(block)), Vec::<Vec<BlockId>>::new());
+    }
+    let effects = solo.propose(&chain[4]);
+    assert_eq!(batches(&effects), vec![vec![chain[2].id()]]);
+}
+
 #[test]
 fn sync_requests_are_answered_from_the_tree() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);

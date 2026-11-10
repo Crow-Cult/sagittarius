@@ -62,6 +62,13 @@ impl<'a> Solo<'a> {
     /// Crashes and restarts from the durable journal at genesis (no finalized
     /// blocks are kept), returning the effects of `Start`.
     pub fn restart(&mut self) -> Vec<Effect> {
+        self.restart_at(self.net.genesis_parent())
+    }
+
+    /// Crashes and restarts from the durable journal, rooted at the finalized
+    /// block `committed` as a node's store would root it; blocks above it are
+    /// not kept. Returns the effects of `Start`.
+    pub fn restart_at(&mut self, committed: sagittarius_types::ParentRef) -> Vec<Effect> {
         self.journal = self.journal.restart();
         let records: Vec<_> = self
             .journal
@@ -76,7 +83,7 @@ impl<'a> Solo<'a> {
         self.state = ConsensusState::new(
             recovered,
             self.net.genesis().genesis_id(),
-            self.net.genesis_parent(),
+            committed,
             *self.net.genesis().timing(),
             TreeLimits::for_protocol(self.net.genesis().limits()),
         )
