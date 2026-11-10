@@ -5,7 +5,7 @@ mod harness;
 mod solo;
 
 use harness::{Cluster, Leaders, NetConfig, Stage};
-use sagittarius_consensus::{Effect, Input, WINDOW};
+use sagittarius_consensus::{Effect, Input, VOTE_WINDOW, WINDOW};
 use sagittarius_safety::Authorization;
 use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
@@ -588,6 +588,36 @@ fn a_node_restarted_at_its_finalized_tip_does_not_finalize_it_again() {
     }
     let effects = solo.propose(&chain[4]);
     assert_eq!(batches(&effects), vec![vec![chain[2].id()]]);
+}
+
+/// Bounded vote buffer (verification review, 2026-11-10): votes are kept only
+/// for views up to `VOTE_WINDOW` above the current one, so a flood of votes
+/// for far-future views cannot grow a node's memory. Near miss: votes inside
+/// the window are kept, once per validator and view.
+#[test]
+fn votes_beyond_the_window_are_not_kept() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let mut solo = Solo::new(&net, &validator, &leaders, follower(&net));
+    let current = solo.state.current_view().get();
+    let beyond = current + VOTE_WINDOW + 1;
+    let flood = |solo: &mut Solo<'_>, views: std::ops::Range<u64>| {
+        for view in views {
+            let block = BlockId::new(Digest::new([u8::try_from(view % 251).unwrap(); 32]));
+            for i in 0..4 {
+                solo.deliver(ConsensusMsg::Vote(net.vote(i, Round::new(view), block)));
+            }
+        }
+    };
+    flood(&mut solo, beyond..2_000);
+    assert_eq!(solo.state.buffered_votes(), 0, "nothing beyond the window");
+    flood(&mut solo, current..beyond);
+    let kept = solo.state.buffered_votes();
+    assert_eq!(kept, 4 * usize::try_from(beyond - current).unwrap());
+    flood(&mut solo, current..beyond);
+    assert_eq!(solo.state.buffered_votes(), kept, "duplicates add nothing");
+    assert_eq!(solo.state.current_view().get(), current);
 }
 
 #[test]

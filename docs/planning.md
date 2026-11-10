@@ -111,6 +111,9 @@ In order, the work that unblocks the most:
       binary from before E5.6.
     - Mempool: once, after view changes, a sender's later nonces were proposed while the earlier
       run was still in flight in an abandoned proposal, and executed with a gapped receipt.
+      Root cause (verification review, 2026-11-10): reaping skips a run that is in flight and
+      takes the nonces after it, whether or not the block being built descends from the
+      proposal that holds that run.
 27. M5 exit gate review: replay equivalence, conservation, deterministic matching.
 28. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
     model of the handoff, and block timestamps (D-138) in the same header change. Required
@@ -771,4 +774,4 @@ Each item needs its own decision and verification evidence before work starts.
 | Aggregate or threshold signatures | M4 | New proof tag (D-25); QC size and verification cost. |
 | Separate data availability (DAG or digests) | M4 | New protocol version (D-18). |
 | Single-entry state proofs | E5.4 | Commitment version 2, a sparse Merkle tree (D-136), built with a proof or light-client API. |
-| Staking, slashing, token economics | M6 | Out of MVP scope (architecture). |
+| Staking, slashing, token economics | M6 | Out of MVP scope (architecture). Required case from the verification review (2026-11-10): evidence that one validator signed two conflicting votes or proposals in one slot keeps both signed statements, verifies both signatures against that epoch's set, refuses identical statements and different slots, and is persisted before it is acted on. |

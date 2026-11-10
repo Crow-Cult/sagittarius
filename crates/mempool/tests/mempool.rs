@@ -347,3 +347,92 @@ proptest! {
         }
     }
 }
+
+/// The pool's byte limit at its exact boundary (verification review,
+/// 2026-11-10): a transaction that fills it exactly is admitted, one more is
+/// refused, and a ready newcomer larger than what eviction could free is
+/// refused without evicting anything.
+#[test]
+fn the_byte_limit_holds_at_its_exact_boundary() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let size = tx(&net, 100, 0, &[0; 50]).len();
+    let mut p = pool(
+        &net,
+        MempoolLimits {
+            max_bytes: 2 * size,
+            ..MempoolLimits::DEFAULT
+        },
+    );
+    p.admit(&tx(&net, 100, 0, &[0; 50]), &zero).unwrap();
+    // Waiting behind a gap, so it may later be evicted.
+    p.admit(&tx(&net, 101, 1, &[0; 50]), &zero).unwrap();
+    assert_eq!(p.bytes(), 2 * size, "exactly full");
+    assert_eq!(
+        p.admit(&tx(&net, 102, 1, &[0; 50]), &zero),
+        Err(Rejection::PoolFull),
+        "a waiting newcomer does not evict"
+    );
+    // Evicting 101's waiting transaction frees `size` bytes: a ready
+    // newcomer one byte larger than that cannot fit, and evicts nothing.
+    assert_eq!(
+        p.admit(&tx(&net, 103, 0, &[0; 51]), &zero),
+        Err(Rejection::PoolFull)
+    );
+    assert_eq!((p.len(), p.bytes(), p.stats().evicted), (2, 2 * size, 0));
+    // One that fits exactly evicts the waiting transaction and fills the pool.
+    p.admit(&tx(&net, 103, 0, &[0; 50]), &zero).unwrap();
+    assert_eq!((p.len(), p.bytes(), p.stats().evicted), (2, 2 * size, 1));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A deterministic local policy (verification review, 2026-11-10): the
+    /// same operations, applied to two fresh pools, give the same answers,
+    /// the same reaped bytes in the same order, and the same contents.
+    #[test]
+    fn the_same_operations_give_the_same_pool(ops in proptest::collection::vec(op(), 1..120)) {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let limits = MempoolLimits {
+            max_txs: 20,
+            max_bytes: 4000,
+            per_sender: 6,
+            nonce_window: 8,
+            in_flight_views: 3,
+        };
+        let mut pools = [pool(&net, limits), pool(&net, limits)];
+        let mut committed: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut view = 1u64;
+        for op in ops {
+            let answers: Vec<String> = pools
+                .iter_mut()
+                .map(|p| match &op {
+                    Op::Admit { seed, nonce, body } => {
+                        let c = *committed.get(seed).unwrap_or(&0);
+                        let bytes = tx(&net, *seed, *nonce, &vec![*body; usize::from(*body) % 64]);
+                        format!("{:?}", p.admit(&bytes, &move |_: &AccountId| c))
+                    }
+                    Op::Reap { max, bytes } => {
+                        let out = p.reap(*max, *bytes, Round::new(view));
+                        format!("{out:?}")
+                    }
+                    Op::Commit { seed } => {
+                        p.committed([(account(*seed), committed.get(seed).unwrap_or(&0) + 2)]);
+                        String::new()
+                    }
+                    Op::Tick => String::new(),
+                })
+                .collect();
+            prop_assert_eq!(&answers[0], &answers[1]);
+            match op {
+                Op::Commit { seed } => *committed.entry(seed).or_insert(0) += 2,
+                Op::Tick => view += 1,
+                _ => {}
+            }
+            prop_assert_eq!(
+                (pools[0].len(), pools[0].bytes(), pools[0].senders(), pools[0].stats()),
+                (pools[1].len(), pools[1].bytes(), pools[1].senders(), pools[1].stats())
+            );
+        }
+    }
+}
