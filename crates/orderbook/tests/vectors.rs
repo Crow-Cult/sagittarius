@@ -216,3 +216,80 @@ fn orderbook_vectors_match_the_independent_generator() {
         assert_eq!(hex(value), *want, "vector {name}");
     }
 }
+
+/// One encoding per value for the order-book wire types (the matrix's
+/// "alternate encodings" and "trailing bytes"): every single-byte change to a
+/// golden body, receipt, exchange genesis or genesis configuration either
+/// fails to decode or re-encodes to exactly the changed bytes, and an
+/// appended byte is refused.
+#[test]
+fn every_golden_encoding_is_the_only_encoding_of_its_value() {
+    use sagittarius_config::GenesisConfig;
+    use sagittarius_types::{DecodeLimits, decode_exact};
+
+    let limits = DecodeLimits::new(1 << 20, 1 << 16);
+    let mut checked = 0;
+    let mut decoded = 0;
+    for line in VECTORS
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let (name, value) = line.split_once(' ').expect("`name hex` line");
+        let bytes: Vec<u8> = (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+            .collect();
+        let decode = |b: &[u8]| -> Option<Vec<u8>> {
+            match name {
+                "ob_body" | "ob_scenario_body_a" | "ob_scenario_body_b" => {
+                    Body::decode(b).ok().map(|v| v.to_canonical_bytes())
+                }
+                "ob_receipt_applied" => ExchangeReceipt::from_bytes(b)
+                    .ok()
+                    .map(|v| v.to_canonical_bytes()),
+                "ob_exchange_genesis" => decode_exact::<ExchangeGenesis>(b, limits)
+                    .ok()
+                    .map(|v| v.to_canonical_bytes()),
+                "ob_genesis_config_v1" => GenesisConfig::from_bytes(b).ok().map(|v| v.to_bytes()),
+                _ => None,
+            }
+        };
+        if decode(&bytes).is_none() {
+            continue;
+        }
+        assert_eq!(
+            decode(&bytes).as_deref(),
+            Some(bytes.as_slice()),
+            "{name} round-trips"
+        );
+        for i in 0..bytes.len() {
+            for value in [
+                bytes[i] ^ 1,
+                bytes[i] ^ 0x80,
+                0,
+                0xff,
+                bytes[i].wrapping_add(1),
+            ] {
+                if value == bytes[i] {
+                    continue;
+                }
+                let mut changed = bytes.clone();
+                changed[i] = value;
+                if let Some(again) = decode(&changed) {
+                    decoded += 1;
+                    assert_eq!(again, changed, "{name}: byte {i} set to {value:#04x}");
+                }
+            }
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(decode(&longer).is_none(), "{name} accepts a trailing byte");
+        checked += 1;
+    }
+    // Three bodies, a receipt, the exchange genesis, the genesis configuration.
+    assert_eq!(checked, 6);
+    assert!(
+        decoded > 1_000,
+        "the changes reach decodable inputs: {decoded}"
+    );
+}

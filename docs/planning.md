@@ -113,7 +113,12 @@ In order, the work that unblocks the most:
       run was still in flight in an abandoned proposal, and executed with a gapped receipt.
 27. M5 exit gate review: replay equivalence, conservation, deterministic matching.
 28. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
-    model of the handoff, and block timestamps (D-138) in the same header change.
+    model of the handoff, and block timestamps (D-138) in the same header change. Required
+    cases carried in from the verification review (2026-11-10), which M6 cannot close without:
+    - [ ] Cross-epoch replay under each epoch's own set: a vote, timeout, proposal, state vote
+          or certificate signed in one epoch does not verify in another epoch with a different
+          validator set. (Signatures over another epoch's statements inside a certificate that
+          claims this epoch are already refused: `testkit/certs::signatures_over_another_epoch_do_not_certify_this_one`.)
 
 ---
 

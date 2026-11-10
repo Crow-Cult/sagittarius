@@ -79,3 +79,102 @@ impl VoteCollector {
         self.views.values().map(|v| v.voters.len()).sum()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sagittarius_testkit::TestNetwork;
+    use sagittarius_types::{Digest, VerifiedVote};
+
+    fn block(byte: u8) -> BlockId {
+        BlockId::new(Digest::new([byte; 32]))
+    }
+
+    fn vote(net: &TestNetwork, index: usize, view: u64, block_id: BlockId) -> VerifiedVote {
+        net.cert_verifier()
+            .verify_vote(&net.vote(index, Round::new(view), block_id))
+            .unwrap()
+    }
+
+    /// Canonical indices sorted by power, lightest first.
+    fn by_power(net: &TestNetwork) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..net.len()).collect();
+        indices.sort_by_key(|&i| net.power(i));
+        indices
+    }
+
+    #[test]
+    fn a_voter_counts_once_per_view_even_for_another_block() {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let set = net.set();
+        let mut votes = VoteCollector::default();
+        assert!(votes.add(vote(&net, 0, 3, block(1)), set));
+        // The same vote again, and an equivocating vote for another block.
+        assert!(!votes.add(vote(&net, 0, 3, block(1)), set));
+        assert!(!votes.add(vote(&net, 0, 3, block(2)), set));
+        assert_eq!(votes.len(), 1);
+        assert!(votes.add(vote(&net, 1, 3, block(1)), set));
+        assert_eq!(votes.all(Round::new(3), &block(1), set), None, "2 of 3");
+        assert_eq!(votes.all(Round::new(3), &block(2), set), None);
+        // The equivocator's second vote never reached block 2.
+        assert!(votes.add(vote(&net, 2, 3, block(2)), set));
+        assert_eq!(votes.all(Round::new(3), &block(2), set), None);
+        // A voter counts again in another view.
+        assert!(votes.add(vote(&net, 0, 4, block(1)), set));
+        assert_eq!(votes.len(), 4);
+    }
+
+    #[test]
+    fn quorum_is_power_per_block_reached_exactly_at_the_threshold() {
+        // W = 10, quorum 7.
+        let net = TestNetwork::new(&[1, 2, 3, 4]);
+        let set = net.set();
+        let [p1, p2, p3, p4] = <[usize; 4]>::try_from(by_power(&net)).unwrap();
+        let mut votes = VoteCollector::default();
+        // Three voters by count, 6 by power: no quorum.
+        for i in [p1, p2, p3] {
+            assert!(votes.add(vote(&net, i, 5, block(1)), set));
+        }
+        assert_eq!(votes.all(Round::new(5), &block(1), set), None);
+        // The heaviest alone splits off to another block: neither has 7.
+        assert!(votes.add(vote(&net, p4, 5, block(2)), set));
+        assert_eq!(votes.all(Round::new(5), &block(2), set), None);
+
+        let mut votes = VoteCollector::default();
+        for i in [p3, p4] {
+            assert!(votes.add(vote(&net, i, 5, block(1)), set));
+        }
+        let quorum = votes.all(Round::new(5), &block(1), set).expect("7 of 10");
+        assert_eq!(quorum.len(), 2);
+        assert_eq!(
+            votes.voters(Round::new(5), &block(1), set),
+            Some([p3, p4].into_iter().collect())
+        );
+        // Later votes are kept for a fuller certificate (D-103).
+        assert!(votes.add(vote(&net, p1, 5, block(1)), set));
+        assert_eq!(
+            votes.all(Round::new(5), &block(1), set).map(|v| v.len()),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn views_below_a_reset_are_dropped() {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let set = net.set();
+        let mut votes = VoteCollector::default();
+        for view in [2, 3, 4] {
+            for i in 0..3 {
+                assert!(votes.add(vote(&net, i, view, block(1)), set));
+            }
+        }
+        votes.mark_formed(Round::new(3));
+        votes.reset_below(Round::new(3));
+        assert_eq!(votes.all(Round::new(2), &block(1), set), None);
+        assert!(votes.all(Round::new(3), &block(1), set).is_some());
+        assert!(votes.is_formed(Round::new(3)));
+        assert_eq!(votes.len(), 6);
+        // A dropped view starts again from nothing.
+        assert!(votes.add(vote(&net, 0, 2, block(1)), set));
+    }
+}

@@ -6,7 +6,9 @@ use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::scalar::Scalar;
 use ed25519_dalek::SigningKey;
 use sagittarius_crypto::batch::CHUNK;
-use sagittarius_crypto::{CachedVerifier, Ed25519Signer, Ed25519Verifier, digest, verify};
+use sagittarius_crypto::{
+    CachedVerifier, Ed25519Signer, Ed25519Verifier, KeyError, digest, validate_public_key, verify,
+};
 use sagittarius_types::{
     Domain, PublicKeyBytes, SignatureBytes, SignatureCheck, SignatureError, Verifier,
 };
@@ -370,5 +372,46 @@ fn rust_matches_the_independent_python_verdicts() {
     assert_eq!(
         CachedVerifier::default().verify_batch(&checks(&cases)),
         verdicts
+    );
+}
+
+/// D-142: a non-canonical encoding of a point that is not of small order is a
+/// valid key for signature checks (ZIP-215) but cannot register a validator,
+/// so one point cannot hold two validator IDs.
+#[test]
+fn validators_need_canonical_keys_signature_checks_do_not() {
+    let mut found = 0;
+    for y in 0..19u8 {
+        for sign in [0u8, 0x80] {
+            let mut bytes = [0xff; 32];
+            bytes[0] = 0xed + y;
+            bytes[31] = 0x7f | sign;
+            let Some(point) = CompressedEdwardsY(bytes).decompress() else {
+                continue;
+            };
+            if point.is_small_order() {
+                continue;
+            }
+            found += 1;
+            let key = PublicKeyBytes::new(bytes);
+            assert_eq!(validate_public_key(&key), Err(KeyError::NonCanonical));
+            // The same point, canonically encoded, registers.
+            let canonical = PublicKeyBytes::new(point.compress().to_bytes());
+            assert_ne!(canonical, key);
+            assert_eq!(validate_public_key(&canonical), Ok(()));
+            // Signature checks accept the key itself: a forgery fails on the
+            // signature, not on the key.
+            let forged = Ed25519Signer::from_seed([1; 32]).sign(DOMAIN, b"m");
+            assert_eq!(
+                Ed25519Verifier.verify(&key, DOMAIN, b"m", &forged),
+                Err(SignatureError::BadSignature)
+            );
+        }
+    }
+    assert!(found > 0, "some non-canonical encodings are of large order");
+    // Real keys are canonical.
+    assert_eq!(
+        validate_public_key(&Ed25519Signer::from_seed([2; 32]).public_key()),
+        Ok(())
     );
 }

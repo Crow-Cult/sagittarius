@@ -321,7 +321,8 @@ network identities) is valid under ZIP-215 (decisions D-137, D-139): the public
 key `A` and `R` may be any encoding of a curve point, canonical or not; `s` must be
 below the group order `L`; and with `k = SHA-512(R ‖ A ‖ digest) mod L`, over the
 bytes as sent, `[8][s]B = [8]R + [8][k]A`. Keys whose point has small order are
-refused, for signing and for registration. Nodes may check signatures one at a time
+refused, for signing and for registration; a validator's key must also be the
+canonical encoding of its point (D-142), so one point cannot hold two validator IDs. Nodes may check signatures one at a time
 or in batches; both accept exactly the same signatures (D-140, D-141).
 
 The genesis config hash and the chain ID are the same value (decision D-24), so
@@ -576,6 +577,10 @@ Results with TLC 2.19 (tla2tools v1.7.4), 5 workers, Apple silicon, 2026-10-31:
 | `equal` | 3 honest and 1 Byzantine, power 1 each; W = 4, quorum 3 | 1–6 | 68,630,251 | 19 | 46 min 52 s | Pass |
 | `weighted` | Honest 1, 2, 2; Byzantine 2; W = 7, quorum 5 | 1–5 | 26,956,095 | 16 | 13 min 8 s | Pass |
 | `heavy` | Honest 1, 2; Byzantine 1; W = 4, quorum 3 | 1–6 | 10,965,672 | 13 | 6 min 39 s | Pass |
+
+Re-run 2026-11-10 on a 2-core Linux container: `heavy` and `weighted` pass with the
+same distinct-state counts (15 min 50 s and 32 min), and every negative control below
+reports its violation.
 
 Both weighted configurations put Byzantine power at the bound `(W-1)/3`. The
 four-validator weighted set stops at 5 views: its weights leave only two

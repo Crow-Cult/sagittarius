@@ -332,6 +332,32 @@ mod tests {
         );
     }
 
+    /// The largest set: 128 validators at the largest power. The sum
+    /// cannot overflow its u128 (128 · (2^64 − 1) < 2^71), and the
+    /// thresholds and stake intervals hold at both ends.
+    #[test]
+    fn the_largest_set_at_the_largest_power_does_not_overflow() {
+        let s = set((1..=128).map(|b| entry(b, u64::MAX)).collect()).unwrap();
+        let max = u128::from(u64::MAX);
+        assert_eq!(s.total_power(), 128 * max);
+        assert_eq!(s.quorum(), 128 * max * 2 / 3 + 1);
+        assert_eq!(s.weak_quorum(), 128 * max / 3 + 1);
+        let first = s.validator_at_power(0).unwrap().id();
+        assert_eq!(first, s.validators()[0].id());
+        assert_eq!(s.validator_at_power(max - 1).unwrap().id(), first);
+        assert_eq!(
+            s.validator_at_power(max).unwrap().id(),
+            s.validators()[1].id()
+        );
+        let last = s.validator_at_power(128 * max - 1).unwrap().id();
+        assert_eq!(last, s.validators()[127].id());
+        assert!(s.validator_at_power(128 * max).is_none());
+        let all: Vec<_> = s.validators().iter().map(Validator::id).collect();
+        assert_eq!(s.power_of(&all), Ok(128 * max));
+        assert_eq!(s.has_quorum(&all[..86]), Ok(true));
+        assert_eq!(s.has_quorum(&all[..85]), Ok(false));
+    }
+
     #[test]
     fn power_points_map_to_stake_intervals() {
         let s = set(vec![entry(1, 10), entry(2, 20), entry(3, 30), entry(4, 40)]).unwrap();

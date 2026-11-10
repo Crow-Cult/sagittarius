@@ -1,6 +1,7 @@
 //! Recomputes the golden vectors in `vectors/v0.txt`, which an independent
 //! Python implementation (`tools/vectors/gen.py`) generates from the spec.
 
+use sagittarius_config::GenesisConfig;
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
 use sagittarius_execution::{Body, BodyLimits, KvState, Op, Receipt};
 use sagittarius_testkit::{TestNetwork, signer};
@@ -376,4 +377,97 @@ fn rust_matches_independent_python_vectors() {
     for ((name, want), (_, got)) in expected.iter().zip(&actual) {
         assert_eq!(&hex(got), want, "vector {name}");
     }
+}
+
+/// Decodes bytes as one wire type and encodes the value again.
+type Reencode<'a> = dyn Fn(&[u8]) -> Option<Vec<u8>> + 'a;
+
+/// Every single-byte change to `bytes` either fails to decode or decodes to a
+/// value whose encoding is exactly the changed bytes, and an appended byte is
+/// refused: the wire type has one encoding per value.
+fn assert_one_encoding(
+    name: &str,
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> usize {
+    assert_eq!(decode(bytes).as_deref(), Some(bytes), "{name} round-trips");
+    let mut decoded = 0;
+    for i in 0..bytes.len() {
+        for value in [
+            bytes[i] ^ 1,
+            bytes[i] ^ 0x80,
+            0,
+            0xff,
+            bytes[i].wrapping_add(1),
+        ] {
+            if value == bytes[i] {
+                continue;
+            }
+            let mut changed = bytes.to_vec();
+            changed[i] = value;
+            if let Some(again) = decode(&changed) {
+                decoded += 1;
+                assert_eq!(
+                    again, changed,
+                    "{name}: byte {i} set to {value:#04x} decodes to another encoding"
+                );
+            }
+        }
+    }
+    let mut longer = bytes.to_vec();
+    longer.push(0);
+    assert!(decode(&longer).is_none(), "{name} accepts a trailing byte");
+    decoded
+}
+
+/// The matrix's "alternate encodings" and "trailing bytes" for the composite
+/// wire types: every message, the transaction envelope, the genesis
+/// configuration, and the toy executor's bodies and receipts.
+#[test]
+fn every_golden_encoding_is_the_only_encoding_of_its_value() {
+    let limits = ProtocolLimits::DEFAULT;
+    let mut checked = 0;
+    let mut decoded = 0;
+    for line in VECTORS
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let (name, value) = line.split_once(' ').expect("`name hex` line");
+        let bytes: Vec<u8> = (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+            .collect();
+        let decode: Box<Reencode<'_>> = match name {
+            n if n.starts_with("msg_") => Box::new(|b: &[u8]| {
+                decode_exact_with::<ConsensusMsg>(b, &limits)
+                    .ok()
+                    .map(|m| m.to_canonical_bytes())
+            }),
+            "tx" | "exec_tx" => Box::new(|b: &[u8]| {
+                Transaction::decode_entry(b, &limits)
+                    .ok()
+                    .map(|t| t.to_canonical_bytes())
+            }),
+            "genesis_config" => {
+                Box::new(|b: &[u8]| GenesisConfig::from_bytes(b).ok().map(|g| g.to_bytes()))
+            }
+            "exec_body" => Box::new(|b: &[u8]| {
+                Body::decode(b, &BodyLimits::DEFAULT)
+                    .ok()
+                    .map(|body| body.to_canonical_bytes())
+            }),
+            n if n.starts_with("exec_receipt_") => {
+                Box::new(|b: &[u8]| Receipt::from_bytes(b).ok().map(Receipt::to_bytes))
+            }
+            _ => continue,
+        };
+        decoded += assert_one_encoding(name, &bytes, decode);
+        checked += 1;
+    }
+    // 11 messages, 2 transactions, genesis, a body, 5 receipts.
+    assert_eq!(checked, 20);
+    assert!(
+        decoded > 10_000,
+        "the changes reach decodable inputs: {decoded}"
+    );
 }

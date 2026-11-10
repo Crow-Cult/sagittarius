@@ -21,6 +21,10 @@ pub enum KeyError {
     Malformed,
     /// Small-order point; signatures under it prove nothing.
     Weak,
+    /// A non-canonical encoding of a point (D-142): accepted in signature
+    /// checks, as ZIP-215 requires, but not as a validator's key, so one
+    /// point cannot be registered under two IDs.
+    NonCanonical,
 }
 
 impl fmt::Display for KeyError {
@@ -28,6 +32,7 @@ impl fmt::Display for KeyError {
         match self {
             Self::Malformed => write!(f, "malformed Ed25519 public key"),
             Self::Weak => write!(f, "weak (small-order) Ed25519 public key"),
+            Self::NonCanonical => write!(f, "non-canonically encoded Ed25519 public key"),
         }
     }
 }
@@ -101,9 +106,14 @@ pub(crate) struct Key {
     pub(crate) reference: VerificationKey,
 }
 
-/// Checks a key for registration in a validator set.
+/// Checks a key for registration in a validator set: a valid key for
+/// signature checks, in its canonical encoding (D-142).
 pub fn validate_public_key(key: &PublicKeyBytes) -> Result<(), KeyError> {
-    parse_key(key).map(|_| ())
+    let parsed = parse_key(key)?;
+    if parsed.point.compress().to_bytes() != parsed.bytes {
+        return Err(KeyError::NonCanonical);
+    }
+    Ok(())
 }
 
 /// Any encoding of a curve point, canonical or not, as ZIP-215 requires,

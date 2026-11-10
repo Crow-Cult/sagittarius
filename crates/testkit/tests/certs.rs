@@ -3,8 +3,10 @@
 use proptest::prelude::*;
 use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
-    BlockId, CertError, CertificateProof, Digest, ParentCertificate, Payload, ProposalError,
-    ProtocolLimits, Round, SignerBitmap, Timing, VerifiedTc,
+    BlockId, COMMITMENT_LTHASH, CertError, CertificateProof, Digest, EpochNumber, Height,
+    ParentCertificate, Payload, ProposalError, ProtocolLimits, QuorumCertificate, Round,
+    SignerBitmap, StateCertificate, StateClaim, StateStatement, Statement, TimeoutCertificate,
+    TimeoutStatement, Timing, VerifiedTc, VoteStatement,
 };
 
 fn block_id(byte: u8) -> BlockId {
@@ -82,6 +84,79 @@ fn signatures_do_not_cross_chains() {
         b.cert_verifier().verify_qc(&qc),
         Err(CertError::BadSignature { index: 0 })
     );
+}
+
+/// Signatures made over another epoch's statements do not certify anything in
+/// this one, even under a certificate that claims this epoch: the epoch is
+/// part of every signed statement (the reverse, a certificate that names
+/// another epoch, is refused before any signature is checked). Verifying
+/// under a second epoch's own validator set waits for M6.
+#[test]
+fn signatures_over_another_epoch_do_not_certify_this_one() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let verifier = net.cert_verifier();
+    let other = EpochNumber::new(1);
+    let all = SignerBitmap::from_indices(0..4, 4).unwrap();
+    let sign_all = |statement: &dyn Fn(usize) -> sagittarius_types::SignatureBytes| {
+        CertificateProof::Individual((0..4).map(statement).collect())
+    };
+
+    let (view, block) = (Round::new(3), block_id(5));
+    let vote = VoteStatement {
+        epoch: other,
+        ..net.vote_statement(view, block)
+    };
+    let qc = QuorumCertificate {
+        epoch: EpochNumber::ZERO,
+        view,
+        block_id: block,
+        signers: all,
+        proof: sign_all(&|i| vote.sign_with(net.signer(i))),
+    };
+    assert_eq!(
+        verifier.verify_qc(&qc),
+        Err(CertError::BadSignature { index: 0 })
+    );
+    assert!(verifier.verify_qc(&net.full_qc(view, block)).is_ok());
+
+    let timeout = TimeoutStatement {
+        epoch: other,
+        ..net.timeout_statement(view)
+    };
+    let tc = TimeoutCertificate {
+        epoch: EpochNumber::ZERO,
+        view,
+        signers: all,
+        proof: sign_all(&|i| timeout.sign_with(net.signer(i))),
+    };
+    assert_eq!(
+        verifier.verify_tc(&tc),
+        Err(CertError::BadSignature { index: 0 })
+    );
+    assert!(verifier.verify_tc(&net.full_tc(view)).is_ok());
+
+    let claim = StateClaim {
+        height: Height::new(10),
+        block_id: block,
+        commitment: COMMITMENT_LTHASH,
+        state_root: Digest::new([7; 32]),
+    };
+    let state = |epoch| StateStatement {
+        context: *net.context(),
+        epoch,
+        claim,
+    };
+    let cert = |epoch: EpochNumber| StateCertificate {
+        epoch: EpochNumber::ZERO,
+        claim,
+        signers: all,
+        proof: sign_all(&|i| state(epoch).sign_with(net.signer(i))),
+    };
+    assert_eq!(
+        verifier.verify_state_cert(&cert(other)),
+        Err(CertError::BadSignature { index: 0 })
+    );
+    assert!(verifier.verify_state_cert(&cert(EpochNumber::ZERO)).is_ok());
 }
 
 #[test]

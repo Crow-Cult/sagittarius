@@ -46,9 +46,15 @@ mod tests {
 
     #[test]
     fn no_overflow_at_maximum_total() {
+        // u128::MAX = 2^128 − 1 is divisible by 3.
+        assert_eq!(u128::MAX % 3, 0);
         let w = nz(u128::MAX);
-        assert!(quorum_threshold(w) > u128::MAX / 3 * 2);
+        assert_eq!(quorum_threshold(w), u128::MAX / 3 * 2 + 1);
         assert_eq!(weak_quorum_threshold(w), u128::MAX / 3 + 1);
+        // The largest reachable total: 128 validators at u64::MAX (D-15).
+        let largest = 128 * u128::from(u64::MAX);
+        assert_eq!(quorum_threshold(nz(largest)), largest * 2 / 3 + 1);
+        assert_eq!(weak_quorum_threshold(nz(largest)), largest / 3 + 1);
     }
 
     proptest! {

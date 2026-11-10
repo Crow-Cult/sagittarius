@@ -405,6 +405,21 @@ mod tests {
             })
         );
 
+        // D-142: y = 3 encoded as 3 + p, a point of large order.
+        let mut non_canonical = [0xff; 32];
+        non_canonical[0] = 0xf0;
+        non_canonical[31] = 0x7f;
+        let duplicate_point = GenesisConfig::builder()
+            .validator(PublicKeyBytes::new(non_canonical), 1)
+            .build();
+        assert_eq!(
+            duplicate_point.validate(),
+            Err(GenesisError::InvalidKey {
+                index: 0,
+                error: KeyError::NonCanonical
+            })
+        );
+
         assert_eq!(
             GenesisConfig::builder().build().validate(),
             Err(GenesisError::ValidatorSet(ValidatorSetError::Empty))
