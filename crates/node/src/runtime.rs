@@ -195,6 +195,10 @@ pub struct Status {
     /// D-106: signature checks answered from memory, and checks run.
     pub signature_cache_hits: u64,
     pub signature_checks: u64,
+    /// D-137: checks run in batches, and batch chunks that fell back to
+    /// single checks because a signature in them was bad.
+    pub signature_batched: u64,
+    pub signature_fallbacks: u64,
     pub mempool_bytes: usize,
     /// Transactions admitted from this node's clients, and from gossip.
     pub txs_submitted: u64,
@@ -777,6 +781,8 @@ impl Runtime<'_> {
         let cache = self.signatures.stats();
         s.signature_cache_hits = cache.hits;
         s.signature_checks = cache.misses;
+        s.signature_batched = cache.batched;
+        s.signature_fallbacks = cache.fallbacks;
         s.mempool_bytes = self.mempool.bytes();
         let (mut connected, mut dropped) = (0, 0);
         for peer in &self.peers {

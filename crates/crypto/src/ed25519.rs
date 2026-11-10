@@ -1,8 +1,18 @@
+//! Ed25519 under ZIP-215 (D-137): signatures from ed25519-dalek, checks by
+//! the Zcash Foundation's reference (`ed25519-zebra`), which accepts exactly
+//! the signatures its batch equation accepts. Small-order public keys are
+//! refused by a separate check.
+
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use sagittarius_types::{Domain, PublicKeyBytes, SignatureBytes, SignatureError, Signer, Verifier};
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_zebra::{Signature, VerificationKey};
+use sagittarius_types::{
+    Domain, PublicKeyBytes, SignatureBytes, SignatureCheck, SignatureError, Signer, Verifier,
+};
 
+use crate::batch;
 use crate::hash::digest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +60,7 @@ impl From<VerifyError> for SignatureError {
     }
 }
 
-/// Strict Ed25519 verification over BLAKE3 domain digests.
+/// ZIP-215 Ed25519 verification over BLAKE3 domain digests (D-137).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ed25519Verifier;
 
@@ -64,6 +74,31 @@ impl Verifier for Ed25519Verifier {
     ) -> Result<(), SignatureError> {
         verify(key, domain, statement, signature).map_err(SignatureError::from)
     }
+
+    fn verify_batch(&self, checks: &[SignatureCheck<'_>]) -> Vec<Result<(), SignatureError>> {
+        let items: Vec<batch::Item> = checks
+            .iter()
+            .map(|c| batch::Item {
+                key: parse_key(c.key),
+                digest: *digest(c.domain, c.statement).as_bytes(),
+                signature: *c.signature.as_bytes(),
+            })
+            .collect();
+        batch::verify(&items)
+            .results
+            .into_iter()
+            .map(|r| r.map_err(SignatureError::from))
+            .collect()
+    }
+}
+
+/// A public key ready for checks: its point, for batch equations, and the
+/// reference's key, for single checks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Key {
+    pub(crate) bytes: [u8; 32],
+    pub(crate) point: EdwardsPoint,
+    pub(crate) reference: VerificationKey,
 }
 
 /// Checks a key for registration in a validator set.
@@ -71,12 +106,33 @@ pub fn validate_public_key(key: &PublicKeyBytes) -> Result<(), KeyError> {
     parse_key(key).map(|_| ())
 }
 
-pub(crate) fn parse_key(key: &PublicKeyBytes) -> Result<VerifyingKey, KeyError> {
-    let vk = VerifyingKey::from_bytes(key.as_bytes()).map_err(|_| KeyError::Malformed)?;
-    if vk.is_weak() {
+/// Any encoding of a curve point, canonical or not, as ZIP-215 requires,
+/// except points of small order, under which signatures prove nothing.
+pub(crate) fn parse_key(key: &PublicKeyBytes) -> Result<Key, KeyError> {
+    let bytes = *key.as_bytes();
+    let point = CompressedEdwardsY(bytes)
+        .decompress()
+        .ok_or(KeyError::Malformed)?;
+    if point.is_small_order() {
         return Err(KeyError::Weak);
     }
-    Ok(vk)
+    let reference = VerificationKey::try_from(bytes).map_err(|_| KeyError::Malformed)?;
+    Ok(Key {
+        bytes,
+        point,
+        reference,
+    })
+}
+
+/// The single ZIP-215 check of `signature` on a 32-byte digest.
+pub(crate) fn verify_digest(
+    key: &Key,
+    digest: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), VerifyError> {
+    key.reference
+        .verify(&Signature::from_bytes(signature), digest)
+        .map_err(|_| VerifyError::BadSignature)
 }
 
 pub fn verify(
@@ -85,10 +141,12 @@ pub fn verify(
     statement: &[u8],
     signature: &SignatureBytes,
 ) -> Result<(), VerifyError> {
-    let vk = parse_key(key).map_err(VerifyError::Key)?;
-    let signature = Signature::from_bytes(signature.as_bytes());
-    vk.verify_strict(digest(domain, statement).as_bytes(), &signature)
-        .map_err(|_| VerifyError::BadSignature)
+    let key = parse_key(key).map_err(VerifyError::Key)?;
+    verify_digest(
+        &key,
+        digest(domain, statement).as_bytes(),
+        signature.as_bytes(),
+    )
 }
 
 /// In-process Ed25519 signing key.

@@ -16,10 +16,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ed25519_dalek::{Signature, VerifyingKey};
-use sagittarius_types::{Domain, PublicKeyBytes, SignatureBytes, SignatureError, Verifier};
+use sagittarius_types::{
+    Domain, PublicKeyBytes, SignatureBytes, SignatureCheck, SignatureError, Verifier,
+};
 
-use crate::ed25519::{KeyError, parse_key};
+use crate::batch;
+use crate::ed25519::{Key, KeyError, parse_key, verify_digest};
 use crate::hash::digest;
 
 /// Verified signatures remembered: about half a minute at 8,000 tx/s.
@@ -34,6 +36,11 @@ pub struct CacheStats {
     pub hits: u64,
     /// Checks that ran the curve arithmetic.
     pub misses: u64,
+    /// Of the misses, those checked in a batch of more than one (D-137).
+    pub batched: u64,
+    /// Batch chunks whose equation failed, so each signature in them was
+    /// checked alone: some signature in each was bad.
+    pub fallbacks: u64,
 }
 
 #[derive(Debug)]
@@ -76,7 +83,7 @@ impl<K: std::hash::Hash + Eq + Copy, V> Fifo<K, V> {
 struct Caches {
     /// BLAKE3 of `key ‖ digest ‖ signature` for every check that passed.
     verified: Fifo<[u8; 32], ()>,
-    keys: Fifo<[u8; 32], VerifyingKey>,
+    keys: Fifo<[u8; 32], Key>,
     stats: CacheStats,
 }
 
@@ -122,6 +129,27 @@ impl CachedVerifier {
     }
 }
 
+/// BLAKE3 of `key ‖ digest ‖ signature`: one remembered success.
+fn entry(key: &PublicKeyBytes, message: &[u8; 32], signature: &SignatureBytes) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(key.as_bytes());
+    hasher.update(message);
+    hasher.update(signature.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+impl CachedVerifier {
+    /// The parsed key, from memory or parsed now and remembered if valid.
+    fn key(&self, key: &PublicKeyBytes) -> Result<Key, KeyError> {
+        if let Some(parsed) = self.lock().keys.get(key.as_bytes()).copied() {
+            return Ok(parsed);
+        }
+        let parsed = parse_key(key)?;
+        self.lock().keys.insert(*key.as_bytes(), parsed);
+        Ok(parsed)
+    }
+}
+
 impl Verifier for CachedVerifier {
     fn verify(
         &self,
@@ -130,35 +158,67 @@ impl Verifier for CachedVerifier {
         statement: &[u8],
         signature: &SignatureBytes,
     ) -> Result<(), SignatureError> {
-        let message = digest(domain, statement);
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(key.as_bytes());
-        hasher.update(message.as_bytes());
-        hasher.update(signature.as_bytes());
-        let entry = *hasher.finalize().as_bytes();
-        let parsed = {
+        let message = *digest(domain, statement).as_bytes();
+        let entry = entry(key, &message, signature);
+        {
             let mut caches = self.lock();
             if caches.verified.get(&entry).is_some() {
                 caches.stats.hits += 1;
                 return Ok(());
             }
             caches.stats.misses += 1;
-            caches.keys.get(key.as_bytes()).copied()
-        };
-        let vk = if let Some(vk) = parsed {
-            vk
-        } else {
-            let vk = parse_key(key).map_err(|_: KeyError| SignatureError::InvalidKey)?;
-            self.lock().keys.insert(*key.as_bytes(), vk);
-            vk
-        };
-        vk.verify_strict(
-            message.as_bytes(),
-            &Signature::from_bytes(signature.as_bytes()),
-        )
-        .map_err(|_| SignatureError::BadSignature)?;
+        }
+        let parsed = self.key(key).map_err(|_| SignatureError::InvalidKey)?;
+        verify_digest(&parsed, &message, signature.as_bytes())
+            .map_err(|_| SignatureError::BadSignature)?;
         self.lock().verified.insert(entry, ());
         Ok(())
+    }
+
+    /// Answers from memory where it can and checks the rest as one batch;
+    /// remembers the successes. The answers are those of
+    /// [`CachedVerifier::verify`] on each check.
+    fn verify_batch(&self, checks: &[SignatureCheck<'_>]) -> Vec<Result<(), SignatureError>> {
+        let messages: Vec<[u8; 32]> = checks
+            .iter()
+            .map(|c| *digest(c.domain, c.statement).as_bytes())
+            .collect();
+        let entries: Vec<[u8; 32]> = checks
+            .iter()
+            .zip(&messages)
+            .map(|(c, m)| entry(c.key, m, c.signature))
+            .collect();
+        let mut results: Vec<Result<(), SignatureError>> = vec![Ok(()); checks.len()];
+        let missed: Vec<usize> = {
+            let mut caches = self.lock();
+            let missed: Vec<usize> = (0..checks.len())
+                .filter(|&i| caches.verified.get(&entries[i]).is_none())
+                .collect();
+            caches.stats.hits += (checks.len() - missed.len()) as u64;
+            caches.stats.misses += missed.len() as u64;
+            if missed.len() > 1 {
+                caches.stats.batched += missed.len() as u64;
+            }
+            missed
+        };
+        let items: Vec<batch::Item> = missed
+            .iter()
+            .map(|&i| batch::Item {
+                key: self.key(checks[i].key),
+                digest: messages[i],
+                signature: *checks[i].signature.as_bytes(),
+            })
+            .collect();
+        let outcome = batch::verify(&items);
+        let mut caches = self.lock();
+        caches.stats.fallbacks += outcome.fallbacks;
+        for (&i, answer) in missed.iter().zip(outcome.results) {
+            match answer {
+                Ok(()) => caches.verified.insert(entries[i], ()),
+                Err(error) => results[i] = Err(error.into()),
+            }
+        }
+        results
     }
 }
 

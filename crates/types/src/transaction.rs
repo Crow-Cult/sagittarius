@@ -10,7 +10,7 @@ use crate::context::ProtocolContext;
 use crate::domain::Domain;
 use crate::params::ProtocolLimits;
 use crate::primitives::{AccountId, PublicKeyBytes, SignatureBytes, TxId};
-use crate::scheme::{Hasher, SignatureError, Signer, Verifier};
+use crate::scheme::{Hasher, SignatureCheck, SignatureError, Signer, Verifier};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
@@ -121,6 +121,87 @@ impl Transaction {
             tx: self,
         })
     }
+
+    /// [`Transaction::verify`] for many transactions, their signatures
+    /// checked as one batch (D-137); each answer equals the single one.
+    pub fn verify_all(
+        txs: Vec<Self>,
+        context: &ProtocolContext,
+        limits: &ProtocolLimits,
+        hasher: &impl Hasher,
+        verifier: &impl Verifier,
+    ) -> Vec<Result<VerifiedTransaction, TransactionError>> {
+        let sized: Vec<Result<Self, TransactionError>> = txs
+            .into_iter()
+            .map(|tx| {
+                let len = tx.to_canonical_bytes().len();
+                if len > limits.max_tx_bytes as usize {
+                    Err(TransactionError::TooLarge {
+                        len,
+                        max: limits.max_tx_bytes,
+                    })
+                } else {
+                    Ok(tx)
+                }
+            })
+            .collect();
+        let preimages: Vec<Vec<u8>> = sized
+            .iter()
+            .flatten()
+            .map(|tx| preimage(context, &tx.sender, tx.nonce, &tx.body))
+            .collect();
+        let checks: Vec<SignatureCheck<'_>> = sized
+            .iter()
+            .flatten()
+            .zip(&preimages)
+            .map(|(tx, preimage)| SignatureCheck {
+                key: &tx.sender,
+                domain: Domain::TransactionSignature,
+                statement: preimage,
+                signature: &tx.signature,
+            })
+            .collect();
+        let mut signatures = verifier.verify_batch(&checks).into_iter();
+        drop(checks);
+        sized
+            .into_iter()
+            .map(|tx| {
+                let tx = tx?;
+                signatures
+                    .next()
+                    .unwrap_or(Err(SignatureError::BadSignature))
+                    .map_err(TransactionError::Signature)?;
+                Ok(VerifiedTransaction {
+                    id: tx.id(hasher, context),
+                    account: account_id(hasher, &tx.sender),
+                    tx,
+                })
+            })
+            .collect()
+    }
+
+    /// Decodes and verifies payload entries, as [`Transaction::decode_entry`]
+    /// then [`Transaction::verify`] would, with one batch of signature
+    /// checks. `None` marks an entry that does not decode.
+    pub fn verify_entries(
+        entries: &[Vec<u8>],
+        context: &ProtocolContext,
+        limits: &ProtocolLimits,
+        hasher: &impl Hasher,
+        verifier: &impl Verifier,
+    ) -> Vec<Option<Result<VerifiedTransaction, TransactionError>>> {
+        let decoded: Vec<Option<Self>> = entries
+            .iter()
+            .map(|entry| Self::decode_entry(entry, limits).ok())
+            .collect();
+        let present: Vec<bool> = decoded.iter().map(Option::is_some).collect();
+        let txs = decoded.into_iter().flatten().collect();
+        let mut answers = Self::verify_all(txs, context, limits, hasher, verifier).into_iter();
+        present
+            .into_iter()
+            .map(|decoded| if decoded { answers.next() } else { None })
+            .collect()
+    }
 }
 
 impl Encode for Transaction {
@@ -199,6 +280,50 @@ mod tests {
         assert_eq!(
             tx.verify(&context(2), &limits, &FakeHasher, &FakeScheme),
             Err(TransactionError::Signature(SignatureError::BadSignature))
+        );
+    }
+
+    #[test]
+    fn batched_entries_answer_as_decode_then_verify() {
+        let ctx = context(1);
+        let limits = ProtocolLimits {
+            max_tx_bytes: 200,
+            ..ProtocolLimits::DEFAULT
+        };
+        let good = Transaction::sign(&FakeScheme::signer(1), &ctx, 0, b"a".to_vec());
+        let mut forged = Transaction::sign(&FakeScheme::signer(2), &ctx, 0, b"b".to_vec());
+        forged.nonce = 1;
+        let entries = vec![
+            good.to_canonical_bytes(),
+            vec![1, 2, 3],
+            forged.to_canonical_bytes(),
+            Transaction::sign(&FakeScheme::signer(3), &ctx, 4, vec![0; 300]).to_canonical_bytes(),
+            Transaction::sign(&FakeScheme::signer(3), &ctx, 5, b"c".to_vec()).to_canonical_bytes(),
+        ];
+        let batched =
+            Transaction::verify_entries(&entries, &ctx, &limits, &FakeHasher, &FakeScheme);
+        let single: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                Transaction::decode_entry(e, &limits)
+                    .ok()
+                    .map(|tx| tx.verify(&ctx, &limits, &FakeHasher, &FakeScheme))
+            })
+            .collect();
+        assert_eq!(batched, single);
+        assert!(matches!(batched[0], Some(Ok(_))));
+        assert_eq!(batched[1], None);
+        assert!(matches!(
+            batched[2],
+            Some(Err(TransactionError::Signature(_)))
+        ));
+        assert_eq!(batched[3], None, "oversized entries do not decode");
+        assert!(matches!(batched[4], Some(Ok(_))));
+        // Without the entry limit, the size check answers as `verify` does.
+        let big = Transaction::sign(&FakeScheme::signer(3), &ctx, 4, vec![0; 300]);
+        assert_eq!(
+            Transaction::verify_all(vec![big.clone()], &ctx, &limits, &FakeHasher, &FakeScheme),
+            vec![big.verify(&ctx, &limits, &FakeHasher, &FakeScheme)]
         );
     }
 

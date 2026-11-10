@@ -316,6 +316,14 @@ ProposalStatement = context ‖ epoch u64 ‖ round u64 ‖ block_id [32]
 signature         = Ed25519(BLAKE3(<Vote|Timeout|Proposal>Signature domain, statement))
 ```
 
+Every Ed25519 signature in the protocol (statements, transactions, state votes,
+network identities) is valid under ZIP-215 (decisions D-137, D-139): the public
+key `A` and `R` may be any encoding of a curve point, canonical or not; `s` must be
+below the group order `L`; and with `k = SHA-512(R ‖ A ‖ digest) mod L`, over the
+bytes as sent, `[8][s]B = [8]R + [8][k]A`. Keys whose point has small order are
+refused, for signing and for registration. Nodes may check signatures one at a time
+or in batches; both accept exactly the same signatures (D-140, D-141).
+
 The genesis config hash and the chain ID are the same value (decision D-24), so
 any change to membership, weights, limits, or timing parameters produces a
 different chain whose signatures do not verify on this one.

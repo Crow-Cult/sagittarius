@@ -1,6 +1,11 @@
-use sagittarius_crypto::{Blake3IdScheme, Ed25519Signer, validate_public_key, validator_set_hash};
+use sagittarius_crypto::{
+    Blake3IdScheme, CachedVerifier, Ed25519Signer, Ed25519Verifier, validate_public_key,
+    validator_set_hash,
+};
 use sagittarius_types::{
-    EpochNumber, ValidatorEntry, ValidatorIdScheme, ValidatorSet, ValidatorSetError, VotingPower,
+    BlockId, CertError, CertVerifier, CertificateProof, ChainId, Digest, EpochNumber,
+    ProtocolContext, QuorumCertificate, Round, SignatureBytes, SignerBitmap, Statement,
+    ValidatorEntry, ValidatorIdScheme, ValidatorSet, ValidatorSetError, VoteStatement, VotingPower,
 };
 
 fn entries(powers: &[u64]) -> Vec<ValidatorEntry> {
@@ -48,4 +53,53 @@ fn set_hash_commits_to_weights() {
         ValidatorSet::try_new(EpochNumber::ZERO, entries(&[1, 1, 1, 2]), &Blake3IdScheme).unwrap();
     assert_ne!(validator_set_hash(&a), validator_set_hash(&b));
     assert_eq!(validator_set_hash(&a), validator_set_hash(&a.clone()));
+}
+
+/// D-141: a certificate's signatures are checked as one batch, and a bad
+/// one is named by the lowest signer index, as one-by-one checks would.
+#[test]
+fn certificates_check_their_signatures_as_a_batch() {
+    let powers = [1u64; 7];
+    let set = ValidatorSet::try_new(EpochNumber::ZERO, entries(&powers), &Blake3IdScheme).unwrap();
+    let signers: Vec<Ed25519Signer> = set
+        .validators()
+        .iter()
+        .map(|v| {
+            (1u8..=7)
+                .map(|seed| Ed25519Signer::from_seed([seed; 32]))
+                .find(|s| s.public_key() == *v.public_key())
+                .unwrap()
+        })
+        .collect();
+    let context = ProtocolContext::new(ChainId::new(Digest::new([5; 32])), 0);
+    let block_id = BlockId::new(Digest::new([6; 32]));
+    let statement = VoteStatement {
+        context,
+        epoch: EpochNumber::ZERO,
+        view: Round::new(3),
+        block_id,
+    };
+    let signatures: Vec<SignatureBytes> = signers.iter().map(|s| statement.sign_with(s)).collect();
+    let qc = |signatures: Vec<SignatureBytes>| QuorumCertificate {
+        epoch: EpochNumber::ZERO,
+        view: Round::new(3),
+        block_id,
+        signers: SignerBitmap::from_indices(0..7, 7).unwrap(),
+        proof: CertificateProof::Individual(signatures),
+    };
+    let genesis = BlockId::new(Digest::new([0; 32]));
+    let cached = CachedVerifier::default();
+    let plain = Ed25519Verifier;
+    let batched = CertVerifier::new(context, &set, genesis, &cached);
+    let single = CertVerifier::new(context, &set, genesis, &plain);
+    assert!(batched.verify_qc(&qc(signatures.clone())).is_ok());
+    assert_eq!(cached.stats().batched, 7);
+    assert_eq!(cached.stats().fallbacks, 0);
+
+    let mut bad = signatures.clone();
+    bad[5] = signatures[4];
+    bad[2] = signatures[1];
+    let answer = batched.verify_qc(&qc(bad.clone())).map(|_| ());
+    assert_eq!(answer, Err(CertError::BadSignature { index: 2 }));
+    assert_eq!(answer, single.verify_qc(&qc(bad)).map(|_| ()));
 }

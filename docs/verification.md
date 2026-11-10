@@ -555,7 +555,7 @@ and what fixed them:
 
 | Property | Tests |
 | --- | --- |
-| The verifier memory answers exactly as `verify_strict`, remembers only successes, is shared by clones, and forgets the oldest first | `crypto/cache::same_answers_as_the_plain_verifier_and_only_successes_are_remembered`, `crypto/cache::the_oldest_entries_are_forgotten_first` |
+| The verifier memory answers exactly as the plain verifier (ZIP-215 since E5.6), remembers only successes, is shared by clones, and forgets the oldest first | `crypto/cache::same_answers_as_the_plain_verifier_and_only_successes_are_remembered`, `crypto/cache::the_oldest_entries_are_forgotten_first` |
 | Each node checks each transaction's signature once | node metrics `sagittarius_signature_checks_total` and `..._cache_hits_total` (about 1 check and 2.75 hits per transaction under load) |
 | A full pool evicts only waiting transactions; a waiting newcomer evicts nothing; in-flight ones stay | `mempool/tests/mempool::a_full_pool_evicts_only_transactions_waiting_behind_a_gap` |
 | Admission never evicts a ready transaction, under any sequence | `mempool/tests/mempool::invariants_hold_under_any_sequence` (proptest) |
@@ -638,6 +638,25 @@ Recording fills costs a second decode of each transaction and receipt after a
 block executes; the baseline still meets every target (3,958 tx/s, inclusion
 p99 239 ms, finality p99 80 ms, catch-up of 1,117 blocks in 7.99 s), and the
 engine alone runs about 430,000 actions per second with the owner index.
+
+### Signatures (E5.6)
+
+| Property | Tests |
+| --- | --- |
+| Small-order and non-canonical `R` encodings with `s = k·a` are valid under ZIP-215 (all refused by the old strict rule); a non-canonical `s` is refused | `crypto/tests/zip215::small_order_and_non_canonical_r_are_valid_under_zip215`, `a_non_canonical_s_is_refused` |
+| Small-order keys are refused although ZIP-215 alone would accept their signatures | `crypto/tests/zip215::small_order_keys_are_refused_although_zip215_would_accept_them` |
+| Batches answer exactly as single checks, across chunk boundaries, for valid, forged, cross-domain, ZIP-215-only, small-order-key and off-curve cases; the reference library agrees with every single answer; the cache remembers batch successes and counts fallbacks | `crypto/tests/zip215::batches_answer_exactly_as_single_checks` |
+| An all-valid batch passes its equation in every chunk; one bad signature among them is found alone | `crypto/tests/zip215::an_all_valid_batch_passes_its_equation_and_one_bad_signature_is_found` |
+| Rust single and batch verdicts match an independent Python ZIP-215 verifier on 66 cases (24 with non-canonical key encodings) | `crypto/tests/zip215::rust_matches_the_independent_python_verdicts` over `crypto/tests/vectors/zip215.txt` (`tools/vectors/gen.py --check`) |
+| A certificate's signatures are checked as one batch; a bad one is named by the lowest signer index, as single checks name it | `crypto/tests/validator_set::certificates_check_their_signatures_as_a_batch` |
+| Batched payload entries answer as decode-then-verify, entry by entry | `types/transaction::batched_entries_answer_as_decode_then_verify` |
+
+Findings (2-core container): a batch costs about 23 µs per signature against 53 µs for
+a single check (`crypto/tests/zip215::batch_speed`, ignored, run by hand). The 8,000
+tx/s step now passes (7,827 to 8,014 tx/s over two runs). The step after the new
+16,000 tx/s overload step fails its inclusion target (p99 2.8 to 3.5 s): after the
+overload every pool holds 10,000 transactions waiting behind nonce gaps that never
+fill, and nothing expires them (planning, Next up 26).
 
 ## Simulator contract
 

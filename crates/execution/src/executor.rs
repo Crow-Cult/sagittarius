@@ -4,8 +4,8 @@ use std::fmt;
 
 use sagittarius_types::{
     AccountId, Digest, ExecutionResult, Executor, ExecutorSnapshot, Hasher, Height,
-    ProtocolContext, ProtocolLimits, Transaction, TransactionError, ValidatedBlock, Verifier,
-    account_id,
+    ProtocolContext, ProtocolLimits, Transaction, TransactionError, ValidatedBlock,
+    VerifiedTransaction, Verifier, account_id,
 };
 
 use crate::body::{Body, BodyLimits};
@@ -104,14 +104,16 @@ impl<H: Hasher, V: Verifier> KvExecutor<H, V> {
         self.last.as_ref().map(|r| r.state_root)
     }
 
-    fn execute(&mut self, entry: &[u8]) -> Receipt {
-        let Ok(tx) = Transaction::decode_entry(entry, &self.limits) else {
-            return Receipt::Malformed;
-        };
-        let verified = match tx.verify(&self.context, &self.limits, &self.hasher, &self.verifier) {
-            Ok(v) => v,
-            Err(TransactionError::TooLarge { .. }) => return Receipt::Malformed,
-            Err(TransactionError::Signature(_)) => return Receipt::BadSignature,
+    /// Executes one payload entry, decoded and signature-checked with the
+    /// rest of its block (`None`: it does not decode).
+    fn execute(
+        &mut self,
+        checked: Option<Result<VerifiedTransaction, TransactionError>>,
+    ) -> Receipt {
+        let verified = match checked {
+            None | Some(Err(TransactionError::TooLarge { .. })) => return Receipt::Malformed,
+            Some(Err(TransactionError::Signature(_))) => return Receipt::BadSignature,
+            Some(Ok(v)) => v,
         };
         let account = verified.account();
         let tx = verified.transaction();
@@ -163,12 +165,17 @@ impl<H: Hasher, V: Verifier> Executor for KvExecutor<H, V> {
                 found: block.height(),
             });
         }
-        let receipts = block
-            .payload()
-            .transactions()
-            .iter()
-            .map(|entry| self.execute(entry).to_bytes())
-            .collect();
+        // One batch of signature checks for the whole block (D-137).
+        let receipts = Transaction::verify_entries(
+            block.payload().transactions(),
+            &self.context,
+            &self.limits,
+            &self.hasher,
+            &self.verifier,
+        )
+        .into_iter()
+        .map(|checked| self.execute(checked).to_bytes())
+        .collect();
         let result = ExecutionResult {
             block_id: block.id(),
             height: block.height(),

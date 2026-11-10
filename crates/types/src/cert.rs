@@ -11,7 +11,7 @@ use crate::bitmap::{BitmapError, SignerBitmap};
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::primitives::{BlockId, EpochNumber, Round, SignatureBytes, ValidatorId};
-use crate::scheme::Verifier;
+use crate::scheme::{SignatureCheck, Verifier};
 use crate::statement::{Statement, TimeoutStatement, VoteStatement};
 use crate::validator::ValidatorSet;
 
@@ -750,17 +750,36 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
     }
 
     /// Checks the bitmap range, the quorum power, and every signature, in that
-    /// order, so cheap rejections come before signature work.
-    pub(crate) fn check_signers(
+    /// order, so cheap rejections come before signature work. The signatures
+    /// are checked as one batch (D-141); a failure names the lowest signer
+    /// whose signature does not verify, as one-by-one checks would.
+    pub(crate) fn check_signers<S: Statement>(
         &self,
         signers: SignerBitmap,
         proof: &CertificateProof,
-        statement: &impl Statement,
+        statement: &S,
     ) -> Result<u128, CertError> {
         let power = self.check_shape(signers, proof)?;
         let CertificateProof::Individual(signatures) = proof;
-        for (index, signature) in signers.iter().zip(signatures) {
-            self.check_signature(index, statement, signature)?;
+        let bytes = statement.to_canonical_bytes();
+        let validators = self.set.validators();
+        let checks: Vec<SignatureCheck<'_>> = signers
+            .iter()
+            .zip(signatures)
+            .map(|(index, signature)| SignatureCheck {
+                key: validators[index].public_key(),
+                domain: S::DOMAIN,
+                statement: &bytes,
+                signature,
+            })
+            .collect();
+        let results = self.verifier.verify_batch(&checks);
+        if let Some((index, _)) = signers
+            .iter()
+            .zip(&results)
+            .find(|(_, result)| result.is_err())
+        {
+            return Err(CertError::BadSignature { index });
         }
         Ok(power)
     }

@@ -14,6 +14,7 @@ recompute every entry.
 
 import argparse
 import difflib
+import hashlib
 import struct
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ from nacl.signing import SigningKey
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "crates/testkit/tests/vectors/v0.txt"
 ORDERBOOK_OUTPUT = ROOT / "crates/orderbook/tests/vectors/orderbook.txt"
+ZIP215_OUTPUT = ROOT / "crates/crypto/tests/vectors/zip215.txt"
 
 CONTEXTS = {
     "validator-id": "sagittarius 2026-10-30 v0 validator-id",
@@ -508,6 +510,190 @@ def build_orderbook():
     return out
 
 
+# --- ZIP-215 (D-137) --------------------------------------------------------
+#
+# An independent, deliberately plain Ed25519 verifier in the arithmetic of
+# RFC 8032 section 5.1, with the validity rules of ZIP-215 and D-137:
+#
+# - A and R: any encoding of a curve point, canonical or not (y is read mod p);
+# - s: canonical (below L);
+# - [8][s]B = [8]R + [8][k]A, with k = SHA-512(R bytes ‖ A bytes ‖ M) mod L;
+# - and, beyond ZIP-215, A of small order is refused (verdict 1).
+#
+# Verdicts: 0 valid, 1 invalid key, 2 invalid signature.
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+IDENTITY = (0, 1, 1, 0)
+
+
+def point_add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % P
+    bb = (y1 + x1) * (y2 + x2) % P
+    cc = 2 * t1 * t2 * D % P
+    dd = 2 * z1 * z2 % P
+    e, f, g, h_ = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % P, g * h_ % P, f * g % P, e * h_ % P)
+
+
+def point_mul(n, point):
+    out = IDENTITY
+    while n > 0:
+        if n & 1:
+            out = point_add(out, point)
+        point = point_add(point, point)
+        n >>= 1
+    return out
+
+
+def point_neg(point):
+    x, y, z, t = point
+    return (-x % P, y, z, -t % P)
+
+
+def point_equal(a, b):
+    return (a[0] * b[2] - b[0] * a[2]) % P == 0 and (a[1] * b[2] - b[1] * a[2]) % P == 0
+
+
+def point_compress(point):
+    x, y, z, _ = point
+    zinv = pow(z, P - 2, P)
+    x, y = x * zinv % P, y * zinv % P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def point_decompress(encoding):
+    """Any encoding: y is taken mod p and x = 0 with the sign bit is kept."""
+    value = int.from_bytes(encoding, "little")
+    sign = value >> 255
+    y = (value & ((1 << 255) - 1)) % P
+    x2 = (y * y - 1) * pow(D * y * y + 1, P - 2, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P != 0:
+        x = x * SQRT_M1 % P
+    if (x * x - x2) % P != 0:
+        return None
+    if (x & 1) != sign:
+        x = -x % P
+    return (x, y, 1, x * y % P)
+
+
+BASE = point_decompress(
+    (4 * pow(5, P - 2, P) % P).to_bytes(32, "little")
+)
+
+
+def small_order(point):
+    return point_equal(point_mul(8, point), IDENTITY)
+
+
+def challenge(r_bytes, a_bytes, message):
+    return int.from_bytes(hashlib.sha512(r_bytes + a_bytes + message).digest(), "little") % L
+
+
+def zip215_verdict(a_bytes, signature, message):
+    a = point_decompress(a_bytes)
+    if a is None or small_order(a):
+        return 1
+    r = point_decompress(signature[:32])
+    s = int.from_bytes(signature[32:], "little")
+    if r is None or s >= L:
+        return 2
+    k = challenge(signature[:32], a_bytes, message)
+    lhs = point_mul(8, point_mul(s, BASE))
+    rhs = point_mul(8, point_add(r, point_mul(k, a)))
+    return 0 if point_equal(lhs, rhs) else 2
+
+
+def secret_scalar(seed):
+    digest = bytearray(hashlib.sha512(seed).digest()[:32])
+    digest[0] &= 248
+    digest[31] &= 127
+    digest[31] |= 64
+    return int.from_bytes(digest, "little")
+
+
+def build_zip215():
+    out = []
+    torsion = [IDENTITY]
+    # A point of order 8: the canonical encoding of y = sqrt(...) is easiest
+    # found by clearing the prime-order part of a non-torsion point.
+    probe = 2
+    while len(torsion) < 8:
+        candidate = point_decompress(probe.to_bytes(32, "little"))
+        probe += 1
+        if candidate is None:
+            continue
+        t = point_mul(L, candidate)
+        if point_equal(point_mul(4, t), IDENTITY):
+            continue
+        torsion = [point_mul(i, t) for i in range(8)]
+    canonical = [point_compress(t) for t in torsion]
+    non_canonical = []
+    for y in range(19):
+        for sign_bit in (0, 1):
+            encoding = ((y + P) | (sign_bit << 255)).to_bytes(32, "little")
+            point = point_decompress(encoding)
+            if point is not None:
+                non_canonical.append((encoding, point))
+    for sign_only in (b"\x01" + b"\x00" * 30 + b"\x80", b"\xec" + b"\xff" * 31):
+        non_canonical.append((sign_only, point_decompress(sign_only)))
+    small_r = canonical + [e for e, p in non_canonical if small_order(p)]
+    large_non_canonical = [e for e, p in non_canonical if not small_order(p)]
+
+    cases = []
+
+    def case(key, signature, statement):
+        cases.append((key, signature, statement))
+
+    for seed in (1, 2, 3):
+        sk, pk = keypair(seed)
+        statement = b"zip215 honest " + bytes([seed])
+        honest = sign(sk, "transaction-signature", statement)
+        message = h("transaction-signature", statement)
+        a = secret_scalar(bytes([seed]) * 32)
+        case(pk, honest, statement)
+        # Tampered statement, and a signature from the wrong key.
+        case(pk, honest, statement + b"!")
+        case(keypair(seed + 10)[1], honest, statement)
+        # s + L: the same scalar, encoded non-canonically.
+        s = int.from_bytes(honest[32:], "little")
+        case(pk, honest[:32] + (s + L).to_bytes(32, "little"), statement)
+        # R plus a torsion point: valid only under the cofactored equation.
+        r = point_decompress(honest[:32])
+        shifted = point_compress(point_add(r, torsion[seed]))
+        k = challenge(shifted, pk, message)
+        case(pk, shifted + ((k * a) % L).to_bytes(32, "little"), statement)
+        # R of small order, canonical or not, with s = k·a.
+        for r_bytes in small_r[seed - 1 :: 3]:
+            k = challenge(r_bytes, pk, message)
+            case(pk, r_bytes + ((k * a) % L).to_bytes(32, "little"), statement)
+        # R not on the curve.
+        case(pk, (2).to_bytes(32, "little") + honest[32:], statement)
+    # Small-order keys, which ZIP-215 alone would accept with s = 0.
+    for a_bytes in small_r:
+        case(a_bytes, a_bytes + bytes(32), b"zip215 small key")
+    # Non-canonical encodings of points that are not small: valid keys, but
+    # no signature here verifies.
+    for a_bytes in large_non_canonical:
+        case(a_bytes, small_r[1] + bytes(32), b"zip215 non-canonical key")
+
+    for n, (key, signature, statement) in enumerate(cases):
+        verdict = zip215_verdict(key, signature, h("transaction-signature", statement))
+        out.append((f"zip215_{n:02}_key", key))
+        out.append((f"zip215_{n:02}_signature", signature))
+        out.append((f"zip215_{n:02}_statement", statement))
+        out.append((f"zip215_{n:02}_verdict", u8(verdict)))
+    # Every verdict occurs.
+    verdicts = {v[0] for name, v in out if name.endswith("_verdict")}
+    assert verdicts == {0, 1, 2}, verdicts
+    return out
+
+
 def render(vectors):
     lines = ["# Generated by tools/vectors/gen.py. Do not edit."]
     lines += [f"{name} {value.hex()}" for name, value in vectors]
@@ -520,7 +706,11 @@ def main():
     args = parser.parse_args()
 
     failed = 0
-    for output, vectors in ((OUTPUT, build()), (ORDERBOOK_OUTPUT, build_orderbook())):
+    for output, vectors in (
+        (OUTPUT, build()),
+        (ORDERBOOK_OUTPUT, build_orderbook()),
+        (ZIP215_OUTPUT, build_zip215()),
+    ):
         text = render(vectors)
         if not args.check:
             output.parent.mkdir(parents=True, exist_ok=True)

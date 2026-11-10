@@ -36,6 +36,16 @@ impl fmt::Display for SignatureError {
 
 impl std::error::Error for SignatureError {}
 
+/// One signature check: `signature` by `key` over the digest of `statement`
+/// in `domain`.
+#[derive(Clone, Copy, Debug)]
+pub struct SignatureCheck<'a> {
+    pub key: &'a PublicKeyBytes,
+    pub domain: Domain,
+    pub statement: &'a [u8],
+    pub signature: &'a SignatureBytes,
+}
+
 /// Verifies a signature over the digest of `statement` in `domain`.
 pub trait Verifier {
     fn verify(
@@ -45,6 +55,16 @@ pub trait Verifier {
         statement: &[u8],
         signature: &SignatureBytes,
     ) -> Result<(), SignatureError>;
+
+    /// Checks every item, answering for each exactly what
+    /// [`Verifier::verify`] answers (D-137). Implementations may check them
+    /// together; this default checks them one by one.
+    fn verify_batch(&self, checks: &[SignatureCheck<'_>]) -> Vec<Result<(), SignatureError>> {
+        checks
+            .iter()
+            .map(|c| self.verify(c.key, c.domain, c.statement, c.signature))
+            .collect()
+    }
 }
 
 /// Signs the digest of `statement` in `domain`.

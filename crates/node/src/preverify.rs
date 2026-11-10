@@ -1,4 +1,4 @@
-//! Signature checks off the consensus loop (D-107).
+//! Signature checks off the consensus loop (D-107), in batches (D-137).
 //!
 //! Every transaction is checked by the mempool when it is admitted and by
 //! the executor when its block executes, both on the node's single runtime
@@ -44,13 +44,16 @@ impl Preverify {
         self.exchange
     }
 
-    /// Checks each entry's signature on this thread, filling the cache.
+    /// Checks the entries' signatures on this thread as one batch (D-137),
+    /// filling the cache.
     pub fn warm(&self, entries: &[Vec<u8>]) {
-        for entry in entries {
-            if let Ok(tx) = Transaction::decode_entry(entry, &self.limits) {
-                let _ = tx.verify(&self.context, &self.limits, &Blake3Hasher, &self.verifier);
-            }
-        }
+        let _ = Transaction::verify_entries(
+            entries,
+            &self.context,
+            &self.limits,
+            &Blake3Hasher,
+            &self.verifier,
+        );
     }
 
     /// [`Preverify::warm`] on the blocking pool; hands the entries back.

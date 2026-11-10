@@ -86,7 +86,8 @@ In order, the work that unblocks the most:
 18. ~~E4.9 throughput past 4,000 tx/s (D-106 to D-110).~~ Done: one signature check per node,
     checks off the loop, a realistic generator, a per-core target, and a mempool that survives
     overload. 8,000 tx/s needs at least 8 host cores; the 2-core container reaches 4,000.
-19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109),
+19. M4 closed on 2026-11-05. Carried forward: the 8,000 tx/s step on an 8-core host (D-109;
+    passed on two cores after E5.6),
     CI as a required check (E1.1), and batch signature verification as its own decision
     (taken as D-137 on 2026-11-09).
 20. ~~E5.1 order-book specification (D-111 to D-118).~~ Done: [`orderbook.md`](orderbook.md).
@@ -97,10 +98,21 @@ In order, the work that unblocks the most:
 23. ~~E5.4 state root decision (D-127 to D-130).~~ Done: state certificates every ten heights
     and certified checkpoint sync.
 24. ~~E5.5 query and indexing (D-131 to D-134).~~ Done: read endpoints and a bounded fill log.
-25. E5.6 ZIP-215 signatures and batch verification (D-137): one validity rule for single and
-    batch checks, batch-verified cache misses, small-order keys rejected, vectors regenerated.
-26. M5 exit gate review: replay equivalence, conservation, deterministic matching.
-27. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
+25. ~~E5.6 ZIP-215 signatures and batch verification (D-137, D-139 to D-141).~~ Done: one
+    validity rule, batched checks, and the 8,000 tx/s step passing on two cores; one finding open.
+26. Findings from E5.6 verification, each needing a decision:
+    - Overload recovery (baseline row D-110 fails since the ladder reaches 16,000 tx/s): pools
+      keep transactions waiting behind a nonce gap forever, so after an overload every pool
+      stays full.
+    - Devnet harness: when one validator starts about 10 s late (start-up checkpoint sync, D-130,
+      waits 10 s on a peer that is itself starting), the chain passes an executor checkpoint
+      before the test's transactions, and after the restart `/tx` answers "unknown" for those
+      below the checkpoint (the commit index is rebuilt only by replay). Reproduced with the
+      binary from before E5.6.
+    - Mempool: once, after view changes, a sender's later nonces were proposed while the earlier
+      run was still in flight in an abandoned proposal, and executed with a gapped receipt.
+27. M5 exit gate review: replay equivalence, conservation, deterministic matching.
+28. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
     model of the handoff, and block timestamps (D-138) in the same header change.
 
 ---
@@ -719,18 +731,25 @@ Decisions D-131 to D-134.
 
 Done when: the M5 exit gate passes.
 
-### E5.6 ZIP-215 signatures and batch verification
+### E5.6 ZIP-215 signatures and batch verification (done; one baseline finding open)
 
-Decision D-137.
+Decisions D-137, D-139 to D-141.
 
-- [ ] One Ed25519 validity rule, ZIP-215, for transactions and consensus messages; small-order
-      public keys rejected by a separate check; golden vectors for the accepted and refused edges.
-- [ ] Batch verification of cache misses in mempool batches and block payloads, falling back to
-      single checks to name the bad signature; the D-106 cache unchanged.
-- [ ] Throughput re-measured against D-109.
+- [x] One Ed25519 validity rule, ZIP-215, for transactions and consensus messages; small-order
+      public keys rejected by a separate check; golden vectors for the accepted and refused edges:
+      66 cases whose verdicts an independent Python verifier computes (`tools/vectors/gen.py`).
+- [x] Batch verification of cache misses in mempool batches and block payloads, falling back to
+      single checks to name the bad signature; the D-106 cache unchanged. Certificates batch too
+      (D-141). A batch costs about 23 µs per signature against 53 µs single (2.25×).
+- [x] Throughput re-measured against D-109: the 8,000 tx/s step (the D-109 maximum) now passes on
+      the 2-core container (7,827 to 8,014 tx/s, inclusion p99 0.66 to 1.77 s), up from 4,000.
+- [ ] Finding: with 8,000 passing, the ladder's overload step is now 16,000 tx/s, and the
+      4,000 tx/s step after it misses its inclusion target (p99 2.8 to 3.5 s). After the overload,
+      every pool stays full (10,000 transactions waiting behind nonce gaps that never fill) and
+      nothing expires them; see Next up.
 
 Done when: single and batch checks agree on every vector and a property test, and the baseline
-still meets its targets.
+still meets its targets. The first holds; the overload row of the baseline does not.
 
 ---
 

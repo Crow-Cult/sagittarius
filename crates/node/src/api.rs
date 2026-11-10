@@ -627,7 +627,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 25] = [
+    let rows: [(&str, &str, &str, u64); 27] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -670,6 +670,18 @@ pub fn render_metrics(s: &Status) -> String {
             "counter",
             "Signature checks that ran the curve arithmetic.",
             s.signature_checks,
+        ),
+        (
+            "signature_batched_total",
+            "counter",
+            "Signature checks run in batches (D-137).",
+            s.signature_batched,
+        ),
+        (
+            "signature_batch_fallbacks_total",
+            "counter",
+            "Batch chunks checked one by one because a signature in them was bad.",
+            s.signature_fallbacks,
         ),
         (
             "checkpoints_total",
@@ -854,7 +866,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 25);
+        assert_eq!(text.lines().count(), 3 * 27);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

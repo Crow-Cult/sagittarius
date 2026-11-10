@@ -20,7 +20,8 @@ use sagittarius_execution::ExecutionError;
 use sagittarius_types::{
     AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, Encode, ExecutionResult,
     Executor, ExecutorSnapshot, Hasher, Height, ProtocolContext, ProtocolLimits, PublicKeyBytes,
-    Reader, Transaction, TransactionError, ValidatedBlock, Verifier, account_id, decode_exact,
+    Reader, Transaction, TransactionError, ValidatedBlock, VerifiedTransaction, Verifier,
+    account_id, decode_exact,
 };
 
 use crate::action::Body;
@@ -178,14 +179,20 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
         self.hasher.digest(Domain::StateRoot, &preimage)
     }
 
-    fn admit(&mut self, entry: &[u8]) -> Result<(AccountId, Body), ExchangeReceipt> {
-        let Ok(tx) = Transaction::decode_entry(entry, &self.limits) else {
-            return Err(ExchangeReceipt::Malformed);
-        };
-        let verified = match tx.verify(&self.context, &self.limits, &self.hasher, &self.verifier) {
-            Ok(v) => v,
-            Err(TransactionError::TooLarge { .. }) => return Err(ExchangeReceipt::Malformed),
-            Err(TransactionError::Signature(_)) => return Err(ExchangeReceipt::BadSignature),
+    /// Admits one payload entry, decoded and signature-checked with the rest
+    /// of its block (`None`: it does not decode).
+    fn admit(
+        &mut self,
+        checked: Option<Result<VerifiedTransaction, TransactionError>>,
+    ) -> Result<(AccountId, Body), ExchangeReceipt> {
+        let verified = match checked {
+            None | Some(Err(TransactionError::TooLarge { .. })) => {
+                return Err(ExchangeReceipt::Malformed);
+            }
+            Some(Err(TransactionError::Signature(_))) => {
+                return Err(ExchangeReceipt::BadSignature);
+            }
+            Some(Ok(v)) => v,
         };
         let account = verified.account();
         let tx = verified.transaction();
@@ -235,8 +242,16 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
         }
         let mut admitted = Vec::new();
         let mut slots = Vec::new();
-        for (index, entry) in block.payload().transactions().iter().enumerate() {
-            match self.admit(entry) {
+        // One batch of signature checks for the whole block (D-137).
+        let checked = Transaction::verify_entries(
+            block.payload().transactions(),
+            &self.context,
+            &self.limits,
+            &self.hasher,
+            &self.verifier,
+        );
+        for (index, checked) in checked.into_iter().enumerate() {
+            match self.admit(checked) {
                 Ok((sender, body)) => {
                     slots.push(Slot::Admitted(admitted.len()));
                     admitted.push(Admitted {

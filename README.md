@@ -37,7 +37,7 @@ compatibility or equivalent performance.
 | Crate | Contents |
 | --- | --- |
 | `sagittarius-types` | Canonical codec, identifiers, validator sets and quorums, certificates, blocks, wire messages, and their verification behind the `Hasher`/`Verifier`/`Signer` traits; runtime contracts (`Executor`, `SafetyJournal`, `BlockStore`). No dependencies. |
-| `sagittarius-crypto` | BLAKE3 domain-separated hashing, Ed25519 signing and strict verification, leader election |
+| `sagittarius-crypto` | BLAKE3 domain-separated hashing, Ed25519 signing and ZIP-215 verification (single and batch), leader election |
 | `sagittarius-config` | Canonical genesis config, chain ID, genesis validation, local node settings |
 | `sagittarius-pacemaker` | Logical pacemaker: view entry on certificate evidence, view timer with backoff, HotStuff-2 leader wait, timeouts and timeout certificates. Depends on `types` only; no clock |
 | `sagittarius-consensus` | Block tree: validated blocks above a pruning root, ancestry and committed-tip conflict checks, certificate index and `high_qc`, H1 evidence for conflicting QCs, bounded orphan buffering and fetch requests, pruning. The pure reducer `Engine::transition(state, input) -> (state, effects)` wiring pacemaker, safety rules, and tree to the transition table: V1, V2, Q1, N1, P2, C1, H1, finality, sync serving, restart. Depends on `types`, `safety`, and `pacemaker` Leader reputation (D-102 to D-104): the on-track leader follows from the chain's activity, with a backup proposer after timeouts. |
