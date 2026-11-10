@@ -578,6 +578,7 @@ impl<'a> ConsensusNode<'a> {
                 request,
                 max_txs,
                 max_bytes,
+                ..
             } => self.reap_batch(ctx, request, max_txs, max_bytes),
             Effect::ArmTimer { timer, duration_ms } => {
                 let handle = ctx.schedule(duration_ms, Local::Input(Input::TimerExpired(timer)));

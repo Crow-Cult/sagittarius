@@ -5,11 +5,15 @@
 //!   nonce up to [`MempoolLimits::nonce_window`] ahead. A known transaction ID
 //!   is a duplicate; another transaction for a sender and nonce already held
 //!   is refused (first seen wins; there are no fees to replace by).
-//! - Reaping: round-robin across senders, one transaction per sender per
-//!   pass, each sender contributing only the contiguous run of nonces after
-//!   its committed nonce that is not already in flight. Reaped transactions,
-//!   and held transactions seen in another leader's proposal, are in flight
-//!   until they commit or [`MempoolLimits::in_flight_views`] views pass.
+//! - Reaping (D-144): round-robin across senders, one transaction per sender
+//!   per pass, each sender contributing the contiguous run of held nonces
+//!   after those the new block's uncommitted ancestors already carry (its
+//!   committed nonce when they carry none). A transaction in a proposal on
+//!   another branch is reaped again: that proposal is not in the new
+//!   block's chain, so skipping its nonces would leave a gap. Reaped
+//!   transactions, and held transactions seen in another leader's proposal,
+//!   are in flight (reported, and never evicted) until they commit or
+//!   [`MempoolLimits::in_flight_views`] views pass.
 //! - Bounds and eviction (D-110): total transactions and bytes, and
 //!   transactions per sender. A sender's *ready* transactions are the
 //!   contiguous run from its committed nonce; the rest wait behind a gap.
@@ -17,7 +21,12 @@
 //!   could be proposed is not lost to overload. When the pool is full, a
 //!   newcomer that would be ready evicts the highest waiting nonce of the
 //!   sender with the most waiting (not in flight); a newcomer that would
-//!   wait behind a gap evicts nothing and is refused.
+//!   wait behind a gap evicts nothing and is refused. Choosing the victim
+//!   costs O(log n) (D-143): each sender's waiting count is kept in an
+//!   ordered index, updated whenever its lane changes.
+//! - Expiry (D-143): a transaction still waiting behind a gap
+//!   [`MempoolLimits::waiting_views`] views after it was admitted leaves the
+//!   pool, so a gap that never fills does not hold its room forever.
 //! - Commit: [`Mempool::committed`] advances senders' nonces and drops what
 //!   they make stale.
 //!
@@ -40,8 +49,11 @@ pub struct MempoolLimits {
     pub per_sender: usize,
     /// Nonces accepted: `next..next + nonce_window`.
     pub nonce_window: u64,
-    /// Views after which an in-flight transaction is eligible again.
+    /// Views after which an in-flight transaction is no longer in flight.
     pub in_flight_views: u64,
+    /// Views after admission at which a transaction still waiting behind a
+    /// gap expires (D-143).
+    pub waiting_views: u64,
 }
 
 impl MempoolLimits {
@@ -52,6 +64,7 @@ impl MempoolLimits {
         per_sender: 64,
         nonce_window: 64,
         in_flight_views: 8,
+        waiting_views: 1_000,
     };
 }
 
@@ -136,6 +149,8 @@ struct Entry {
     id: TxId,
     bytes: Vec<u8>,
     in_flight: Option<Round>,
+    /// The pool's view when it was admitted.
+    since: Round,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -154,18 +169,34 @@ impl Lane {
             .count() as u64
     }
 
-    /// Transactions behind a gap that are not in flight: how many, and the
-    /// highest nonce among them.
-    fn waiting(&self) -> Option<(usize, u64)> {
+    /// Transactions behind a gap that are not in flight, the ones eviction
+    /// and expiry may drop.
+    fn waiting(&self) -> impl DoubleEndedIterator<Item = (&u64, &Entry)> {
         let first_gap = self.next + self.ready_len(self.next);
-        let mut waiting = self
-            .txs
+        self.txs
             .range(first_gap..)
             .filter(|(_, e)| e.in_flight.is_none())
-            .map(|(n, _)| *n);
-        let highest = waiting.next_back()?;
-        Some((waiting.count() + 1, highest))
     }
+
+    fn summary(&self) -> Option<Waiting> {
+        let highest = *self.waiting().next_back()?.0;
+        let (count, bytes) = self
+            .waiting()
+            .fold((0, 0), |(c, b), (_, e)| (c + 1, b + e.bytes.len()));
+        Some(Waiting {
+            count,
+            bytes,
+            highest,
+        })
+    }
+}
+
+/// A sender's waiting transactions, as indexed for eviction (D-143).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Waiting {
+    count: usize,
+    bytes: usize,
+    highest: u64,
 }
 
 /// Counters for operators and tests.
@@ -175,6 +206,8 @@ pub struct MempoolStats {
     pub duplicates: u64,
     pub rejected: u64,
     pub evicted: u64,
+    /// Waiting transactions that expired (D-143).
+    pub expired: u64,
     pub committed: u64,
     pub reaped: u64,
 }
@@ -193,6 +226,14 @@ pub struct Mempool<H, V> {
     /// Transactions seen in recent proposals, by view, held or not: one that
     /// arrives by gossip after its proposal is admitted already in flight.
     seen: BTreeMap<TxId, Round>,
+    /// The latest view the pool was told of; admission records it.
+    view: Round,
+    /// D-143: each sender's waiting transactions, and the eviction order
+    /// over them (most waiting first, ties to the larger account ID).
+    waiting: BTreeMap<AccountId, Waiting>,
+    victims: std::collections::BTreeSet<(usize, AccountId)>,
+    waiting_txs: usize,
+    waiting_bytes: usize,
     stats: MempoolStats,
 }
 
@@ -225,6 +266,11 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
             bytes: 0,
             cursor: None,
             seen: BTreeMap::new(),
+            view: Round::new(0),
+            waiting: BTreeMap::new(),
+            victims: std::collections::BTreeSet::new(),
+            waiting_txs: 0,
+            waiting_bytes: 0,
             stats: MempoolStats::default(),
         }
     }
@@ -331,10 +377,12 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                 id,
                 bytes: bytes.to_vec(),
                 in_flight: self.seen.get(&id).copied(),
+                since: self.view,
             },
         );
         self.ids.insert(id, (account, nonce));
         self.bytes += bytes.len();
+        self.refresh(&account);
         Ok(Admitted {
             id,
             account,
@@ -357,17 +405,10 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         }
         // Evicting every waiting transaction not in flight is the most room
         // eviction can make.
-        let (count, bytes) = self
-            .lanes
-            .values()
-            .flat_map(|l| {
-                let first_gap = l.next + l.ready_len(l.next);
-                l.txs
-                    .range(first_gap..)
-                    .filter(|(_, e)| e.in_flight.is_none())
-            })
-            .fold((0, 0), |(c, b), (_, e)| (c + 1, b + e.bytes.len()));
-        fits(self.ids.len() - count, self.bytes - bytes)
+        fits(
+            self.ids.len() - self.waiting_txs,
+            self.bytes - self.waiting_bytes,
+        )
     }
 
     /// Evicts waiting transactions until one of `size` bytes fits, or
@@ -380,16 +421,10 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
             }
             // The sender with the most waiting transactions; ties go to the
             // larger account ID.
-            let victim = self
-                .lanes
-                .iter()
-                .map(|(a, l)| (l.waiting(), *a))
-                .filter(|(waiting, _)| waiting.is_some())
-                .max_by_key(|(waiting, a)| (waiting.map_or(0, |(count, _)| count), *a))
-                .and_then(|(waiting, a)| waiting.map(|(_, highest)| (a, highest)));
-            let Some((victim, highest)) = victim else {
+            let Some(&(_, victim)) = self.victims.last() else {
                 return Err(Rejection::PoolFull);
             };
+            let highest = self.waiting[&victim].highest;
             self.remove(&victim, highest);
             self.stats.evicted += 1;
         }
@@ -407,34 +442,99 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         if lane.txs.is_empty() {
             self.lanes.remove(account);
         }
+        self.refresh(account);
     }
 
-    /// Makes in-flight transactions older than the expiry eligible again,
-    /// and forgets proposals that old.
+    /// Re-indexes `account`'s waiting transactions after its lane changed.
+    fn refresh(&mut self, account: &AccountId) {
+        if let Some(old) = self.waiting.remove(account) {
+            self.victims.remove(&(old.count, *account));
+            self.waiting_txs -= old.count;
+            self.waiting_bytes -= old.bytes;
+        }
+        let Some(new) = self.lanes.get(account).and_then(Lane::summary) else {
+            return;
+        };
+        self.victims.insert((new.count, *account));
+        self.waiting_txs += new.count;
+        self.waiting_bytes += new.bytes;
+        self.waiting.insert(*account, new);
+    }
+
+    /// Ends in-flight marks older than [`MempoolLimits::in_flight_views`],
+    /// forgets proposals that old, and drops waiting transactions older than
+    /// [`MempoolLimits::waiting_views`] (D-143).
     fn expire(&mut self, view: Round) {
+        self.view = self.view.max(view);
         let horizon = self.limits.in_flight_views;
+        let patience = self.limits.waiting_views;
+        let now = self.view.get();
         self.seen
-            .retain(|_, at| at.get().saturating_add(horizon) >= view.get());
-        for lane in self.lanes.values_mut() {
+            .retain(|_, at| at.get().saturating_add(horizon) >= now);
+        let mut changed = Vec::new();
+        let mut expired = Vec::new();
+        for (account, lane) in &mut self.lanes {
+            let mut touched = false;
             for entry in lane.txs.values_mut() {
                 if entry
                     .in_flight
-                    .is_some_and(|at| at.get().saturating_add(horizon) < view.get())
+                    .is_some_and(|at| at.get().saturating_add(horizon) < now)
                 {
                     entry.in_flight = None;
+                    touched = true;
                 }
             }
+            expired.extend(
+                lane.waiting()
+                    .filter(|(_, e)| e.since.get().saturating_add(patience) < now)
+                    .map(|(n, _)| (*account, *n)),
+            );
+            if touched {
+                changed.push(*account);
+            }
+        }
+        for account in &changed {
+            self.refresh(account);
+        }
+        for (account, nonce) in expired {
+            self.remove(&account, nonce);
+            self.stats.expired += 1;
         }
     }
 
-    /// The payload for a proposal at `view`: round-robin across senders,
-    /// contiguous nonces only, within `max_txs` and `max_bytes`. The
-    /// transactions are in flight from now.
-    pub fn reap(&mut self, max_txs: usize, max_bytes: usize, view: Round) -> Vec<Vec<u8>> {
+    /// The payload for a proposal at `view` whose parent's uncommitted
+    /// chain carries `ancestry` (payload entries, oldest block first):
+    /// round-robin across senders, each sender's contiguous nonces after
+    /// those the ancestry carries, within `max_txs` and `max_bytes`
+    /// (D-144). The transactions are in flight from now.
+    pub fn reap<'b>(
+        &mut self,
+        max_txs: usize,
+        max_bytes: usize,
+        view: Round,
+        ancestry: impl IntoIterator<Item = &'b [u8]>,
+    ) -> Vec<Vec<u8>> {
         self.expire(view);
-        // Each sender's reapable run: walking contiguous nonces from its
-        // committed nonce, past those already in flight, the eligible ones
-        // up to the first gap or in-flight entry.
+        // Each sender's next nonce after the ancestry, counted as execution
+        // would: a transaction for the expected nonce advances it. (An entry
+        // with a bad signature would not; only a Byzantine leader proposes
+        // one, and it can leave a gap with a future nonce anyway.)
+        let mut after: BTreeMap<AccountId, u64> = BTreeMap::new();
+        for bytes in ancestry {
+            let Ok(tx) = Transaction::decode_entry(bytes, &self.protocol) else {
+                continue;
+            };
+            let account = account_id(&self.hasher, &tx.sender);
+            let Some(lane) = self.lanes.get(&account) else {
+                continue;
+            };
+            let next = after.entry(account).or_insert(lane.next);
+            if tx.nonce == *next {
+                *next += 1;
+            }
+        }
+        // Each sender's reapable run: the contiguous held nonces from there,
+        // in flight or not (a mark from another branch does not count).
         let order: Vec<AccountId> = match self.cursor {
             Some(c) => self
                 .lanes
@@ -448,17 +548,12 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
             .into_iter()
             .map(|a| {
                 let lane = &self.lanes[&a];
-                let mut run = Vec::new();
-                for (expected, (&nonce, entry)) in (lane.next..).zip(&lane.txs) {
-                    if nonce != expected {
-                        break;
-                    }
-                    match (entry.in_flight.is_some(), run.is_empty()) {
-                        (true, true) => {}
-                        (true, false) => break,
-                        (false, _) => run.push(nonce),
-                    }
-                }
+                let start = after.get(&a).copied().unwrap_or(lane.next);
+                let run = (start..)
+                    .zip(lane.txs.range(start..))
+                    .take_while(|(expected, (nonce, _))| expected == *nonce)
+                    .map(|(nonce, _)| nonce)
+                    .collect();
                 (a, run)
             })
             .collect();
@@ -501,6 +596,11 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                 entry.in_flight = Some(view);
             }
         }
+        let touched: std::collections::BTreeSet<AccountId> =
+            taken.iter().map(|(a, _)| *a).collect();
+        for account in &touched {
+            self.refresh(account);
+        }
         if let Some((account, _)) = taken.last() {
             self.cursor = Some(*account);
         }
@@ -533,6 +633,7 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                 .and_then(|l| l.txs.get_mut(&nonce))
             {
                 entry.in_flight = Some(view);
+                self.refresh(&account);
             }
         }
     }
@@ -550,6 +651,7 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                 self.remove(&account, nonce);
                 self.stats.committed += 1;
             }
+            self.refresh(&account);
         }
     }
 }

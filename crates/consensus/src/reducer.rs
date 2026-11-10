@@ -88,9 +88,12 @@ pub enum Effect {
         to: ValidatorId,
         request: SyncRequest,
     },
-    /// Ask the mempool for a payload; it comes back as `BatchReady`.
+    /// Ask the mempool for a payload; it comes back as `BatchReady`. The
+    /// block is meant to extend `parent` (the `high_qc` block when asked),
+    /// so the payload continues that chain (D-144).
     RequestBatch {
         request: RequestId,
+        parent: BlockId,
         max_txs: u32,
         max_bytes: u32,
     },
@@ -1118,6 +1121,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let limits = self.validator.limits();
         out.push(Effect::RequestBatch {
             request,
+            parent: st.tree.high_qc().block_id(),
             max_txs: limits.max_block_txs,
             max_bytes: limits.max_payload_bytes,
         });

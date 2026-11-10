@@ -67,6 +67,7 @@ struct MempoolFile {
     per_sender: Option<usize>,
     nonce_window: Option<u64>,
     in_flight_views: Option<u64>,
+    waiting_views: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -140,6 +141,7 @@ impl NodeConfig {
             per_sender: m.per_sender.unwrap_or(d.per_sender),
             nonce_window: m.nonce_window.unwrap_or(d.nonce_window),
             in_flight_views: m.in_flight_views.unwrap_or(d.in_flight_views),
+            waiting_views: m.waiting_views.unwrap_or(d.waiting_views),
         });
         let path = |p: PathBuf| if p.is_absolute() { p } else { base.join(p) };
         Ok(Self {
@@ -210,6 +212,7 @@ mod tests {
             "{ID}" = "127.0.0.1:26601"
             [mempool]
             max_txs = 50
+            waiting_views = 500
             "#
         );
         let c = NodeConfig::parse(&text, Path::new("/srv/v0")).unwrap();
@@ -219,6 +222,7 @@ mod tests {
         assert_eq!(c.log_format, LogFormat::Text);
         assert_eq!(c.peers.len(), 1);
         assert_eq!(c.mempool.max_txs, 50);
+        assert_eq!(c.mempool.waiting_views, 500);
         assert_eq!(c.mempool.per_sender, MempoolLimits::DEFAULT.per_sender);
     }
 

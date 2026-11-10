@@ -100,20 +100,11 @@ In order, the work that unblocks the most:
 24. ~~E5.5 query and indexing (D-131 to D-134).~~ Done: read endpoints and a bounded fill log.
 25. ~~E5.6 ZIP-215 signatures and batch verification (D-137, D-139 to D-141).~~ Done: one
     validity rule, batched checks, and the 8,000 tx/s step passing on two cores; one finding open.
-26. Findings from E5.6 verification, each needing a decision:
-    - Overload recovery (baseline row D-110 fails since the ladder reaches 16,000 tx/s): pools
-      keep transactions waiting behind a nonce gap forever, so after an overload every pool
-      stays full.
-    - Devnet harness: when one validator starts about 10 s late (start-up checkpoint sync, D-130,
-      waits 10 s on a peer that is itself starting), the chain passes an executor checkpoint
-      before the test's transactions, and after the restart `/tx` answers "unknown" for those
-      below the checkpoint (the commit index is rebuilt only by replay). Reproduced with the
-      binary from before E5.6.
-    - Mempool: once, after view changes, a sender's later nonces were proposed while the earlier
-      run was still in flight in an abandoned proposal, and executed with a gapped receipt.
-      Root cause (verification review, 2026-11-10): reaping skips a run that is in flight and
-      takes the nonces after it, whether or not the block being built descends from the
-      proposal that holds that run.
+26. ~~Findings from E5.6 verification.~~ Done (D-143 to D-145): waiting transactions expire and
+    eviction picks its victim from an index, so the baseline's overload row passes again;
+    reaping follows the proposal's chain, so a lost proposal no longer leaves gapped receipts;
+    `/tx` after a checkpoint restore is specified, and the devnet checks a restarted node only
+    above its checkpoint.
 27. M5 exit gate review: replay equivalence, conservation, deterministic matching.
 28. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
     model of the handoff, and block timestamps (D-138) in the same header change. Required
@@ -742,7 +733,7 @@ Decisions D-131 to D-134.
 
 Done when: the M5 exit gate passes.
 
-### E5.6 ZIP-215 signatures and batch verification (done; one baseline finding open)
+### E5.6 ZIP-215 signatures and batch verification (done)
 
 Decisions D-137, D-139 to D-141.
 
@@ -754,13 +745,13 @@ Decisions D-137, D-139 to D-141.
       (D-141). A batch costs about 23 µs per signature against 53 µs single (2.25×).
 - [x] Throughput re-measured against D-109: the 8,000 tx/s step (the D-109 maximum) now passes on
       the 2-core container (7,827 to 8,014 tx/s, inclusion p99 0.66 to 1.77 s), up from 4,000.
-- [ ] Finding: with 8,000 passing, the ladder's overload step is now 16,000 tx/s, and the
-      4,000 tx/s step after it misses its inclusion target (p99 2.8 to 3.5 s). After the overload,
-      every pool stays full (10,000 transactions waiting behind nonce gaps that never fill) and
-      nothing expires them; see Next up.
+- [x] Finding: with 8,000 passing, the ladder's overload step is now 16,000 tx/s, and the
+      4,000 tx/s step after it missed its inclusion target (p99 2.8 to 3.5 s): every pool stayed
+      full of transactions waiting behind nonce gaps that never fill. Fixed by D-143 (p99 213 ms);
+      the review's two other findings by D-144 and D-145.
 
 Done when: single and batch checks agree on every vector and a property test, and the baseline
-still meets its targets. The first holds; the overload row of the baseline does not.
+still meets its targets. Both hold (every baseline target met, 2026-11-10).
 
 ---
 

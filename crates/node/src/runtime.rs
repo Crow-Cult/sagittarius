@@ -1243,13 +1243,26 @@ impl Runtime<'_> {
             }
             Effect::RequestBatch {
                 request,
+                parent,
                 max_txs,
                 max_bytes,
             } => {
+                // D-144: the payload continues the parent's chain, so the
+                // mempool needs what its uncommitted blocks already carry. A
+                // parent not yet known gives an empty ancestry: the payload
+                // may then repeat a nonce (a stale receipt), never skip one.
+                let tree = self.state.tree();
+                let ancestry: Vec<&ValidatedBlock> = tree
+                    .commit_path(&parent)
+                    .map(|path| path.iter().filter_map(|id| tree.get(id)).collect())
+                    .unwrap_or_default();
                 let txs = self.mempool.reap(
                     usize::try_from(max_txs).unwrap_or(usize::MAX),
                     usize::try_from(max_bytes).unwrap_or(usize::MAX),
                     self.state.current_view(),
+                    ancestry
+                        .iter()
+                        .flat_map(|b| b.payload().transactions().iter().map(Vec::as_slice)),
                 );
                 let payload = Payload::new(txs)
                     .validate(self.genesis.limits())

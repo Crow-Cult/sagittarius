@@ -93,8 +93,22 @@ fn admission_checks_encoding_signature_nonce_window_and_duplicates() {
     assert_eq!((s.admitted, s.duplicates, s.rejected), (4, 1, 6));
 }
 
+/// Payload entries as the ancestry `reap` takes.
+fn chain(blocks: &[&[Vec<u8>]]) -> Vec<Vec<u8>> {
+    blocks.iter().flat_map(|b| b.iter().cloned()).collect()
+}
+
+fn reap(p: &mut Pool, max: usize, view: u64, ancestry: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    p.reap(
+        max,
+        1 << 20,
+        Round::new(view),
+        ancestry.iter().map(Vec::as_slice),
+    )
+}
+
 #[test]
-fn reaping_is_round_robin_contiguous_and_holds_transactions_in_flight() {
+fn reaping_is_round_robin_contiguous_and_follows_the_chain() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);
     let mut p = pool(&net, MempoolLimits::DEFAULT);
     for n in 0..3 {
@@ -105,8 +119,8 @@ fn reaping_is_round_robin_contiguous_and_holds_transactions_in_flight() {
     }
     // Client 102 has a gap: nonce 0 is missing, so nonce 1 waits.
     p.admit(&tx(&net, 102, 1, b""), &zero).unwrap();
-    let order = |p: &mut Pool, view| who(&net, &p.reap(100, 1 << 20, Round::new(view)));
-    let first = order(&mut p, 1);
+    let b1 = reap(&mut p, 100, 1, &[]);
+    let first = who(&net, &b1);
     assert_eq!(first.len(), 5);
     let mut by_sender: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
     for (s, n) in &first {
@@ -117,23 +131,102 @@ fn reaping_is_round_robin_contiguous_and_holds_transactions_in_flight() {
     assert!(!by_sender.contains_key(&102));
     // Interleaved: the first two entries come from different senders.
     assert_ne!(first[0].0, first[1].0);
-    assert!(order(&mut p, 2).is_empty(), "everything is in flight");
     let id = p.id_of(&tx(&net, 100, 2, b"")).unwrap();
     assert_eq!(p.state(&id), Some(TxState::InFlight(Round::new(1))));
-
-    // Client 100's first two commit; its third stays in flight.
-    p.committed([(account(100), 2)]);
-    assert_eq!(p.len(), 4);
+    // A child of that block: its chain already carries them.
+    assert!(reap(&mut p, 100, 2, &b1).is_empty());
     // Client 102's gap is filled: both its nonces become reapable.
     p.admit(&tx(&net, 102, 0, b""), &zero).unwrap();
-    assert_eq!(order(&mut p, 3), [(102, 0), (102, 1)]);
-    // Eight views later the rest is eligible again (the block was lost).
-    let again: BTreeSet<_> = order(&mut p, 1 + 8 + 1).into_iter().collect();
+    assert_eq!(who(&net, &reap(&mut p, 100, 3, &b1)), [(102, 0), (102, 1)]);
+    // D-144: a block that does not build on the first one (it was lost)
+    // carries its transactions again at once, without waiting for the
+    // in-flight marks to end.
+    let again: BTreeSet<_> = who(&net, &reap(&mut p, 100, 4, &[])).into_iter().collect();
     assert_eq!(
         again,
-        BTreeSet::from([(100, 2), (101, 0), (101, 1)]),
-        "only what expired"
+        BTreeSet::from([
+            (100, 0),
+            (100, 1),
+            (100, 2),
+            (101, 0),
+            (101, 1),
+            (102, 0),
+            (102, 1)
+        ])
     );
+    // Committed nonces leave the pool.
+    p.committed([(account(100), 2)]);
+    assert_eq!(p.len(), 5);
+}
+
+/// E5.6 finding 3 (verification review, 2026-11-10): reaping used to skip a
+/// sender's run in flight in an earlier proposal and take the nonces after
+/// it, so when that proposal was lost the next block carried a gap and
+/// those transactions executed with a gapped receipt. Now a block's payload
+/// continues its own chain (D-144).
+#[test]
+fn a_run_in_a_lost_proposal_is_reaped_again_not_skipped() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let mut p = pool(&net, MempoolLimits::DEFAULT);
+    for n in 0..4 {
+        p.admit(&tx(&net, 100, n, b""), &zero).unwrap();
+    }
+    let lost = reap(&mut p, 2, 1, &[]);
+    assert_eq!(who(&net, &lost), [(100, 0), (100, 1)]);
+    // On a chain that extends the first proposal: the next two.
+    assert_eq!(who(&net, &reap(&mut p, 10, 2, &lost)), [(100, 2), (100, 3)]);
+    // On a chain without it: from the committed nonce, not 2 and 3.
+    let b2 = reap(&mut p, 10, 3, &[]);
+    assert_eq!(who(&net, &b2), [(100, 0), (100, 1), (100, 2), (100, 3)]);
+    assert!(reap(&mut p, 10, 4, &b2).is_empty());
+    // Two blocks deep: the ancestry is the whole uncommitted chain, oldest
+    // first.
+    let b3 = reap(&mut p, 1, 5, &[]);
+    let b4 = reap(&mut p, 1, 6, &b3);
+    assert_eq!(who(&net, &b4), [(100, 1)]);
+    assert_eq!(
+        who(&net, &reap(&mut p, 1, 7, &chain(&[&b3, &b4]))),
+        [(100, 2)]
+    );
+    // An ancestor's entry for a nonce the chain has not reached does not
+    // advance it: execution would give it a gapped receipt.
+    let ahead = vec![tx(&net, 100, 3, b"")];
+    assert_eq!(who(&net, &reap(&mut p, 1, 8, &ahead)), [(100, 0)]);
+}
+
+/// D-143: a transaction still waiting behind a gap `waiting_views` after it
+/// was admitted leaves the pool; ready and in-flight ones stay.
+#[test]
+fn a_transaction_waiting_behind_a_gap_expires() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let limits = MempoolLimits {
+        waiting_views: 10,
+        ..MempoolLimits::DEFAULT
+    };
+    let mut p = pool(&net, limits);
+    reap(&mut p, 0, 5, &[]);
+    p.admit(&tx(&net, 100, 1, b""), &zero).unwrap();
+    p.admit(&tx(&net, 100, 2, b""), &zero).unwrap();
+    p.admit(&tx(&net, 101, 0, b""), &zero).unwrap();
+    // Client 102's waiting nonce is seen in a proposal: in flight.
+    p.admit(&tx(&net, 102, 1, b""), &zero).unwrap();
+    p.observe_proposal([tx(&net, 102, 1, b"").as_slice()], Round::new(14));
+    reap(&mut p, 0, 15, &[]);
+    assert_eq!(p.len(), 4, "admitted at view 5: kept through view 15");
+    reap(&mut p, 0, 16, &[]);
+    assert!(!held(&p, &net, 100, 1) && !held(&p, &net, 100, 2));
+    assert!(held(&p, &net, 101, 0), "ready transactions never expire");
+    assert!(held(&p, &net, 102, 1), "in flight: not yet");
+    assert_eq!(p.stats().expired, 2);
+    // Its in-flight mark ends after eight views; then it expires too.
+    reap(&mut p, 0, 14 + 8 + 1, &[]);
+    assert!(!held(&p, &net, 102, 1));
+    assert_eq!(p.stats().expired, 3);
+    // A filled gap is not waiting: 103's nonce 1 outlives the expiry.
+    p.admit(&tx(&net, 103, 1, b""), &zero).unwrap();
+    p.admit(&tx(&net, 103, 0, b""), &zero).unwrap();
+    reap(&mut p, 0, 100, &[]);
+    assert!(held(&p, &net, 103, 1));
 }
 
 #[test]
@@ -146,9 +239,10 @@ fn reaping_respects_its_limits_and_rotates_between_reaps() {
         }
     }
     let size = tx(&net, 100, 0, &[0; 100]).len();
-    let first = who(&net, &p.reap(10, 3 * size, Round::new(1)));
+    let first = p.reap(10, 3 * size, Round::new(1), []);
     assert_eq!(first.len(), 3, "byte limit");
-    let second = who(&net, &p.reap(2, 1 << 20, Round::new(1)));
+    let first = who(&net, &first);
+    let second = who(&net, &reap(&mut p, 2, 1, &[]));
     assert_eq!(second.len(), 2, "count limit");
     assert_ne!(
         first[0].0, second[0].0,
@@ -236,31 +330,46 @@ fn a_proposal_puts_held_transactions_in_flight() {
     p.admit(&a, &zero).unwrap();
     p.admit(&b, &zero).unwrap();
     p.observe_proposal([a.as_slice(), b"junk".as_slice()], Round::new(4));
-    assert_eq!(who(&net, &p.reap(10, 1 << 20, Round::new(5))), [(101, 0)]);
+    let id = p.id_of(&a).unwrap();
+    assert_eq!(p.state(&id), Some(TxState::InFlight(Round::new(4))));
+    // Building on that proposal, only the other is new; on another branch,
+    // both are (D-144).
+    assert_eq!(
+        who(&net, &reap(&mut p, 10, 5, std::slice::from_ref(&a))),
+        [(101, 0)]
+    );
+    assert_eq!(reap(&mut p, 10, 5, &[]).len(), 2);
     // A transaction proposed before gossip delivers it arrives in flight,
     // until the proposal is too old.
     let c = tx(&net, 102, 0, b"");
     let d = tx(&net, 103, 0, b"");
     p.observe_proposal([c.as_slice(), d.as_slice()], Round::new(6));
     p.admit(&c, &zero).unwrap();
-    assert!(p.reap(10, 1 << 20, Round::new(7)).is_empty());
+    let id = p.id_of(&c).unwrap();
+    assert_eq!(p.state(&id), Some(TxState::InFlight(Round::new(6))));
     p.observe_proposal([], Round::new(6 + 8 + 1));
     p.admit(&d, &zero).unwrap();
-    // Everything is eligible again, including the earlier proposal's.
-    let all: BTreeSet<_> = who(&net, &p.reap(10, 1 << 20, Round::new(6 + 8 + 1)))
-        .into_iter()
-        .collect();
-    assert_eq!(
-        all,
-        BTreeSet::from([(100, 0), (101, 0), (102, 0), (103, 0)])
-    );
+    let id = p.id_of(&d).unwrap();
+    assert_eq!(p.state(&id), Some(TxState::Pending));
 }
 
 #[derive(Clone, Debug)]
 enum Op {
-    Admit { seed: u8, nonce: u64, body: u8 },
-    Reap { max: usize, bytes: usize },
-    Commit { seed: u8 },
+    Admit {
+        seed: u8,
+        nonce: u64,
+        body: u8,
+    },
+    /// Propose on the current chain; the payload becomes its newest block.
+    Reap {
+        max: usize,
+        bytes: usize,
+    },
+    /// The newest uncommitted block is lost: the next one builds on its parent.
+    Lose,
+    Commit {
+        seed: u8,
+    },
     Tick,
 }
 
@@ -268,17 +377,38 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         5 => (100u8..106, 0u64..12, any::<u8>()).prop_map(|(seed, nonce, body)| Op::Admit { seed, nonce, body }),
         2 => (1usize..8, 100usize..2000).prop_map(|(max, bytes)| Op::Reap { max, bytes }),
+        1 => Just(Op::Lose),
         1 => (100u8..106).prop_map(|seed| Op::Commit { seed }),
         1 => Just(Op::Tick),
     ]
 }
 
+/// Held transactions of `seed` that wait behind a gap: (nonce, bytes).
+fn waiting_of(
+    present: &[(u8, u64, Vec<u8>)],
+    seed: u8,
+    committed: u64,
+) -> impl Iterator<Item = &(u8, u64, Vec<u8>)> {
+    let held = |n: u64| present.iter().any(|(s, m, _)| *s == seed && *m == n);
+    // At most `per_sender` nonces are held, so a gap comes within that.
+    let first_gap = (committed..=committed + 64)
+        .find(|n| !held(*n))
+        .unwrap_or(committed);
+    present
+        .iter()
+        .filter(move |(s, n, _)| *s == seed && *n > first_gap)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Bounds always hold; each reap carries, per sender, ascending
-    /// contiguous nonces at or above the committed one; nothing is reaped
-    /// twice while it is in flight.
+    /// Bounds always hold. Each reap carries, per sender, contiguous nonces
+    /// starting exactly after those its chain carries, counted as execution
+    /// would (D-144), so a lost block never leaves a gap. Admission never
+    /// evicts a ready transaction, and a single eviction takes the highest
+    /// waiting nonce of the sender with the most waiting (D-110), as the
+    /// index chooses it (D-143). After a reap, nothing waits behind a gap
+    /// longer than `waiting_views` (D-143).
     #[test]
     fn invariants_hold_under_any_sequence(ops in proptest::collection::vec(op(), 1..120)) {
         let net = TestNetwork::new(&[1, 1, 1, 1]);
@@ -288,15 +418,19 @@ proptest! {
             per_sender: 6,
             nonce_window: 8,
             in_flight_views: 3,
+            waiting_views: 4,
         };
         let mut p = pool(&net, limits);
         let mut committed: BTreeMap<u8, u64> = BTreeMap::new();
-        let mut reaped_at: BTreeMap<(u8, u64), u64> = BTreeMap::new();
+        let mut chain: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut view = 1u64;
+        let mut pool_view = 0u64;
+        let mut since: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         // Transactions admitted and not known to be gone, as (seed, nonce, bytes).
         let mut present: Vec<(u8, u64, Vec<u8>)> = Vec::new();
+        let gone = |p: &Pool, b: &[u8]| p.id_of(b).and_then(|id| p.state(&id)).is_none();
         for op in ops {
-            present.retain(|(_, _, b)| p.id_of(b).and_then(|id| p.state(&id)).is_some());
+            present.retain(|(_, _, b)| !gone(&p, b));
             match op {
                 Op::Admit { seed, nonce, body } => {
                     let c = *committed.get(&seed).unwrap_or(&0);
@@ -310,30 +444,79 @@ proptest! {
                         })
                         .map(|(_, _, b)| b.clone())
                         .collect();
+                    // The victim D-110 names, over waiting transactions not in flight.
+                    let victim = (100u8..106)
+                        .filter_map(|seed| {
+                            let c = *committed.get(&seed).unwrap_or(&0);
+                            let pending: Vec<u64> = waiting_of(&present, seed, c)
+                                .filter(|(_, _, b)| {
+                                    p.id_of(b).and_then(|id| p.state(&id)) == Some(TxState::Pending)
+                                })
+                                .map(|(_, n, _)| *n)
+                                .collect();
+                            let highest = *pending.iter().max()?;
+                            Some(((pending.len(), account(seed)), (seed, highest)))
+                        })
+                        .max_by_key(|(key, _)| *key)
+                        .map(|(_, v)| v);
+                    let before = present.clone();
                     if p.admit(&bytes, &nonces).is_ok_and(|a| a.fresh) {
-                        present.push((seed, nonce, bytes));
+                        present.push((seed, nonce, bytes.clone()));
+                        since.insert(bytes, pool_view);
                     }
                     for b in &ready_before {
-                        let id = p.id_of(b).unwrap();
-                        prop_assert!(p.state(&id).is_some(), "a ready transaction was evicted");
+                        prop_assert!(!gone(&p, b), "a ready transaction was evicted");
+                    }
+                    let evicted: Vec<(u8, u64)> = before.iter()
+                        .filter(|(_, _, b)| gone(&p, b))
+                        .map(|(s, n, _)| (*s, *n))
+                        .collect();
+                    if evicted.len() == 1 {
+                        prop_assert_eq!(Some(evicted[0]), victim);
                     }
                 }
                 Op::Reap { max, bytes } => {
-                    let out = p.reap(max, bytes, Round::new(view));
+                    let ancestry: Vec<&[u8]> = chain.iter().flatten().map(Vec::as_slice).collect();
+                    let out = p.reap(max, bytes, Round::new(view), ancestry);
+                    pool_view = pool_view.max(view);
                     prop_assert!(out.len() <= max);
                     prop_assert!(out.iter().map(Vec::len).sum::<usize>() <= bytes);
+                    // Each sender's next nonce after the chain, as execution counts it.
+                    let mut after: BTreeMap<u8, u64> = BTreeMap::new();
+                    for (s, n) in chain.iter().flat_map(|b| who(&net, b)) {
+                        let next = after.entry(s).or_insert(*committed.get(&s).unwrap_or(&0));
+                        if n == *next {
+                            *next += 1;
+                        }
+                    }
                     let mut last: BTreeMap<u8, u64> = BTreeMap::new();
                     for (s, n) in who(&net, &out) {
-                        prop_assert!(n >= *committed.get(&s).unwrap_or(&0));
-                        if let Some(prev) = last.get(&s) {
-                            prop_assert_eq!(n, prev + 1);
-                        }
+                        let expected = last.get(&s).map_or_else(
+                            || after.get(&s).copied().unwrap_or(*committed.get(&s).unwrap_or(&0)),
+                            |prev| prev + 1,
+                        );
+                        prop_assert_eq!(n, expected, "a gap or a repeat in the chain");
                         last.insert(s, n);
-                        if let Some(at) = reaped_at.get(&(s, n)) {
-                            prop_assert!(view > at + 3, "reaped again while in flight");
-                        }
-                        reaped_at.insert((s, n), view);
                     }
+                    if !out.is_empty() {
+                        chain.push(out);
+                    }
+                    // D-143: nothing waits longer than `waiting_views`.
+                    present.retain(|(_, _, b)| !gone(&p, b));
+                    for seed in 100u8..106 {
+                        let c = *committed.get(&seed).unwrap_or(&0);
+                        for (_, n, b) in waiting_of(&present, seed, c) {
+                            if p.id_of(b).and_then(|id| p.state(&id)) == Some(TxState::Pending) {
+                                prop_assert!(
+                                    since[b] + limits.waiting_views >= view,
+                                    "nonce {} of {} waited too long", n, seed
+                                );
+                            }
+                        }
+                    }
+                }
+                Op::Lose => {
+                    chain.pop();
                 }
                 Op::Commit { seed } => {
                     let next = committed.entry(seed).or_insert(0);
@@ -399,11 +582,14 @@ proptest! {
             per_sender: 6,
             nonce_window: 8,
             in_flight_views: 3,
+            waiting_views: 4,
         };
         let mut pools = [pool(&net, limits), pool(&net, limits)];
         let mut committed: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut chain: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut view = 1u64;
         for op in ops {
+            let mut reaped = None;
             let answers: Vec<String> = pools
                 .iter_mut()
                 .map(|p| match &op {
@@ -413,21 +599,28 @@ proptest! {
                         format!("{:?}", p.admit(&bytes, &move |_: &AccountId| c))
                     }
                     Op::Reap { max, bytes } => {
-                        let out = p.reap(*max, *bytes, Round::new(view));
-                        format!("{out:?}")
+                        let ancestry = chain.iter().flatten().map(Vec::as_slice);
+                        let out = p.reap(*max, *bytes, Round::new(view), ancestry);
+                        let answer = format!("{out:?}");
+                        reaped = Some(out);
+                        answer
                     }
                     Op::Commit { seed } => {
                         p.committed([(account(*seed), committed.get(seed).unwrap_or(&0) + 2)]);
                         String::new()
                     }
-                    Op::Tick => String::new(),
+                    Op::Lose | Op::Tick => String::new(),
                 })
                 .collect();
             prop_assert_eq!(&answers[0], &answers[1]);
             match op {
                 Op::Commit { seed } => *committed.entry(seed).or_insert(0) += 2,
                 Op::Tick => view += 1,
-                _ => {}
+                Op::Lose => {
+                    chain.pop();
+                }
+                Op::Reap { .. } => chain.extend(reaped.filter(|out: &Vec<Vec<u8>>| !out.is_empty())),
+                Op::Admit { .. } => {}
             }
             prop_assert_eq!(
                 (pools[0].len(), pools[0].bytes(), pools[0].senders(), pools[0].stats()),

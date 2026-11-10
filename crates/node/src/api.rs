@@ -18,6 +18,11 @@
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
 //!
+//! `GET /tx/{id}` answers from a bounded index of recent commits; after a
+//! restart from an executor checkpoint it holds only the blocks replayed or
+//! executed since, like the trade history (D-133), so a transaction
+//! committed at or below the checkpoint is `unknown` there (D-145).
+//!
 //! Every order-book read (`/markets` to `/trades`) also carries `height`,
 //! `state_root` and `certified` (D-131), and answers 404 on a key-value
 //! chain.

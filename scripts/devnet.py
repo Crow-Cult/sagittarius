@@ -227,6 +227,13 @@ def committed_everywhere(nodes, ids):
     return True
 
 
+def commit_height(node, tx):
+    code, body = http(node.api, "GET", f"/tx/{tx}")
+    if code != 200 or body.get("status") != "committed":
+        raise RuntimeError(f"v{node.index}: {tx} is not committed: {body}")
+    return body["height"]
+
+
 def same_blocks(nodes):
     common = min(node.committed() for node in nodes)
     for height in sorted({1, max(1, common // 2), common}):
@@ -291,7 +298,17 @@ def scenario(binary, workdir, keep, app):
         )
         target = max(n.committed() for n in survivors)
         wait("v2 to catch up", lambda: victim.committed() >= target)
-        wait("v2 to report every transaction", lambda: committed_everywhere([victim], ids + more))
+        # D-145: after a checkpoint restore, `/tx` knows only the blocks
+        # replayed or executed since, like the trade history (D-133). A
+        # validator starting late can let the chain pass a checkpoint
+        # between these transactions and the kill; the survivors still
+        # report every one of them (checked above).
+        heights = {tx: commit_height(nodes[0], tx) for tx in ids + more}
+        known = [tx for tx in ids + more if heights[tx] > status["checkpoint"]]
+        wait("v2 to report every transaction above its checkpoint",
+             lambda: committed_everywhere([victim], known))
+        if len(known) < len(ids + more):
+            log(f"{len(ids + more) - len(known)} transactions lie at or below v2's checkpoint")
         common = same_blocks(nodes)
         log(f"v2 caught up; all four agree up to height {common}")
         certified = same_certificates(nodes)

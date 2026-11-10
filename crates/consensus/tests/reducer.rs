@@ -502,7 +502,8 @@ fn a_halt_survives_a_restart_and_a_halted_leader_never_proposes() {
 /// N1 and P1a through the reducer (verification review, 2026-11-10): the
 /// leader of view 3, entered by `TC_2` with `high_qc = QC_1`, waits; a
 /// `NewView` carrying a forged, sub-quorum, or not-below-view `QC_2` changes
-/// nothing, and a valid one raises `high_qc` and lets it propose at once.
+/// nothing, and a valid one raises `high_qc` and lets it propose at once,
+/// asking for a payload that continues B2's chain.
 #[test]
 fn a_valid_new_view_ends_the_leader_wait_and_invalid_ones_are_ignored() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);
@@ -543,10 +544,17 @@ fn a_valid_new_view_ends_the_leader_wait_and_invalid_ones_are_ignored() {
         assert!(!requests(&solo.deliver(invalid)));
         assert_eq!(solo.state.tree().high_qc().view(), Round::new(1));
     }
-    assert!(
-        requests(&solo.deliver(new_view(3, qc2))),
-        "P1a: propose at once"
-    );
+    let effects = solo.deliver(new_view(3, qc2));
+    let parents: Vec<BlockId> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::RequestBatch { parent, .. } => Some(*parent),
+            _ => None,
+        })
+        .collect();
+    // D-144: the request names the block the proposal extends, so the
+    // mempool can continue that chain.
+    assert_eq!(parents, [chain[1].id()], "P1a: propose at once, on B2");
     assert_eq!(solo.state.tree().high_qc().view(), Round::new(2));
 }
 
