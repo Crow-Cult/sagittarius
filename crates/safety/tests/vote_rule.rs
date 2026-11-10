@@ -136,6 +136,53 @@ fn lock_rises_with_higher_justify_and_never_falls() {
     }
 }
 
+/// HotStuff-2 needs no ancestry check (verification review, 2026-11-10): a
+/// node locked on `QC_3` of the main chain votes for a block on another fork
+/// whose justify, `QC_5` of a fork block off B2, is higher, and its lock moves
+/// to that fork. Near misses: a block on that fork justified below the new
+/// lock is refused, and the lock never returns to the main chain's `QC_3`.
+#[test]
+fn a_higher_certificate_on_another_fork_is_voted_and_moves_the_lock() {
+    let net = net();
+    let blocks = Blocks::new(&net, 4);
+    let mut node = Node::new(&net, 0);
+    for v in 1..=4 {
+        node.vote(blocks.at(v)).unwrap();
+    }
+    let locked = node.rules.durable().locked_qc().clone();
+    assert_eq!(
+        (locked.view(), locked.block_id()),
+        (r(3), blocks.at(3).id())
+    );
+
+    // F5 forks off B2, so B3 (the lock) is not an ancestor of anything on it.
+    let f5 = blocks.child(2, 5, 0xf5);
+    let qc_f5 = ParentCertificate::Quorum(net.full_qc(f5.round(), f5.id()));
+    let on_fork = blocks.child_of(&f5.as_parent(), qc_f5.clone(), 6, 1);
+    let signed = node.vote(&on_fork).unwrap();
+    assert_eq!(signed.vote().unwrap().block_id, on_fork.id());
+    let lock = node.rules.durable().locked_qc();
+    assert_eq!((lock.view(), lock.block_id()), (r(5), f5.id()));
+
+    // The main chain's QC_4 is now below the lock.
+    assert_eq!(
+        node.rules.authorize_vote(&blocks.child(4, 7, 2), r(7)),
+        Err(Refusal::BelowLock {
+            justify: r(4),
+            locked: r(5)
+        })
+    );
+    // A fork block justified by QC_2 (its own base) is refused too.
+    assert!(matches!(
+        node.rules.authorize_vote(&blocks.child(2, 8, 3), r(8)),
+        Err(Refusal::BelowLock { .. })
+    ));
+    // The fork's own certificate still admits votes; the lock stays.
+    node.vote(&blocks.child_of(&f5.as_parent(), qc_f5, 9, 4))
+        .unwrap();
+    assert_eq!(node.rules.durable().locked_qc().block_id(), f5.id());
+}
+
 #[test]
 fn a_certificate_conflicting_with_the_lock_yields_halt_evidence() {
     let net = net();

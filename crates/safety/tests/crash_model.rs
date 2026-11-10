@@ -14,7 +14,7 @@ use proptest::test_runner::{Config, TestRunner};
 use sagittarius_safety::{Authorization, DurableIntent, HaltEvidence, Refusal, SafetyIntent};
 use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::JournalFault;
-use sagittarius_types::{IntentId, Round, SignatureBytes, ValidatedBlock};
+use sagittarius_types::{IntentId, ParentCertificate, Round, SignatureBytes, ValidatedBlock};
 
 const VIEWS: u64 = 8;
 
@@ -33,7 +33,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        6 => (1..=VIEWS, 0usize..3).prop_map(|(v, k)| Op::Vote(v, k)),
+        6 => (1..=VIEWS, 0usize..4).prop_map(|(v, k)| Op::Vote(v, k)),
         2 => (1..=VIEWS).prop_map(Op::Timeout),
         2 => (1..=VIEWS, 0usize..3).prop_map(|(v, k)| Op::Propose(v, k)),
         8 => prop_oneof![8 => Just(0u8), 1 => Just(1u8), 1 => Just(2u8)].prop_map(Op::Persist),
@@ -46,8 +46,10 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 /// Per view, competing blocks of different justify ranks: the chain block
-/// (justify `v - 1`), a block justified by genesis, and one justified by
-/// `v - 2`.
+/// (justify `v - 1`), a block justified by genesis, one justified by
+/// `v - 2`, and from view 4 one on a fork: justified by the certificate of a
+/// view `v - 1` block that branches off the chain at `v - 3`, so its lock
+/// does not extend the main chain's.
 fn pool(blocks: &Blocks<'_>) -> Vec<Vec<ValidatedBlock>> {
     (1..=VIEWS)
         .map(|v| {
@@ -55,6 +57,11 @@ fn pool(blocks: &Blocks<'_>) -> Vec<Vec<ValidatedBlock>> {
             let mut options = vec![blocks.at(v).clone(), blocks.child(0, v, 100 + tag)];
             if v >= 3 {
                 options.push(blocks.child(v - 2, v, 200 + tag));
+            }
+            if v >= 4 {
+                let fork = blocks.child(v - 3, v - 1, 50 + tag);
+                let qc = ParentCertificate::Quorum(blocks.net.full_qc(fork.round(), fork.id()));
+                options.push(blocks.child_of(&fork.as_parent(), qc, v, 60 + tag));
             }
             options
         })
@@ -79,6 +86,8 @@ struct Coverage {
     below_lock: usize,
     failed: usize,
     halted: usize,
+    /// Votes authorized for a block justified by a fork's certificate.
+    fork_votes: usize,
 }
 
 fn monotone(node: &Node<'_>) -> (Round, Round, Round) {
@@ -101,11 +110,12 @@ fn step(
     Ok(match op {
         Op::Vote(v, k) => {
             let options = &pool[usize::try_from(v - 1).unwrap()];
-            let block = &options[k % options.len()];
-            node.rules
-                .authorize_vote(block, r(*v))
-                .map(|i| rt.to_persist.push_back(i))
-                .err()
+            let index = k % options.len();
+            let result = node.rules.authorize_vote(&options[index], r(*v));
+            if result.is_ok() && index == 3 {
+                coverage.fork_votes += 1;
+            }
+            result.map(|i| rt.to_persist.push_back(i)).err()
         }
         Op::Timeout(v) => node
             .rules
@@ -247,7 +257,8 @@ fn crashes_and_reordering_never_produce_conflicting_signatures() {
             && c.already_voted > 0
             && c.below_lock > 0
             && c.failed > 0
-            && c.halted > 0,
+            && c.halted > 0
+            && c.fork_votes > 0,
         "generated runs missed a case: {c:?}"
     );
 }
