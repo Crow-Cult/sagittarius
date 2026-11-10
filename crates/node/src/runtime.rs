@@ -199,6 +199,11 @@ pub struct Status {
     /// single checks because a signature in them was bad.
     pub signature_batched: u64,
     pub signature_fallbacks: u64,
+    /// D-146: gossiped entries that did not decode or verify, peers muted
+    /// for them, and gossip messages dropped.
+    pub gossip_bad_entries: u64,
+    pub gossip_mutes: u64,
+    pub gossip_dropped: u64,
     pub mempool_bytes: usize,
     /// Transactions admitted from this node's clients, and from gossip.
     pub txs_submitted: u64,
@@ -338,8 +343,24 @@ type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, GenesisLeaders<'a>>;
 /// The executor genesis names (D-123).
 type Exec = sagittarius_config::AppExecutor<Blake3Hasher, CachedVerifier>;
 
+/// The receipt tag of a bad signature, the same in both applications (D-61,
+/// D-124).
+const RECEIPT_BAD_SIGNATURE: u8 = 3;
+
+/// Whether a receipt advanced its sender's nonce: applied (`0`), or a
+/// correctly signed and sequenced body that does not decode (`4`). At most
+/// one copy of a transaction can do that, so its receipt is final (D-148).
+fn took_effect(receipt: &[u8]) -> bool {
+    matches!(receipt.first(), Some(0 | 4))
+}
+
 /// What start-up recovered (D-85).
 /// Recently committed transactions: height and receipt (D-88), bounded.
+/// D-148: a transaction ID covers sender, nonce and body but not the
+/// signature, so several entries can share one. The index keeps the receipt
+/// of the copy that took effect, else the first correctly signed copy's;
+/// entries whose signature fails are not indexed, since their receipt says
+/// nothing about the transaction its ID names.
 #[derive(Default)]
 struct CommitIndex {
     txs: BTreeMap<TxId, (u64, Vec<u8>)>,
@@ -373,6 +394,9 @@ impl CommitIndex {
             let Ok(tx) = Transaction::decode_entry(entry, genesis.limits()) else {
                 continue;
             };
+            if receipt.first() == Some(&RECEIPT_BAD_SIGNATURE) {
+                continue;
+            }
             let id = tx.id(&Blake3Hasher, genesis.context());
             let sender = account_id(&Blake3Hasher, &tx.sender);
             senders.insert(sender);
@@ -390,12 +414,15 @@ impl CommitIndex {
                 );
             }
             ids.push(id);
-            if self
-                .txs
-                .insert(id, (block.height().get(), receipt.clone()))
-                .is_none()
-            {
-                self.order.push_back(id);
+            match self.txs.get_mut(&id) {
+                None => {
+                    self.txs.insert(id, (block.height().get(), receipt.clone()));
+                    self.order.push_back(id);
+                }
+                Some(kept) if took_effect(receipt) && !took_effect(&kept.1) => {
+                    *kept = (block.height().get(), receipt.clone());
+                }
+                Some(_) => {}
             }
         }
         while self.order.len() > COMMIT_INDEX {
@@ -620,7 +647,7 @@ async fn run(
     let (api_tx, mut api_rx) = mpsc::channel(256);
     let api = match spec.api {
         Some(addr) => Some(
-            api::serve(addr, api_tx, status.subscribe(), stop.clone(), pre)
+            api::serve(addr, api_tx, status.subscribe(), stop.clone(), pre.clone())
                 .await
                 .map_err(NodeError::Transport)?,
         ),
@@ -650,6 +677,7 @@ async fn run(
         empty,
         mempool,
         signatures,
+        pre,
         outgoing: Vec::new(),
         gossip_at: None,
         committed: boot.index,
@@ -711,6 +739,8 @@ struct Runtime<'a> {
     mempool: Mempool<Blake3Hasher, CachedVerifier>,
     /// D-106: the signature memory, for its counters.
     signatures: CachedVerifier,
+    /// D-107, D-146: checks off the loop, and the gossip gate's counters.
+    pre: crate::preverify::Preverify,
     /// Admitted from clients, not yet gossiped (D-87).
     outgoing: Vec<Vec<u8>>,
     gossip_at: Option<Instant>,
@@ -759,8 +789,28 @@ impl Runtime<'_> {
             if matches!(input, Input::Start) {
                 self.status.started = true;
             }
+            // D-146: a proposal's transactions are checked off the loop
+            // once the tree has accepted the block (right leader, valid
+            // signature, known parent), not before.
+            let proposed = match &input {
+                Input::Message {
+                    msg: ConsensusMsg::Proposal(p),
+                    ..
+                } => Some(p.block.header.id(&Blake3Hasher, self.genesis.context()))
+                    .filter(|id| self.state.tree().get(id).is_none()),
+                _ => None,
+            };
             for effect in self.engine.step(&mut self.state, input) {
                 self.apply(effect)?;
+            }
+            if let Some(block) = proposed.and_then(|id| self.state.tree().get(&id)) {
+                let entries = block.payload().transactions().to_vec();
+                if !entries.is_empty() {
+                    let pre = self.pre.clone();
+                    tokio::spawn(async move {
+                        let _ = pre.warm_off_loop(entries).await;
+                    });
+                }
             }
         }
         Ok(())
@@ -783,6 +833,10 @@ impl Runtime<'_> {
         s.signature_checks = cache.misses;
         s.signature_batched = cache.batched;
         s.signature_fallbacks = cache.fallbacks;
+        let gossip = self.pre.gossip_stats();
+        s.gossip_bad_entries = gossip.bad_entries;
+        s.gossip_mutes = gossip.mutes;
+        s.gossip_dropped = gossip.dropped;
         s.mempool_bytes = self.mempool.bytes();
         let (mut connected, mut dropped) = (0, 0);
         for peer in &self.peers {
@@ -1316,5 +1370,77 @@ impl Runtime<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sagittarius_execution::Receipt;
+    use sagittarius_testkit::{TestNetwork, signer};
+
+    use super::*;
+
+    /// D-148: what `/tx` keeps for one transaction ID across blocks that
+    /// carry copies of it.
+    #[test]
+    fn the_index_keeps_the_copy_that_took_effect_and_ignores_bad_signatures() {
+        let net = TestNetwork::new(&[1, 1, 1, 1]);
+        let tx = |n: u64| Transaction::sign(&signer(100), net.context(), n, b"x".to_vec());
+        let honest = tx(0).to_canonical_bytes();
+        let mut forged = tx(0);
+        forged.signature = tx(1).signature;
+        let forged = forged.to_canonical_bytes();
+        let id = tx(0).id(&Blake3Hasher, net.context());
+        assert_eq!(
+            Transaction::decode_entry(&forged, net.genesis().limits())
+                .unwrap()
+                .id(&Blake3Hasher, net.context()),
+            id
+        );
+        let blocks = net.chain_of([
+            vec![forged.clone()],
+            vec![honest.clone()],
+            vec![honest.clone()],
+            vec![honest],
+        ]);
+        let result = |i: usize, receipt: Receipt| ExecutionResult {
+            block_id: blocks[i].id(),
+            height: blocks[i].height(),
+            state_root: Digest::new([0; 32]),
+            receipts: vec![receipt.to_bytes()],
+        };
+        let stale = Receipt::StaleNonce {
+            expected: 1,
+            got: 0,
+        };
+        let mut index = CommitIndex::default();
+        // A Byzantine leader's copy with a bad signature: not indexed.
+        let (senders, ids) =
+            index.add(&blocks[0], &result(0, Receipt::BadSignature), net.genesis());
+        assert!(senders.is_empty() && ids.is_empty());
+        assert!(!index.txs.contains_key(&id));
+        // The real one applies at height 2; later copies are stale and
+        // change nothing.
+        index.add(&blocks[1], &result(1, Receipt::Applied), net.genesis());
+        index.add(&blocks[2], &result(2, stale), net.genesis());
+        assert_eq!(index.txs[&id], (2, Receipt::Applied.to_bytes()));
+        assert_eq!(index.order.len(), 1);
+
+        // Without a copy that took effect, the first correctly signed one
+        // stands, until one takes effect.
+        let mut index = CommitIndex::default();
+        let gapped = Receipt::GappedNonce {
+            expected: 0,
+            got: 0,
+        };
+        index.add(&blocks[0], &result(0, Receipt::BadSignature), net.genesis());
+        index.add(&blocks[1], &result(1, gapped), net.genesis());
+        index.add(&blocks[2], &result(2, stale), net.genesis());
+        assert_eq!(index.txs[&id], (2, gapped.to_bytes()));
+        index.add(&blocks[3], &result(3, Receipt::Malformed), net.genesis());
+        assert_eq!(index.txs[&id], (4, Receipt::Malformed.to_bytes()));
+        index.add(&blocks[3], &result(3, Receipt::Applied), net.genesis());
+        assert_eq!(index.txs[&id], (4, Receipt::Malformed.to_bytes()), "final");
+        assert_eq!(index.order.len(), 1);
     }
 }

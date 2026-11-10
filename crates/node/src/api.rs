@@ -21,7 +21,11 @@
 //! `GET /tx/{id}` answers from a bounded index of recent commits; after a
 //! restart from an executor checkpoint it holds only the blocks replayed or
 //! executed since, like the trade history (D-133), so a transaction
-//! committed at or below the checkpoint is `unknown` there (D-145).
+//! committed at or below the checkpoint is `unknown` there (D-145). A
+//! transaction ID does not cover the signature, so several entries can
+//! share one: `/tx` reports the copy that took effect (applied, or a
+//! malformed body that used the nonce), else the first correctly signed
+//! copy; an entry with a bad signature is never reported (D-148).
 //!
 //! Every order-book read (`/markets` to `/trades`) also carries `height`,
 //! `state_root` and `certified` (D-131), and answers 404 on a key-value
@@ -632,7 +636,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 27] = [
+    let rows: [(&str, &str, &str, u64); 30] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -687,6 +691,24 @@ pub fn render_metrics(s: &Status) -> String {
             "counter",
             "Batch chunks checked one by one because a signature in them was bad.",
             s.signature_fallbacks,
+        ),
+        (
+            "gossip_bad_entries_total",
+            "counter",
+            "Gossiped transactions that did not decode or verify (D-146).",
+            s.gossip_bad_entries,
+        ),
+        (
+            "gossip_peer_mutes_total",
+            "counter",
+            "Times a peer's gossip was ignored for carrying them (D-146).",
+            s.gossip_mutes,
+        ),
+        (
+            "gossip_dropped_total",
+            "counter",
+            "Gossip messages dropped: faulty ones and those of muted peers (D-146).",
+            s.gossip_dropped,
         ),
         (
             "checkpoints_total",
@@ -871,7 +893,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 27);
+        assert_eq!(text.lines().count(), 3 * 30);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

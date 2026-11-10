@@ -40,6 +40,7 @@ const COEFFICIENTS: &str = "sagittarius 2026-11-09 v0 batch-coefficients";
 
 /// One check: a parsed key (or why it does not parse), the 32-byte signed
 /// digest, and the signature.
+#[derive(Clone)]
 pub(crate) struct Item {
     pub(crate) key: Result<Key, KeyError>,
     pub(crate) digest: [u8; 32],
@@ -124,6 +125,13 @@ fn parse(index: usize, item: &Item) -> Result<Term, VerifyError> {
 
 /// Whether the chunk's combined equation holds.
 fn equation_holds(items: &[Item], chunk: &[Term]) -> bool {
+    holds(items, chunk, &coefficients(items, chunk))
+}
+
+/// The chunk's coefficients (D-140): 128-bit pieces of a BLAKE3 stream over
+/// the count and every key, digest and signature of the chunk, in order, so
+/// they are fixed only once every signature in it is.
+fn coefficients(items: &[Item], chunk: &[Term]) -> Vec<Scalar> {
     let mut seed = blake3::Hasher::new_derive_key(COEFFICIENTS);
     seed.update(&(chunk.len() as u64).to_be_bytes());
     for term in chunk {
@@ -135,7 +143,18 @@ fn equation_holds(items: &[Item], chunk: &[Term]) -> bool {
         seed.update(&item.signature);
     }
     let mut stream = seed.finalize_xof();
+    chunk
+        .iter()
+        .map(|_| {
+            let mut z = [0u8; 16];
+            stream.fill(&mut z);
+            Scalar::from(u128::from_le_bytes(z))
+        })
+        .collect()
+}
 
+/// Whether the chunk's equation holds with coefficients `z`, one per term.
+fn holds(items: &[Item], chunk: &[Term], z: &[Scalar]) -> bool {
     // One coefficient per distinct key: a sender signing many transactions
     // adds one point, not one per signature.
     let mut key_slot: BTreeMap<[u8; 32], usize> = BTreeMap::new();
@@ -144,13 +163,10 @@ fn equation_holds(items: &[Item], chunk: &[Term]) -> bool {
     let mut r_points = Vec::with_capacity(chunk.len());
     let mut r_coeffs = Vec::with_capacity(chunk.len());
     let mut b_coeff = Scalar::ZERO;
-    for term in chunk {
+    for (term, &z) in chunk.iter().zip(z) {
         let Ok(key) = &items[term.index].key else {
             return false;
         };
-        let mut z = [0u8; 16];
-        stream.fill(&mut z);
-        let z = Scalar::from(u128::from_le_bytes(z));
         b_coeff -= z * term.s;
         let slot = *key_slot.entry(key.bytes).or_insert_with(|| {
             key_points.push(key.point);
@@ -169,4 +185,78 @@ fn equation_holds(items: &[Item], chunk: &[Term]) -> bool {
     )
     .mul_by_cofactor()
     .is_identity()
+}
+
+#[cfg(test)]
+mod tests {
+    use sagittarius_types::Domain;
+
+    use super::*;
+    use crate::Ed25519Signer;
+    use crate::ed25519::parse_key;
+    use crate::hash::digest;
+
+    fn item(seed: u8) -> Item {
+        let signer = Ed25519Signer::from_seed([seed; 32]);
+        let statement = [seed];
+        Item {
+            key: parse_key(&signer.public_key()),
+            digest: *digest(Domain::TransactionSignature, &statement).as_bytes(),
+            signature: *signer
+                .sign(Domain::TransactionSignature, &statement)
+                .as_bytes(),
+        }
+    }
+
+    fn terms(items: &[Item]) -> Vec<Term> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| parse(i, item).ok().unwrap())
+            .collect()
+    }
+
+    fn set_s(item: &mut Item, s: Scalar) {
+        item.signature[32..].copy_from_slice(s.as_bytes());
+    }
+
+    /// D-140 (E5.6 audit, 2026-11-10): coefficients known before the
+    /// signatures are chosen would let a signer cancel two errors. Shifting
+    /// `s_2` by `z_5` and `s_5` by `-z_2` leaves the weighted sum unchanged
+    /// under the old coefficients, so that equation still holds; but the
+    /// coefficients cover the signatures, so they change, the chunk falls
+    /// back, and both are refused.
+    #[test]
+    fn signatures_tuned_to_earlier_coefficients_do_not_pass() {
+        let items: Vec<Item> = (1..=8).map(item).collect();
+        let before = terms(&items);
+        assert!(equation_holds(&items, &before));
+        let z = coefficients(&items, &before);
+        let mut tuned = items.clone();
+        set_s(&mut tuned[2], before[2].s + z[5]);
+        set_s(&mut tuned[5], before[5].s - z[2]);
+        let after = terms(&tuned);
+        assert!(
+            holds(&tuned, &after, &z),
+            "the attack works on fixed coefficients"
+        );
+        assert_ne!(coefficients(&tuned, &after), z);
+        let outcome = verify(&tuned);
+        let refused: Vec<usize> = (0..tuned.len())
+            .filter(|&i| outcome.results[i].is_err())
+            .collect();
+        assert_eq!(refused, [2, 5]);
+        assert_eq!(outcome.fallbacks, 1);
+        // Any change to a key, digest, signature or the count changes them.
+        let mut other = items.clone();
+        other[0].digest[0] ^= 1;
+        assert_ne!(
+            coefficients(&other, &terms(&other)),
+            coefficients(&items, &before)
+        );
+        assert_ne!(
+            coefficients(&items[..7], &before[..7]),
+            coefficients(&items, &before)[..7]
+        );
+    }
 }

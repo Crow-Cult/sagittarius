@@ -739,7 +739,7 @@ Decisions D-137, D-139 to D-141.
 
 - [x] One Ed25519 validity rule, ZIP-215, for transactions and consensus messages; small-order
       public keys rejected by a separate check; golden vectors for the accepted and refused edges:
-      66 cases whose verdicts an independent Python verifier computes (`tools/vectors/gen.py`).
+      72 cases whose verdicts an independent Python verifier computes (`tools/vectors/gen.py`).
 - [x] Batch verification of cache misses in mempool batches and block payloads, falling back to
       single checks to name the bad signature; the D-106 cache unchanged. Certificates batch too
       (D-141). A batch costs about 23 µs per signature against 53 µs single (2.25×).
@@ -749,6 +749,18 @@ Decisions D-137, D-139 to D-141.
       4,000 tx/s step after it missed its inclusion target (p99 2.8 to 3.5 s): every pool stayed
       full of transactions waiting behind nonce gaps that never fill. Fixed by D-143 (p99 213 ms);
       the review's two other findings by D-144 and D-145.
+- [x] Audit (2026-11-10): the batch equation's soundness argument holds (cofactored sum of the
+      single equations; 128-bit coefficients bound to every key, digest and signature; one
+      coefficient per key is a regrouping). Ten deliberate defects in the batch, cache and key
+      checks are now each caught: three survived before (equal coefficients, coefficients not
+      bound to the signatures, a non-canonical `s` accepted by the batch), now caught by new
+      tests. Keys with a small-order component added to the independent vectors (66 to 72
+      cases). Found and fixed: proposals' transactions were checked before the proposal was
+      (D-146), and gossip with bad signatures was not attributed (D-146); the worst-case batch
+      cost is stated (D-147). The baseline still meets every target. Also from the audit: `/tx`
+      kept the newest copy's receipt for an ID (IDs exclude the signature), so a later stale copy
+      replaced `applied`; it now keeps the copy that took effect and ignores bad signatures
+      (D-148).
 
 Done when: single and batch checks agree on every vector and a property test, and the baseline
 still meets its targets. Both hold (every baseline target met, 2026-11-10).

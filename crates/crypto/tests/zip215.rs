@@ -108,12 +108,8 @@ fn small_order_keys_are_refused_although_zip215_would_accept_them() {
     }
 }
 
-#[test]
-fn a_non_canonical_s_is_refused() {
-    let signer = Ed25519Signer::from_seed([4; 32]);
-    let sig = signer.sign(DOMAIN, b"m");
-    assert_eq!(verify(&signer.public_key(), DOMAIN, b"m", &sig), Ok(()));
-    // s + L encodes the same scalar non-canonically.
+/// The signature with `s` encoded as `s + L`: the same scalar, non-canonically.
+fn with_s_plus_l(sig: &SignatureBytes) -> SignatureBytes {
     let l = Scalar::ZERO - Scalar::ONE; // L - 1
     let mut bytes = *sig.as_bytes();
     let s = Scalar::from_canonical_bytes(bytes[32..].try_into().unwrap()).unwrap();
@@ -128,15 +124,23 @@ fn a_non_canonical_s_is_refused() {
     wide[32] = carry.to_le_bytes()[0];
     assert_eq!(wide[32], 0, "s + L fits in 256 bits");
     bytes[32..].copy_from_slice(&wide[..32]);
-    assert!(
-        verify(
-            &signer.public_key(),
-            DOMAIN,
-            b"m",
-            &SignatureBytes::new(bytes)
-        )
-        .is_err()
-    );
+    SignatureBytes::new(bytes)
+}
+
+/// The signature with `s + delta` (canonical) in place of `s`.
+fn with_s_shifted(sig: &SignatureBytes, delta: Scalar) -> SignatureBytes {
+    let mut bytes = *sig.as_bytes();
+    let s = Scalar::from_canonical_bytes(bytes[32..].try_into().unwrap()).unwrap();
+    bytes[32..].copy_from_slice((s + delta).as_bytes());
+    SignatureBytes::new(bytes)
+}
+
+#[test]
+fn a_non_canonical_s_is_refused() {
+    let signer = Ed25519Signer::from_seed([4; 32]);
+    let sig = signer.sign(DOMAIN, b"m");
+    assert_eq!(verify(&signer.public_key(), DOMAIN, b"m", &sig), Ok(()));
+    assert!(verify(&signer.public_key(), DOMAIN, b"m", &with_s_plus_l(&sig)).is_err());
 }
 
 /// A mix of every kind of answer, longer than a chunk.
@@ -281,6 +285,55 @@ fn an_all_valid_batch_passes_its_equation_and_one_bad_signature_is_found() {
     assert!(answers[40].is_err());
 }
 
+/// Valid cases only, a few chunks' worth.
+fn valid_cases() -> Vec<(PublicKeyBytes, Vec<u8>, SignatureBytes)> {
+    mixed_cases()
+        .into_iter()
+        .filter(|(k, m, s)| Ed25519Verifier.verify(k, DOMAIN, m, s).is_ok())
+        .collect()
+}
+
+/// The indices refused by both batch verifiers, which must agree.
+fn refused(cases: &[(PublicKeyBytes, Vec<u8>, SignatureBytes)]) -> Vec<usize> {
+    let plain = Ed25519Verifier.verify_batch(&checks(cases));
+    assert_eq!(
+        CachedVerifier::default().verify_batch(&checks(cases)),
+        plain
+    );
+    (0..cases.len()).filter(|&i| plain[i].is_err()).collect()
+}
+
+/// D-140 (E5.6 audit, 2026-11-10): two bad signatures whose errors cancel
+/// when the coefficients are equal (`s + 1` and `s - 1`, so the plain sum of
+/// the `s` values is unchanged) are both refused, in one chunk and across
+/// two.
+#[test]
+fn errors_that_cancel_under_equal_coefficients_are_still_caught() {
+    let mut cases = valid_cases();
+    assert!(cases.len() > CHUNK + 10);
+    cases[3].2 = with_s_shifted(&cases[3].2, Scalar::ONE);
+    cases[7].2 = with_s_shifted(&cases[7].2, -Scalar::ONE);
+    assert_eq!(refused(&cases), [3, 7]);
+    let mut across = valid_cases();
+    across[3].2 = with_s_shifted(&across[3].2, Scalar::ONE);
+    across[CHUNK + 3].2 = with_s_shifted(&across[CHUNK + 3].2, -Scalar::ONE);
+    assert_eq!(refused(&across), [3, CHUNK + 3]);
+}
+
+/// The batch's own encoding checks (E5.6 audit, 2026-11-10): in a chunk
+/// whose other signatures are all valid, so no fallback hides the answer, a
+/// non-canonical `s` is refused although `s + L` satisfies the equation.
+#[test]
+fn a_non_canonical_s_is_refused_in_an_otherwise_valid_batch() {
+    let mut cases = valid_cases();
+    cases[5].2 = with_s_plus_l(&cases[5].2);
+    assert_eq!(refused(&cases), [5]);
+    assert_eq!(
+        Ed25519Verifier.verify_batch(&checks(&cases))[5],
+        Err(SignatureError::BadSignature)
+    );
+}
+
 /// Prints single and batch costs per signature; run with `--ignored --nocapture`
 /// in release.
 #[test]
@@ -361,6 +414,19 @@ fn rust_matches_the_independent_python_verdicts() {
         });
     }
     assert!(cases.len() > 50, "{} cases", cases.len());
+    // Keys with a small-order component (E5.6 audit, 2026-11-10) are valid
+    // under the cofactored equation: three such cases verify.
+    let mixed = cases
+        .iter()
+        .zip(&verdicts)
+        .filter(|((key, _, _), verdict)| {
+            verdict.is_ok()
+                && !CompressedEdwardsY(*key.as_bytes())
+                    .decompress()
+                    .is_some_and(|p| p.is_torsion_free())
+        })
+        .count();
+    assert_eq!(mixed, 3);
     for (n, ((key, statement, sig), verdict)) in cases.iter().zip(&verdicts).enumerate() {
         assert_eq!(
             Ed25519Verifier.verify(key, DOMAIN, statement, sig),

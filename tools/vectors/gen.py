@@ -668,6 +668,14 @@ def build_zip215():
         shifted = point_compress(point_add(r, torsion[seed]))
         k = challenge(shifted, pk, message)
         case(pk, shifted + ((k * a) % L).to_bytes(32, "little"), statement)
+        # A plus a torsion point (E5.6 audit, 2026-11-10): a key with a
+        # small-order component is valid under the cofactored equation, with
+        # k over its own bytes; the plain key's signature is refused under it.
+        mixed = point_compress(point_add(point_decompress(pk), torsion[seed + 3]))
+        nonce = (s - challenge(honest[:32], pk, message) * a) % L
+        k_mixed = challenge(honest[:32], mixed, message)
+        case(mixed, honest[:32] + ((nonce + k_mixed * a) % L).to_bytes(32, "little"), statement)
+        case(mixed, honest, statement)
         # R of small order, canonical or not, with s = k·a.
         for r_bytes in small_r[seed - 1 :: 3]:
             k = challenge(r_bytes, pk, message)
