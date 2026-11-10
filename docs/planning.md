@@ -119,6 +119,9 @@ In order, the work that unblocks the most:
           or certificate signed in one epoch does not verify in another epoch with a different
           validator set. (Signatures over another epoch's statements inside a certificate that
           claims this epoch are already refused: `testkit/certs::signatures_over_another_epoch_do_not_certify_this_one`.)
+    - [ ] Live membership change rejected: a validator-set change that is not finalized by the
+          outgoing set, or that arrives other than as the specified set-change transaction, is
+          rejected (today no path can change the set at all).
 
 ---
 

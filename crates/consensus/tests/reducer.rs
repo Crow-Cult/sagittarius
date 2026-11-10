@@ -9,8 +9,8 @@ use sagittarius_consensus::{Effect, Input, WINDOW};
 use sagittarius_safety::Authorization;
 use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
-    BlockId, ConsensusMsg, Digest, Height, RequestId, Round, SyncKind, SyncRequest, SyncResponse,
-    ValidatedBlock,
+    BlockId, CertificateProof, ConsensusMsg, Digest, Height, NewView, ParentCertificate, RequestId,
+    Round, SyncKind, SyncRequest, SyncResponse, ValidatedBlock,
 };
 use solo::{Solo, follower, votes};
 
@@ -497,6 +497,57 @@ fn a_halt_survives_a_restart_and_a_halted_leader_never_proposes() {
         ),
         "{effects:?}"
     );
+}
+
+/// N1 and P1a through the reducer (verification review, 2026-11-10): the
+/// leader of view 3, entered by `TC_2` with `high_qc = QC_1`, waits; a
+/// `NewView` carrying a forged, sub-quorum, or not-below-view `QC_2` changes
+/// nothing, and a valid one raises `high_qc` and lets it propose at once.
+#[test]
+fn a_valid_new_view_ends_the_leader_wait_and_invalid_ones_are_ignored() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let validator = net.block_validator();
+    let leaders = Leaders(&net);
+    let chain = net.chain(2);
+    let me = net.leader_index(Round::new(3));
+    let mut solo = Solo::new(&net, &validator, &leaders, me);
+    for block in &chain {
+        solo.propose(block);
+    }
+    let requests = |effects: &[Effect]| {
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::RequestBatch { .. }))
+    };
+    let effects = solo.deliver(ConsensusMsg::TimeoutCertificate(net.full_tc(Round::new(2))));
+    assert_eq!(solo.state.current_view(), Round::new(3));
+    assert_eq!(solo.state.tree().high_qc().view(), Round::new(1));
+    assert!(!requests(&effects), "entered by TC: the leader waits");
+
+    let qc2 = net.full_qc(Round::new(2), chain[1].id());
+    let mut forged = qc2.clone();
+    let CertificateProof::Individual(signatures) = &mut forged.proof;
+    signatures.swap(0, 1);
+    let weak = net.qc(Round::new(2), chain[1].id(), [0, 1]);
+    let new_view = |view: u64, qc| {
+        ConsensusMsg::NewView(NewView {
+            view: Round::new(view),
+            high_qc: ParentCertificate::Quorum(qc),
+        })
+    };
+    for invalid in [
+        new_view(3, forged),
+        new_view(3, weak),
+        new_view(2, qc2.clone()),
+    ] {
+        assert!(!requests(&solo.deliver(invalid)));
+        assert_eq!(solo.state.tree().high_qc().view(), Round::new(1));
+    }
+    assert!(
+        requests(&solo.deliver(new_view(3, qc2))),
+        "P1a: propose at once"
+    );
+    assert_eq!(solo.state.tree().high_qc().view(), Round::new(2));
 }
 
 #[test]

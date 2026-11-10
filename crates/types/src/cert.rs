@@ -1045,12 +1045,32 @@ mod tests {
         let vote_qc = qc(&signers, &[1, 2, 3], 5, block(1));
         let forged = TimeoutCertificate {
             proof: vote_qc.proof,
-            ..good
+            ..good.clone()
         };
         assert_eq!(
             verifier.verify_tc(&forged),
             Err(CertError::BadSignature { index: 1 })
         );
+
+        // Another chain's verifier refuses the whole certificate, and another
+        // epoch's label is refused for a certificate and a single timeout.
+        let other_chain = CertVerifier::new(context(2), &set, genesis(), &FakeScheme);
+        assert_eq!(
+            other_chain.verify_tc(&good),
+            Err(CertError::BadSignature { index: 1 })
+        );
+        let wrong_epoch = CertError::WrongEpoch {
+            expected: EpochNumber::ZERO,
+            found: EpochNumber::new(1),
+        };
+        let mut other_epoch = good;
+        other_epoch.epoch = EpochNumber::new(1);
+        assert_eq!(verifier.verify_tc(&other_epoch), Err(wrong_epoch.clone()));
+        let timeout = Timeout {
+            epoch: EpochNumber::new(1),
+            ..signed_timeout(&signers, &set, 1, 5)
+        };
+        assert_eq!(verifier.verify_timeout(&timeout), Err(wrong_epoch));
     }
 
     fn signed_timeout(
@@ -1271,6 +1291,16 @@ mod tests {
                 ..vote
             }),
             Err(CertError::ZeroView)
+        );
+        assert_eq!(
+            verifier.verify_vote(&Vote {
+                epoch: EpochNumber::new(1),
+                ..vote
+            }),
+            Err(CertError::WrongEpoch {
+                expected: EpochNumber::ZERO,
+                found: EpochNumber::new(1)
+            })
         );
 
         let timeout = Timeout {

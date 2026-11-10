@@ -494,6 +494,23 @@ mod tests {
             v.verify_state_cert(&forged),
             Err(CertError::BadSignature { .. })
         ));
+        // Another epoch's label is refused, for a vote and a certificate,
+        // before any signature is checked.
+        let wrong_epoch = CertError::WrongEpoch {
+            expected: EpochNumber::ZERO,
+            found: EpochNumber::new(1),
+        };
+        let epoch_one = StateVote::sign(
+            &signers[0],
+            context(1),
+            EpochNumber::new(1),
+            claim(20, 1),
+            set.validators()[0].id(),
+        );
+        assert_eq!(v.verify_state_vote(&epoch_one), Err(wrong_epoch.clone()));
+        let mut relabelled = cert.cert().clone();
+        relabelled.epoch = EpochNumber::new(1);
+        assert_eq!(v.verify_state_cert(&relabelled), Err(wrong_epoch));
     }
 
     #[test]

@@ -69,6 +69,40 @@ fn join_at_weak_quorum_and_form_tc_at_quorum() {
     assert_eq!(node.tc(1), vec![]);
 }
 
+/// Timeouts for different views never add up (verification review,
+/// 2026-11-10): three senders in views 1, 2 and 3, three of four by count,
+/// neither join nor form a certificate; the same senders in one view do.
+#[test]
+fn timeouts_for_different_views_never_add_up() {
+    // W = 4: weak quorum 2, quorum 3.
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let ev = Evidence::new(&net);
+    let mut node = Node::new(&ev, 0, round_robin(&net));
+    node.start();
+    for (sender, view) in [(1, 1), (2, 2), (3, 3)] {
+        let out = node.timeout(sender, view);
+        assert!(
+            sends(&out).is_empty(),
+            "no join from {sender} in view {view}"
+        );
+        assert!(broadcast_tcs(&out).is_empty());
+    }
+    assert_eq!(node.pm.current_view(), r(1));
+
+    // Sender 2 in view 1 as well: weak quorum there, so join it.
+    assert_eq!(sends(&node.timeout(2, 1)), vec![1]);
+    // The own timeout completes view 1's certificate, of view-1 timeouts only.
+    let out = node.timeout(0, 1);
+    let tcs = broadcast_tcs(&out);
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].view(), r(1));
+    assert_eq!(
+        tcs[0].tc().signers.iter().collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(entered(&out), vec![r(2)]);
+}
+
 #[test]
 fn view_timer_after_joining_does_not_sign_again() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);

@@ -861,6 +861,29 @@ mod tests {
                 qc_view: Round::ZERO
             })
         );
+
+        // An invalid certificate below the view: forged, or below quorum.
+        let mut forged = qc.clone();
+        let CertificateProof::Individual(sigs) = &mut forged.proof;
+        sigs.swap(0, 1);
+        assert!(matches!(
+            v.certs().verify_new_view(&NewView {
+                view: Round::new(5),
+                high_qc: ParentCertificate::Quorum(forged)
+            }),
+            Err(NewViewError::Cert(CertError::BadSignature { .. }))
+        ));
+        let mut weak = qc;
+        weak.signers = SignerBitmap::from_indices(0..2, 4).unwrap();
+        let CertificateProof::Individual(sigs) = &mut weak.proof;
+        sigs.truncate(2);
+        assert!(matches!(
+            v.certs().verify_new_view(&NewView {
+                view: Round::new(5),
+                high_qc: ParentCertificate::Quorum(weak)
+            }),
+            Err(NewViewError::Cert(CertError::BelowQuorum { .. }))
+        ));
     }
 
     fn sync_request(max: u32) -> SyncRequest {
