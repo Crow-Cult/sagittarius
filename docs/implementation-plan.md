@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: M0 to M3 complete. The [protocol](protocol.md) is specified and its
+Status: M0 to M5 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
@@ -13,7 +13,7 @@ block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5), and the demo
 (E3.6) are in `sagittarius-sim`, and the toy executor (E3.4) in
 `sagittarius-execution`; the evidence is the [M3 acceptance report](m3-acceptance.md)
-and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. Epics, tasks, and subtasks are tracked in [planning](planning.md).
+and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. M5 is complete: the order-book engine (E5.2) and its executor (E5.3) are in `sagittarius-orderbook`, state certificates and certified checkpoint sync (E5.4) and reads (E5.5) in the node, and ZIP-215 signatures with batch verification (E5.6) in `sagittarius-crypto`; the evidence is the [M5 exit gate](verification.md#m5-exit-gate). Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -110,6 +110,12 @@ state proofs. Add index/query APIs outside consensus.
 Exit gate: replay equivalence, balance/asset conservation subject to explicit fee
 rules, deterministic matching, rejection behavior, and agreement across nodes.
 Consensus tests continue to pass without depending on matching internals.
+
+Status (2026-11-10): met. Replay from finalized history reaches the roots live
+nodes certified, the engine matches a naive model on random blocks with every
+asset conserved under the fee rules, rejections change nothing, nodes agree under
+crashes, lag and a Byzantine leader, and the full TLC set passes; see the
+[M5 exit gate](verification.md#m5-exit-gate).
 
 ## First implementation backlog
 

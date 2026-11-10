@@ -29,7 +29,7 @@ decisions log.
 | M2 | Deterministic consensus reducer and safety journal | Done | Deterministic traces, healthy commits, crash-safe signing |
 | M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
-| M5 | Spot order-book core on the execution interface | In progress | Replay equivalence, conservation, deterministic matching |
+| M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Not started | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -105,7 +105,9 @@ In order, the work that unblocks the most:
     reaping follows the proposal's chain, so a lost proposal no longer leaves gapped receipts;
     `/tx` after a checkpoint restore is specified, and the devnet checks a restarted node only
     above its checkpoint.
-27. M5 exit gate review: replay equivalence, conservation, deterministic matching.
+27. ~~M5 exit gate review: replay equivalence, conservation, deterministic matching.~~ Done
+    (2026-11-10): every criterion met, the recorded negative controls and four new ones
+    caught, and the full TLC set passes; see [M5 exit gate](verification.md#m5-exit-gate).
 28. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
     model of the handoff, and block timestamps (D-138) in the same header change. Required
     cases carried in from the verification review (2026-11-10), which M6 cannot close without:
@@ -652,7 +654,7 @@ container; the 8,000 tx/s step itself is still to be run on an 8-core host.
 
 ---
 
-## M5 — Spot order-book core (D-21)
+## M5 — Spot order-book core (D-21) (done)
 
 ### E5.1 Specification (done)
 

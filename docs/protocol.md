@@ -580,7 +580,9 @@ Results with TLC 2.19 (tla2tools v1.7.4), 5 workers, Apple silicon, 2026-10-31:
 
 Re-run 2026-11-10 on a 2-core Linux container: `heavy` and `weighted` pass with the
 same distinct-state counts (15 min 50 s and 32 min), and every negative control below
-reports its violation.
+reports its violation. At the M5 exit gate the same day, the full set, run alone,
+gave the recorded counts for all three passing configurations (`equal` in 1 h 50 min,
+`weighted` in 30 min 58 s, `heavy` in 15 min 37 s) and every expected violation.
 
 Both weighted configurations put Byzantine power at the bound `(W-1)/3`. The
 four-validator weighted set stops at 5 views: its weights leave only two
