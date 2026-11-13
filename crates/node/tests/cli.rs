@@ -117,6 +117,8 @@ fn an_exchange_genesis_and_order_transactions() {
     ]);
     let g = json(&node(&args));
     assert_eq!(g["protocol_version"], 1);
+    assert_eq!(g["epoch_length"], Value::Null);
+    version_2_is_opt_in(&args, &d, &g);
     assert_eq!(g["application"], "exchange");
     let loaded = sagittarius_node::config::load_genesis(&genesis).unwrap();
     let sagittarius_config::Application::Exchange(exchange) = loaded.application() else {
@@ -184,6 +186,29 @@ fn an_exchange_genesis_and_order_transactions() {
         "funding needs the exchange"
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Version 2 is opt-in (D-158), with its epoch length (D-150): `args` made
+/// the version 1 exchange genesis `g`.
+fn version_2_is_opt_in(args: &[&str], d: &Path, g: &Value) {
+    let v2_out = d.join("genesis-v2.hex");
+    let mut v2 = args.to_vec();
+    v2[2] = s(&v2_out);
+    v2.extend(["--protocol-version", "2", "--epoch-length", "2000"]);
+    let g2 = json(&node(&v2));
+    assert_eq!(g2["protocol_version"], 2);
+    assert_eq!(g2["epoch_length"], 2000);
+    assert_ne!(g2["chain_id"], g["chain_id"]);
+    let loaded = sagittarius_node::config::load_genesis(&v2_out).unwrap();
+    assert_eq!(loaded.epoch_length(), Some(2_000));
+    let mut early = args.to_vec();
+    early[2] = s(&v2_out);
+    early.extend(["--epoch-length", "2000"]);
+    assert_eq!(node(&early).status.code(), Some(2));
+    let mut uneven = args.to_vec();
+    uneven[2] = s(&v2_out);
+    uneven.extend(["--protocol-version", "2", "--epoch-length", "1500"]);
+    assert!(!node(&uneven).status.success());
 }
 
 #[test]

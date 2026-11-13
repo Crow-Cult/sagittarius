@@ -14,8 +14,8 @@ use sagittarius_safety::{Authorization, SafetyConfig, SafetyRecord, SafetyRules}
 use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::MemoryJournal;
 use sagittarius_types::{
-    BlockValidator, ConsensusMsg, ParentRef, Payload, RequestId, Round, SafetyJournal, SyncKind,
-    SyncRequest, TimerId, ValidatedBlock, ValidatorId,
+    BlockValidator, ConsensusMsg, Millis, ParentRef, Payload, RequestId, Round, SafetyJournal,
+    SyncKind, SyncRequest, TimerId, ValidatedBlock, ValidatorId,
 };
 
 pub type Validator<'a> = BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
@@ -241,12 +241,14 @@ impl<'a> Cluster<'a> {
         let input = Input::Message {
             from: self.nodes[from].id,
             msg: msg.clone(),
+            now: Millis::new(self.now + delay),
         };
         self.push(delay, to, input);
         if self.config.duplicate {
             let input = Input::Message {
                 from: self.nodes[from].id,
                 msg,
+                now: Millis::new(self.now + delay + 3),
             };
             self.push(delay + 3, to, input);
         }
@@ -354,7 +356,8 @@ impl<'a> Cluster<'a> {
                 let payload = Payload::new(vec![tx])
                     .validate(self.net.genesis().limits())
                     .unwrap();
-                self.push(1, i, Input::BatchReady(request, payload));
+                let now = Millis::new(self.now + 1);
+                self.push(1, i, Input::BatchReady(request, payload, now));
             }
             Effect::ArmTimer { timer, duration_ms } => {
                 let key = self.push(duration_ms, i, Input::TimerExpired(timer));

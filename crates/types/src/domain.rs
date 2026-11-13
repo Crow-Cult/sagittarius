@@ -24,10 +24,12 @@ pub enum Domain {
     StateElement,
     /// A validator's vote for the state root at a certified height (D-127).
     StateSignature,
+    /// A validator's signature on a set change for the next epoch (D-149).
+    SetChangeSignature,
 }
 
 impl Domain {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -44,6 +46,7 @@ impl Domain {
         Self::NetworkIdentity,
         Self::StateElement,
         Self::StateSignature,
+        Self::SetChangeSignature,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -64,6 +67,7 @@ impl Domain {
             Self::NetworkIdentity => "sagittarius 2026-11-04 v0 network-identity",
             Self::StateElement => "sagittarius 2026-11-04 v0 state-element",
             Self::StateSignature => "sagittarius 2026-11-07 v0 state-signature",
+            Self::SetChangeSignature => "sagittarius 2026-11-13 v0 set-change-signature",
         }
     }
 }

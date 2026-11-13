@@ -31,8 +31,8 @@ use redb::{
 };
 use sagittarius_types::{
     Block, BlockId, BlockStore, BlockValidator, CommitId, CommitProof, Decode, DecodeLimits,
-    DecodeWith, Digest, Encode, Hasher, Height, ParentRef, ProtocolLimits, QuorumCertificate,
-    Reader, ValidatedBlock, VerifiedQc, Verifier, decode_exact, decode_exact_with,
+    DecodeWith, Digest, Encode, Hasher, Height, ParentRef, QuorumCertificate, Reader,
+    ValidatedBlock, VerifiedQc, Verifier, Wire, decode_exact, decode_exact_with,
 };
 
 use crate::crashpoint;
@@ -199,8 +199,8 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
         Ok(store)
     }
 
-    fn limits(&self) -> &ProtocolLimits {
-        self.validator.limits()
+    fn wire(&self) -> Wire {
+        self.validator.wire()
     }
 
     /// The finalized tip, checked against its commit proof.
@@ -288,7 +288,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
         let Some(bytes) = blocks.get(key(id)).map_err(engine)? else {
             return Ok(None);
         };
-        decode_exact_with::<Block>(bytes.value(), self.limits())
+        decode_exact_with::<Block>(bytes.value(), &self.wire())
             .map(Some)
             .map_err(|e| corrupt(format_args!("block {id}: {e}")))
     }
@@ -311,8 +311,8 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
         let mut reader = Reader::new(bytes, DecodeLimits::new(0, 0));
         let tip_qc = QuorumCertificate::decode(&mut reader).map_err(corrupt)?;
         let at = bytes.len() - reader.remaining();
-        let mut reader = Reader::new(&bytes[at..], self.limits().decode_limits());
-        let child = Block::decode_with(&mut reader, self.limits()).map_err(corrupt)?;
+        let mut reader = Reader::new(&bytes[at..], self.wire().decode_limits());
+        let child = Block::decode_with(&mut reader, &self.wire()).map_err(corrupt)?;
         let at = bytes.len() - reader.remaining();
         let child_qc = decode_exact::<QuorumCertificate>(&bytes[at..], DecodeLimits::new(0, 0))
             .map_err(corrupt)?;
@@ -354,7 +354,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             let bytes = blocks_table.get(key(&id)).map_err(engine)?.ok_or_else(|| {
                 corrupt(format_args!("finalized block {} missing", height.value()))
             })?;
-            let block = decode_exact_with::<Block>(bytes.value(), self.limits())
+            let block = decode_exact_with::<Block>(bytes.value(), &self.wire())
                 .map_err(|e| corrupt(format_args!("block {id}: {e}")))?;
             if block.header.height.get() != height.value() {
                 return Err(corrupt(format_args!("block {id} at the wrong height")));

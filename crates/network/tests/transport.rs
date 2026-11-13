@@ -26,7 +26,7 @@ fn local_with(net: &TestNetwork, signer: &dyn Signer, keys: &NoiseKeys) -> Local
         set: net.set().clone(),
         keys: keys.clone(),
         identity: Identity::sign(signer, net.context(), &keys.public),
-        limits: FrameLimits::new(*net.genesis().limits()),
+        limits: FrameLimits::new(net.wire()),
     }
 }
 

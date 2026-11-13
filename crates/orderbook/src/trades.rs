@@ -74,6 +74,9 @@ pub struct Trade {
     pub size: u64,
     pub taker_fee: u64,
     pub maker_fee: u64,
+    /// The block's timestamp in milliseconds (D-138); `None` before
+    /// protocol version 2.
+    pub time: Option<u64>,
 }
 
 /// A page of fills.
@@ -99,10 +102,12 @@ impl TradeLog {
 
     /// Records the fills of one admitted transaction: its sender, its
     /// actions, and their results (`ExchangeReceipt::Applied`), executed at
-    /// `height` from payload position `tx_index`.
+    /// `height` (stamped `time`, from version 2) from payload position
+    /// `tx_index`.
     pub fn record(
         &mut self,
         height: u64,
+        time: Option<u64>,
         tx_index: u32,
         sender: AccountId,
         actions: &[Action],
@@ -136,6 +141,7 @@ impl TradeLog {
                     size: fill.size,
                     taker_fee: fill.taker_fee,
                     maker_fee: fill.maker_fee,
+                    time,
                 };
                 push(self.markets.entry(*market).or_default(), trade, PER_MARKET);
                 push(self.accounts.entry(sender).or_default(), trade, PER_ACCOUNT);
@@ -253,6 +259,7 @@ mod tests {
         // self-trade cancel (size 0) against account 7.
         log.record(
             2,
+            Some(1_700),
             3,
             account(7),
             &[bid()],
@@ -263,12 +270,14 @@ mod tests {
         assert_eq!(page.trades.len(), 2);
         assert_eq!(page.trades[1].cursor.to_string(), "2.3.0.1");
         assert_eq!(page.trades[0].taker, account(7));
+        assert_eq!(page.trades[0].time, Some(1_700));
         assert_eq!(log.account(&account(1), 10).trades.len(), 1);
         assert_eq!(log.account(&account(7), 10).trades.len(), 2);
         assert!(log.account(&account(9), 10).trades.is_empty());
 
         log.record(
             5,
+            None,
             0,
             account(8),
             &[bid()],
@@ -295,6 +304,7 @@ mod tests {
         for h in 1..=u64::try_from(PER_MARKET).unwrap() + 5 {
             log.record(
                 h,
+                None,
                 0,
                 account(7),
                 &[bid()],

@@ -54,6 +54,12 @@ fn preimage(
     out
 }
 
+/// Payload entry kinds from protocol version 2 (D-149, D-157): an entry is
+/// `kind ‖ body`. Before version 2 every entry is a transaction, untagged.
+pub const ENTRY_TRANSACTION: u8 = 0x00;
+/// A validator-set change (D-149), executed from E6.3.
+pub const ENTRY_SET_CHANGE: u8 = 0x01;
+
 pub fn account_id(hasher: &impl Hasher, sender: &PublicKeyBytes) -> AccountId {
     AccountId::new(hasher.digest(Domain::AccountId, sender.as_bytes()))
 }
@@ -85,7 +91,43 @@ impl Transaction {
         ))
     }
 
-    /// Decodes one payload entry, rejecting entries above `max_tx_bytes`.
+    /// The transaction bytes in a payload entry: the whole entry before
+    /// version 2; from it, the bytes after an [`ENTRY_TRANSACTION`] kind, and
+    /// `None` for any other kind or an empty entry (D-157).
+    pub fn entry_body<'a>(entry: &'a [u8], context: &ProtocolContext) -> Option<&'a [u8]> {
+        if !context.is_v2() {
+            return Some(entry);
+        }
+        match entry.split_first() {
+            Some((&ENTRY_TRANSACTION, body)) => Some(body),
+            _ => None,
+        }
+    }
+
+    /// The payload entry carrying transaction bytes `tx`: `tx` itself before
+    /// version 2, `ENTRY_TRANSACTION ‖ tx` from it.
+    pub fn to_entry(tx: &[u8], context: &ProtocolContext) -> Vec<u8> {
+        if !context.is_v2() {
+            return tx.to_vec();
+        }
+        let mut entry = Vec::with_capacity(1 + tx.len());
+        entry.push(ENTRY_TRANSACTION);
+        entry.extend_from_slice(tx);
+        entry
+    }
+
+    /// The limits a submitted transaction must meet so that its payload entry
+    /// meets `limits`: from version 2 the kind byte takes one byte of
+    /// `max_tx_bytes`.
+    pub fn submission_limits(limits: &ProtocolLimits, context: &ProtocolContext) -> ProtocolLimits {
+        let mut limits = *limits;
+        if context.is_v2() {
+            limits.max_tx_bytes = limits.max_tx_bytes.saturating_sub(1);
+        }
+        limits
+    }
+
+    /// Decodes transaction bytes, rejecting them above `max_tx_bytes`.
     pub fn decode_entry(bytes: &[u8], limits: &ProtocolLimits) -> Result<Self, DecodeError> {
         if bytes.len() > limits.max_tx_bytes as usize {
             return Err(DecodeError::Invalid("transaction exceeds max_tx_bytes"));
@@ -183,6 +225,8 @@ impl Transaction {
     /// Decodes and verifies payload entries, as [`Transaction::decode_entry`]
     /// then [`Transaction::verify`] would, with one batch of signature
     /// checks. `None` marks an entry that does not decode.
+    /// Entries that are not transactions (D-157) answer `None`, as entries
+    /// that do not decode do.
     pub fn verify_entries(
         entries: &[Vec<u8>],
         context: &ProtocolContext,
@@ -192,7 +236,9 @@ impl Transaction {
     ) -> Vec<Option<Result<VerifiedTransaction, TransactionError>>> {
         let decoded: Vec<Option<Self>> = entries
             .iter()
-            .map(|entry| Self::decode_entry(entry, limits).ok())
+            .map(|entry| {
+                Self::entry_body(entry, context).and_then(|tx| Self::decode_entry(tx, limits).ok())
+            })
             .collect();
         let present: Vec<bool> = decoded.iter().map(Option::is_some).collect();
         let txs = decoded.into_iter().flatten().collect();

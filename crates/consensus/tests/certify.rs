@@ -13,6 +13,7 @@ fn claim(height: u64, root: u8) -> StateClaim {
         block_id: BlockId::new(Digest::new([u8::try_from(height % 256).unwrap(); 32])),
         commitment: COMMITMENT_LTHASH,
         state_root: Digest::new([root; 32]),
+        next_set_hash: None,
     }
 }
 

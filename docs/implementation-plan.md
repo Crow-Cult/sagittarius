@@ -117,6 +117,48 @@ asset conserved under the fee rules, rejections change nothing, nodes agree unde
 crashes, lag and a Byzantine leader, and the full TLC set passes; see the
 [M5 exit gate](verification.md#m5-exit-gate).
 
+## M6 — Epoch reconfiguration and block timestamps
+
+Depends on M5. Let the validator set change on a running chain (D-135): a set change
+is an on-chain transaction that takes effect at an epoch boundary, finalized by the
+outgoing set; the incoming set starts the next epoch at view 0, justified by that
+commit. Specify and model-check the handoff in TLA+ before implementing it. Add the
+proposer's time to the block header, bounded by the parent and by each voter's clock
+(D-138).
+
+Exit gate: the TLA+-checked handoff with its negative controls, live set changes that
+stay safe and live under crashes, partitions and a Byzantine outgoing member,
+signatures from one epoch refused in another, set changes accepted only as the
+specified transaction, and timestamps within their bounds.
+
+## W1 — Trading web app (frontend track)
+
+Depends on M5's read API; runs beside M6. A browser client for the devnet exchange,
+in this repository under `web/`: markets, book, trades, balances and orders, and order
+entry signed in the browser, through a TypeScript SDK that reproduces the golden
+vectors it covers.
+
+Exit gate: a browser user on the devnet creates a key, gets funds, places and cancels
+orders, and sees fills and balances agree with every node; the SDK matches every
+golden vector it covers, in CI.
+
+## M7 — Architecture decision records and team workflow
+
+Depends on M6. The single decision log (`docs/decisions.md`, over 150 decisions) keeps
+context, options and consequences in two table columns, and which tests enforce which
+decision lives in people's heads. Turn every decision into an architecture decision
+record (ADR, MADR format with checkable front matter) that a team can propose, review,
+find by area and check automatically, keeping every decision's number; add the review
+rules and tooling for more than one contributor, and an advisory AI review on pull
+requests, scoped to decisions visible in code.
+
+Exit gate: every decision is an ADR with valid front matter and links; the ADR check is
+a required CI check and passes; every `D-xx` reference resolves; every accepted ADR names
+what enforces it, and the agreed share of code-visible decisions is enforced by tests or
+scripts; the advisory review's precision and recall are measured and it runs on pull
+requests; a contributor new to the codebase completes an ADR and a pull request using
+only the documentation.
+
 ## First implementation backlog
 
 | ID | Work item | Dependency | Evidence of completion |

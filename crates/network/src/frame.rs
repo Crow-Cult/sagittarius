@@ -7,13 +7,13 @@
 use std::fmt;
 
 use sagittarius_types::{
-    ConsensusMsg, DecodeError, Encode, MAX_SNAPSHOT_BYTES, ProtocolLimits, decode_exact_with,
+    ConsensusMsg, DecodeError, Encode, MAX_SNAPSHOT_BYTES, ProtocolLimits, Wire, decode_exact_with,
 };
 
 /// Largest TC: epoch, view, bitmap, proof tag, one signature per validator.
 const MAX_TC_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 32;
-/// Height, block ID, commitment, root.
-const STATE_CLAIM_BYTES: u64 = 8 + 32 + 1 + 32;
+/// A state claim, with the next set's hash at a boundary height (D-152).
+const STATE_CLAIM_BYTES: u64 = 8 + 32 + 1 + 32 + 32;
 /// Largest state certificate: a QC with the claim in place of view and block.
 const MAX_STATE_CERT_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 8 - 32 + STATE_CLAIM_BYTES;
 
@@ -21,11 +21,12 @@ const MAX_STATE_CERT_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 8 - 32 + STATE_
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
     caps: [u64; 11],
-    limits: ProtocolLimits,
+    wire: Wire,
 }
 
 impl FrameLimits {
-    pub fn new(limits: ProtocolLimits) -> Self {
+    pub fn new(wire: Wire) -> Self {
+        let limits = wire.limits;
         let qc = ProtocolLimits::MAX_QC_BYTES;
         let caps = [
             // Proposal: block, optional entry TC, signature.
@@ -57,7 +58,7 @@ impl FrameLimits {
                 + MAX_SNAPSHOT_BYTES
                 + limits.max_sync_response_bytes(),
         ];
-        Self { caps, limits }
+        Self { caps, wire }
     }
 
     /// The cap for a body starting with `tag`, or `None` for an unknown tag.
@@ -71,7 +72,11 @@ impl FrameLimits {
     }
 
     pub fn protocol(&self) -> &ProtocolLimits {
-        &self.limits
+        &self.wire.limits
+    }
+
+    pub fn wire(&self) -> &Wire {
+        &self.wire
     }
 }
 
@@ -160,7 +165,7 @@ impl Decoder {
         if self.buf.len() < end {
             return Ok(None);
         }
-        let msg = decode_exact_with::<ConsensusMsg>(&self.buf[4..end], &self.limits.limits)
+        let msg = decode_exact_with::<ConsensusMsg>(&self.buf[4..end], self.limits.wire())
             .map_err(FrameError::Decode)?;
         self.buf.drain(..end);
         Ok(Some(msg))
@@ -222,6 +227,7 @@ mod tests {
                     block_id: chain[0].id(),
                     commitment: sagittarius_types::COMMITMENT_LTHASH,
                     state_root: sagittarius_types::Digest::new([4; 32]),
+                    next_set_hash: None,
                 },
                 net.id(0),
             )),
@@ -239,7 +245,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips_byte_by_byte_within_its_cap() {
         let net = TestNetwork::new(&[1, 1, 1, 1]);
-        let limits = FrameLimits::new(*net.genesis().limits());
+        let limits = FrameLimits::new(net.wire());
         let msgs = messages(&net);
         let stream: Vec<u8> = msgs.iter().flat_map(encode).collect();
         let mut d = Decoder::new(limits);
@@ -263,7 +269,7 @@ mod tests {
     #[test]
     fn caps_unknown_tags_and_garbage_are_errors() {
         let net = TestNetwork::new(&[1, 1, 1, 1]);
-        let limits = FrameLimits::new(*net.genesis().limits());
+        let limits = FrameLimits::new(net.wire());
         let frame = |len: u32, body: &[u8]| {
             let mut v = len.to_be_bytes().to_vec();
             v.extend_from_slice(body);

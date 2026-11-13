@@ -183,3 +183,59 @@ async fn orders_match_once_and_every_node_holds_the_same_book() {
         FUNDS + 2 * (10_000 - 20)
     );
 }
+
+fn unix_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// E6.2: on a version 2 chain every block carries its proposer's time
+/// (D-138); `/tx` and the fills in `/trades` report it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_2_exchange_reports_block_times() {
+    let started = unix_ms();
+    let (alice, bob) = (signer(120), signer(121));
+    let funded = [&alice, &bob].map(|s| account_id(&Blake3Hasher, &s.public_key()));
+    let cluster = Cluster::exchange_v2(4, "exv2", ExchangeGenesis::devnet(funded, FUNDS, None));
+    assert_eq!(cluster.net.context().protocol_version(), 2);
+    let mut nodes = Vec::new();
+    for i in 0..4 {
+        nodes.push(cluster.start(i).await);
+    }
+    reach(&mut nodes[0], 2).await;
+    let ask = submit(
+        &nodes[0],
+        &order(&cluster, &alice, 0, Side::Ask, 6_500_000, Tif::Gtc),
+    )
+    .await;
+    let ask = committed(&nodes[0], &ask).await;
+    let take = submit(
+        &nodes[1],
+        &order(&cluster, &bob, 0, Side::Bid, 6_500_000, Tif::Ioc),
+    )
+    .await;
+    let take = committed(&nodes[2], &take).await;
+    assert_eq!(take["receipt"]["actions"][0]["filled"], 1, "{take}");
+    let ask_time = ask["time"].as_u64().expect("a version 2 block time");
+    let take_time = take["time"].as_u64().expect("a version 2 block time");
+    assert!(started <= ask_time && ask_time < take_time, "{ask} {take}");
+    assert!(take_time <= unix_ms() + 500);
+    let (code, trades) = http(nodes[3].api_addr.unwrap(), "GET", "/trades/0", None).await;
+    assert_eq!(code, 200, "{trades}");
+    let fill = &trades["trades"][0];
+    assert_eq!(fill["time"].as_u64(), Some(take_time), "{trades}");
+    // Every node agrees on the block and its time.
+    for node in &nodes {
+        let json = committed(node, take["id"].as_str().unwrap()).await;
+        assert_eq!(json["time"], take["time"]);
+        assert_eq!(json["height"], take["height"]);
+    }
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+}

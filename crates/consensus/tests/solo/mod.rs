@@ -11,8 +11,8 @@ use sagittarius_safety::{Authorization, SafetyConfig, SafetyRecord, SafetyRules}
 use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::MemoryJournal;
 use sagittarius_types::{
-    BlockId, CommitId, ConsensusMsg, EpochNumber, RequestId, Round, SafetyJournal, SignatureBytes,
-    SyncResponse, Timeout, TimeoutCertificate, ValidatedBlock, Vote,
+    BlockId, CommitId, ConsensusMsg, EpochNumber, Millis, RequestId, Round, SafetyJournal,
+    SignatureBytes, SyncResponse, Timeout, TimeoutCertificate, ValidatedBlock, Vote,
 };
 
 use crate::harness::{Leaders, Validator};
@@ -27,6 +27,8 @@ pub struct Solo<'a> {
     pub signed: Vec<(Authorization, SignatureBytes)>,
     /// Every effect, in order.
     pub history: Vec<Effect>,
+    /// The clock reading handed in with every message (D-156).
+    pub clock: Millis,
 }
 
 impl<'a> Solo<'a> {
@@ -54,6 +56,7 @@ impl<'a> Solo<'a> {
             journal: MemoryJournal::new(),
             signed: Vec::new(),
             history: Vec::new(),
+            clock: Millis::ZERO,
         };
         solo.input(Input::Start);
         solo
@@ -117,7 +120,8 @@ impl<'a> Solo<'a> {
 
     pub fn deliver(&mut self, msg: ConsensusMsg) -> Vec<Effect> {
         let from = self.net.id((self.me + 1) % self.net.len());
-        self.input(Input::Message { from, msg })
+        let now = self.clock;
+        self.input(Input::Message { from, msg, now })
     }
 
     /// The leader-signed proposal of `block`, without entry TC.

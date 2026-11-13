@@ -12,9 +12,7 @@ use sagittarius_node::NodeHandle;
 use sagittarius_node::api::{hex, unhex};
 use sagittarius_orderbook::{Action, Body, DEVNET_MARKET, ExchangeGenesis, Side, Tif};
 use sagittarius_testkit::signer;
-use sagittarius_types::{
-    DecodeLimits, Encode, StateCertificate, Transaction, account_id, decode_exact,
-};
+use sagittarius_types::{Encode, StateCertificate, Transaction, account_id, decode_exact_with};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -86,7 +84,7 @@ async fn every_node_stores_the_same_certificates_of_its_own_roots() {
         let (code, json) = http(node.api_addr.unwrap(), "GET", "/certificate/30", None).await;
         assert_eq!(code, 200, "{json}");
         let bytes = unhex(json["bytes"].as_str().unwrap()).unwrap();
-        let cert: StateCertificate = decode_exact(&bytes, DecodeLimits::new(0, 0)).unwrap();
+        let cert: StateCertificate = decode_exact_with(&bytes, &cluster.net.wire()).unwrap();
         let verified = certs.verify_state_cert(&cert).unwrap();
         assert!(json["signers"].as_array().unwrap().len() >= 3);
         seen.push(*verified.claim());

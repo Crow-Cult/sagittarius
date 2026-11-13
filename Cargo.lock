@@ -1003,6 +1003,7 @@ dependencies = [
  "sagittarius-crypto",
  "sagittarius-execution",
  "sagittarius-network",
+ "sagittarius-orderbook",
  "sagittarius-storage",
  "sagittarius-types",
 ]

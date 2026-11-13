@@ -9,6 +9,7 @@ pub mod cert;
 pub mod codec;
 pub mod context;
 pub mod domain;
+pub mod epoch;
 pub mod interfaces;
 pub mod message;
 pub mod params;
@@ -26,8 +27,8 @@ mod test_scheme;
 
 pub use bitmap::{BitmapError, SignerBitmap};
 pub use block::{
-    AnchorError, Block, BlockError, BlockHeader, BlockValidator, ParentRef, ValidatedBlock,
-    genesis_header, genesis_id,
+    AnchorError, Block, BlockError, BlockHeader, BlockValidator, MAX_CLOCK_AHEAD, ParentRef,
+    ValidatedBlock, genesis_header, genesis_id,
 };
 pub use cert::{
     CertError, CertVerifier, CertificateProof, ParentCertificate, QuorumCertificate, Timeout,
@@ -35,8 +36,9 @@ pub use cert::{
     Vote,
 };
 pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact};
-pub use context::{PROTOCOL_VERSION, ProtocolContext};
+pub use context::{PROTOCOL_V2, PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
+pub use epoch::{EpochRecord, SetChange, SetChangeStatement, entries_hash};
 pub use interfaces::{
     BlockStore, CommitProof, ExecutionResult, Executor, ExecutorSnapshot, SafetyJournal,
 };
@@ -44,12 +46,14 @@ pub use message::{
     ConsensusMsg, NewView, NewViewError, Proposal, ProposalError, SignedProposal, SyncKind,
     SyncRequest, SyncResponse, TimeoutMsg, ValidatedProposal, VerifiedNewView,
 };
-pub use params::{DecodeWith, LimitsError, ProtocolLimits, Timing, TimingError, decode_exact_with};
+pub use params::{
+    DecodeWith, LimitsError, ProtocolLimits, Timing, TimingError, Wire, decode_exact_with,
+};
 pub use payload::{InlinePayload, Payload, PayloadError};
 pub use primitives::{
     AccountId, BlockId, ChainId, CommitId, Digest, EffectId, EpochNumber, FetchId, Height,
-    IntentId, JournalSequence, PayloadHash, PublicKeyBytes, RequestId, Round, SignatureBytes,
-    TimerId, TxId, ValidatorId, VotingPower,
+    IntentId, JournalSequence, Millis, PayloadHash, PublicKeyBytes, RequestId, Round,
+    SignatureBytes, TimerId, TxId, ValidatorId, VotingPower,
 };
 pub use quorum::{quorum_threshold, weak_quorum_threshold};
 pub use scheme::{Hasher, SignatureCheck, SignatureError, Signer, Verifier};
@@ -59,7 +63,10 @@ pub use state_cert::{
     VerifiedStateVote, is_certified_height,
 };
 pub use statement::{ProposalStatement, Statement, TimeoutStatement, VoteStatement};
-pub use transaction::{Transaction, TransactionError, VerifiedTransaction, account_id};
+pub use transaction::{
+    ENTRY_SET_CHANGE, ENTRY_TRANSACTION, Transaction, TransactionError, VerifiedTransaction,
+    account_id,
+};
 pub use validator::{
     MAX_VALIDATORS, PowerError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet,
     ValidatorSetError,

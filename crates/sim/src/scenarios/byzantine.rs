@@ -271,8 +271,7 @@ impl Program {
                 let i = usize::try_from(env.rng.below(bytes.len() as u64)).unwrap_or(0);
                 let bit = 1u8 << env.rng.below(8);
                 bytes[i] ^= bit;
-                let limits = env.net.genesis().limits();
-                if let Ok(mutated) = decode_exact_with::<ConsensusMsg>(&bytes, limits) {
+                if let Ok(mutated) = decode_exact_with::<ConsensusMsg>(&bytes, &env.net.wire()) {
                     self.stats.corrupted += 1;
                     vec![(delay, mutated)]
                 } else {

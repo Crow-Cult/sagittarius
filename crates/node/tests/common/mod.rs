@@ -80,6 +80,23 @@ impl Cluster {
         Self::with_network(net, n, tag)
     }
 
+    /// [`Cluster::exchange`] on a protocol version 2 chain (D-154): block
+    /// timestamps, tagged payload entries, epoch length 1,000.
+    pub fn exchange_v2(
+        n: usize,
+        tag: &str,
+        genesis: sagittarius_orderbook::ExchangeGenesis,
+    ) -> Self {
+        let net = TestNetwork::with_version(
+            &vec![1; n],
+            FAST,
+            ProtocolLimits::DEFAULT,
+            sagittarius_config::Application::Exchange(genesis),
+            Some(2),
+        );
+        Self::with_network(net, n, tag)
+    }
+
     fn with_network(net: TestNetwork, n: usize, tag: &str) -> Self {
         let addrs = (0..n).map(|i| (net.id(i), any_port())).collect();
         let keys = (0..n).map(|_| NoiseKeys::generate().unwrap()).collect();

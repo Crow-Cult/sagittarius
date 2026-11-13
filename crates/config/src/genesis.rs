@@ -8,15 +8,22 @@ use sagittarius_orderbook::{
 };
 use sagittarius_types::{
     BlockId, BlockValidator, CertVerifier, ChainId, Decode, DecodeError, DecodeLimits, Digest,
-    Domain, Encode, EpochNumber, LimitsError, MAX_VALIDATORS, PROTOCOL_VERSION, ProtocolContext,
-    ProtocolLimits, PublicKeyBytes, Reader, Round, Timing, TimingError, Validator, ValidatorEntry,
-    ValidatorIdScheme, ValidatorSet, ValidatorSetError, Verifier, VotingPower, decode_exact,
-    genesis_id,
+    Domain, Encode, EpochNumber, Height, LimitsError, MAX_VALIDATORS, PROTOCOL_V2,
+    PROTOCOL_VERSION, ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, Round, Timing,
+    TimingError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet, ValidatorSetError,
+    Verifier, VotingPower, Wire, decode_exact, entries_hash, genesis_id,
 };
 
 /// The highest protocol version this implementation accepts; version 1
-/// adds the application section (D-123).
-pub const MAX_PROTOCOL_VERSION: u16 = 1;
+/// adds the application section (D-123), version 2 the epoch length, block
+/// timestamps and payload entry kinds (D-154).
+pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V2;
+
+/// The default epoch length in blocks (D-150).
+pub const DEFAULT_EPOCH_LENGTH: u64 = 10_000;
+
+/// Epoch lengths are multiples of the checkpoint interval (D-150, D-100).
+pub const EPOCH_LENGTH_UNIT: u64 = 1_000;
 
 /// What the chain executes (D-123). Encoded only from protocol version 1:
 /// `0x00` key-value, `0x01 ‖ ExchangeGenesis`.
@@ -30,7 +37,8 @@ pub enum Application {
 }
 
 /// `protocol_version ‖ validators ‖ timing ‖ limits`, then from version 1
-/// `‖ application`; see `docs/protocol.md`.
+/// `‖ application`, then from version 2 `‖ epoch_length`; see
+/// `docs/protocol.md`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisConfig {
     pub protocol_version: u16,
@@ -39,6 +47,8 @@ pub struct GenesisConfig {
     pub timing: Timing,
     pub limits: ProtocolLimits,
     pub application: Application,
+    /// Blocks per epoch (D-150); `Some` exactly from version 2.
+    pub epoch_length: Option<u64>,
 }
 
 impl GenesisConfig {
@@ -65,6 +75,17 @@ impl GenesisConfig {
     pub fn validate(&self) -> Result<ValidatedGenesis, GenesisError> {
         if self.protocol_version > MAX_PROTOCOL_VERSION {
             return Err(GenesisError::UnsupportedVersion(self.protocol_version));
+        }
+        match self.epoch_length {
+            None if self.protocol_version < PROTOCOL_V2 => {}
+            Some(length)
+                if self.protocol_version >= PROTOCOL_V2
+                    && length > 0
+                    && length % EPOCH_LENGTH_UNIT == 0 => {}
+            Some(_) if self.protocol_version >= PROTOCOL_V2 => {
+                return Err(GenesisError::EpochLength(self.epoch_length));
+            }
+            _ => return Err(GenesisError::EpochLengthPresence(self.protocol_version)),
         }
         match &self.application {
             Application::KeyValue => {}
@@ -115,6 +136,9 @@ impl Encode for GenesisConfig {
                 }
             }
         }
+        if self.protocol_version >= PROTOCOL_V2 {
+            self.epoch_length.unwrap_or(0).encode(out);
+        }
     }
 }
 
@@ -145,12 +169,18 @@ impl Decode for GenesisConfig {
         } else {
             Application::KeyValue
         };
+        let epoch_length = if protocol_version >= PROTOCOL_V2 {
+            Some(u64::decode(reader)?)
+        } else {
+            None
+        };
         Ok(Self {
             protocol_version,
             validators,
             timing,
             limits,
             application,
+            epoch_length,
         })
     }
 }
@@ -162,6 +192,8 @@ pub struct GenesisBuilder {
     timing: Timing,
     limits: ProtocolLimits,
     application: Application,
+    protocol_version: Option<u16>,
+    epoch_length: Option<u64>,
 }
 
 impl GenesisBuilder {
@@ -187,26 +219,45 @@ impl GenesisBuilder {
         self
     }
 
-    /// Runs the spot exchange: protocol version 1 (D-123).
+    /// Runs the spot exchange: protocol version 1 (D-123) unless overridden.
     #[must_use]
     pub fn exchange(mut self, genesis: ExchangeGenesis) -> Self {
         self.application = Application::Exchange(genesis);
         self
     }
 
-    /// Version 0 for the key-value application, version 1 for the exchange.
+    /// Overrides the default version (see [`Self::build`]).
+    #[must_use]
+    pub fn protocol_version(mut self, version: u16) -> Self {
+        self.protocol_version = Some(version);
+        self
+    }
+
+    /// Blocks per epoch from version 2; [`DEFAULT_EPOCH_LENGTH`] if unset.
+    #[must_use]
+    pub fn epoch_length(mut self, length: u64) -> Self {
+        self.epoch_length = Some(length);
+        self
+    }
+
+    /// Unless overridden: version 0 for the key-value application, version 1
+    /// for the exchange (version 2 is opt-in until epochs run end to end,
+    /// D-158). The epoch length is set exactly from version 2.
     pub fn build(mut self) -> GenesisConfig {
         self.validators.sort_by_key(|entry| entry.id);
-        let protocol_version = match self.application {
+        let protocol_version = self.protocol_version.unwrap_or(match self.application {
             Application::KeyValue => PROTOCOL_VERSION,
-            Application::Exchange(_) => MAX_PROTOCOL_VERSION,
-        };
+            Application::Exchange(_) => 1,
+        });
+        let epoch_length = (protocol_version >= PROTOCOL_V2)
+            .then(|| self.epoch_length.unwrap_or(DEFAULT_EPOCH_LENGTH));
         GenesisConfig {
             protocol_version,
             validators: self.validators,
             timing: self.timing,
             limits: self.limits,
             application: self.application,
+            epoch_length,
         }
     }
 }
@@ -224,6 +275,10 @@ pub enum GenesisError {
     /// Only a version 1 genesis carries an application section.
     ApplicationNeedsVersion1,
     Exchange(ExchangeGenesisError),
+    /// An epoch length before version 2, or none from it.
+    EpochLengthPresence(u16),
+    /// Zero, or not a multiple of [`EPOCH_LENGTH_UNIT`].
+    EpochLength(Option<u64>),
 }
 
 impl fmt::Display for GenesisError {
@@ -238,6 +293,15 @@ impl fmt::Display for GenesisError {
                 write!(f, "an application section needs protocol version 1")
             }
             Self::Exchange(e) => write!(f, "{e}"),
+            Self::EpochLengthPresence(v) => write!(
+                f,
+                "an epoch length is set exactly from protocol version 2 (version {v})"
+            ),
+            Self::EpochLength(length) => write!(
+                f,
+                "epoch length {} is not a positive multiple of {EPOCH_LENGTH_UNIT}",
+                length.unwrap_or(0)
+            ),
         }
     }
 }
@@ -291,6 +355,30 @@ impl ValidatedGenesis {
         &self.config.application
     }
 
+    /// Blocks per epoch, from version 2.
+    pub fn epoch_length(&self) -> Option<u64> {
+        self.config.epoch_length
+    }
+
+    /// The next set's hash for the boundary claim at `height` (D-152) while
+    /// no set change executes (until E6.3): the genesis validators running
+    /// the epoch after the one `height` closes. `None` off boundary heights.
+    pub fn unchanged_next_set_hash(&self, height: Height) -> Option<Digest> {
+        let wire = self.wire();
+        let length = wire.epoch_length.filter(|_| wire.is_boundary(height))?;
+        let next = EpochNumber::new(height.get() / length);
+        Some(entries_hash(&Blake3Hasher, next, &self.config.validators))
+    }
+
+    /// The decoding parameters of this chain (D-154).
+    pub fn wire(&self) -> Wire {
+        let Self { config, .. } = self;
+        match config.epoch_length {
+            Some(length) => Wire::with_epochs(config.protocol_version, config.limits, length),
+            None => Wire::new(config.protocol_version, config.limits),
+        }
+    }
+
     pub fn leader(&self, view: Round) -> &Validator {
         leader(&self.validator_set, &self.set_hash, view)
     }
@@ -309,11 +397,7 @@ impl ValidatedGenesis {
         &'a self,
         verifier: &'a V,
     ) -> BlockValidator<'a, Blake3Hasher, V> {
-        BlockValidator::new(
-            self.cert_verifier(verifier),
-            &Blake3Hasher,
-            self.config.limits,
-        )
+        BlockValidator::new(self.cert_verifier(verifier), &Blake3Hasher, self.wire())
     }
 }
 
@@ -389,8 +473,8 @@ mod tests {
     #[test]
     fn rejects_each_class_of_invalid_genesis() {
         let mut version = config();
-        version.protocol_version = 2;
-        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(2)));
+        version.protocol_version = 3;
+        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(3)));
 
         let mut identity = [0u8; 32];
         identity[0] = 1;
@@ -539,6 +623,90 @@ mod tests {
         let mut bad_tag = bytes;
         *bad_tag.last_mut().unwrap() = 2;
         assert!(GenesisConfig::from_bytes(&bad_tag).is_err());
+    }
+
+    #[test]
+    fn a_version_2_genesis_carries_the_epoch_length() {
+        let cfg = (1..=4)
+            .fold(GenesisConfig::builder(), |b, i| {
+                b.validator(key(i), u64::from(i))
+            })
+            .protocol_version(2)
+            .build();
+        assert_eq!(cfg.epoch_length, Some(DEFAULT_EPOCH_LENGTH));
+        let genesis = cfg.validate().unwrap();
+        assert_eq!(genesis.epoch_length(), Some(10_000));
+        assert_eq!(genesis.wire().epoch_length, Some(10_000));
+        let bytes = cfg.to_bytes();
+        // Version 1's bytes, then the epoch length.
+        assert_eq!(bytes.len(), 2 + 4 + 4 * 72 + 24 + 16 + 1 + 8);
+        assert_eq!(bytes[bytes.len() - 8..], 10_000u64.to_be_bytes());
+        assert_eq!(GenesisConfig::from_bytes(&bytes), Ok(cfg.clone()));
+        let mut other = cfg.clone();
+        other.epoch_length = Some(2_000);
+        assert_ne!(other.chain_id(), cfg.chain_id());
+        assert_ne!(other.validate().unwrap().genesis_id(), genesis.genesis_id());
+        // The genesis block of a version 2 chain has timestamp 0.
+        let header = sagittarius_types::genesis_header(&Blake3Hasher, genesis.context());
+        assert_eq!(header.timestamp, Some(sagittarius_types::Millis::ZERO));
+        assert_eq!(
+            header.id(&Blake3Hasher, genesis.context()),
+            genesis.genesis_id()
+        );
+
+        for length in [0, 999, 1_500] {
+            let mut bad = cfg.clone();
+            bad.epoch_length = Some(length);
+            assert_eq!(bad.validate(), Err(GenesisError::EpochLength(Some(length))));
+        }
+        let mut missing = cfg.clone();
+        missing.epoch_length = None;
+        assert_eq!(
+            missing.validate(),
+            Err(GenesisError::EpochLengthPresence(2))
+        );
+        let mut early = config();
+        early.epoch_length = Some(1_000);
+        assert_eq!(early.validate(), Err(GenesisError::EpochLengthPresence(0)));
+    }
+
+    #[test]
+    fn boundary_claims_name_the_unchanged_set_for_the_next_epoch() {
+        let cfg = (1..=4)
+            .fold(GenesisConfig::builder(), |b, i| {
+                b.validator(key(i), u64::from(i))
+            })
+            .protocol_version(2)
+            .epoch_length(1_000)
+            .build();
+        let genesis = cfg.validate().unwrap();
+        assert_eq!(genesis.unchanged_next_set_hash(Height::new(990)), None);
+        let next = |epoch| {
+            let set = ValidatorSet::try_new(
+                EpochNumber::new(epoch),
+                cfg.validators.clone(),
+                &Blake3IdScheme,
+            )
+            .unwrap();
+            validator_set_hash(&set)
+        };
+        assert_eq!(
+            genesis.unchanged_next_set_hash(Height::new(1_000)),
+            Some(next(1))
+        );
+        assert_eq!(
+            genesis.unchanged_next_set_hash(Height::new(3_000)),
+            Some(next(3))
+        );
+        assert_ne!(next(1), *genesis.set_hash());
+        // Before version 2 there are no boundaries.
+        assert_eq!(
+            config()
+                .validate()
+                .unwrap()
+                .unchanged_next_set_hash(Height::new(1_000)),
+            None
+        );
     }
 
     #[test]

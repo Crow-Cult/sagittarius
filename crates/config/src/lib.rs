@@ -10,7 +10,7 @@ mod local;
 
 pub use app::AppExecutor;
 pub use genesis::{
-    Application, GenesisBuilder, GenesisConfig, GenesisError, MAX_PROTOCOL_VERSION,
-    ValidatedGenesis,
+    Application, DEFAULT_EPOCH_LENGTH, EPOCH_LENGTH_UNIT, GenesisBuilder, GenesisConfig,
+    GenesisError, MAX_PROTOCOL_VERSION, ValidatedGenesis,
 };
 pub use local::{LocalSettings, LogLevel, UnknownLogLevel};

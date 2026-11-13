@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-05. M0 to M4 are complete: E4.7 and E4.8 fixed the two baseline misses, and every D-96 target is met; E4.9 raised throughput per core and fixed mempool overload. This document
+Status: updated 2026-11-13. M0 to M5 are complete (M5 closed at its exit gate on 2026-11-10). Next are M6, epoch reconfiguration and block timestamps, and in parallel W1, a trading web app owned by the frontend side; M7, decision records and team workflow, follows M6. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -11,6 +11,8 @@ for design choices. No calendar estimates are given.
 - **Epic** `E<milestone>.<n>`: a deliverable that closes part of a milestone exit
   gate. Each epic lists the backlog IDs from the implementation plan it covers and
   the crate it lands in.
+- **Web track** `W<n>.<k>`: frontend epics, run beside the milestones; each names the
+  milestone or epic it waits on.
 - **Task** `E<m>.<n>.<k>`: a reviewable unit, normally one pull request.
 - **Subtask**: a checklist item inside a task. `[x]` is done, `[ ]` is open.
 - **Done when**: the evidence that closes the epic. An epic is not done because its
@@ -31,6 +33,8 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Not started | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
+| W1 | Trading web app, frontend track (parallel to M6) | Not started | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| M7 | Architecture decision records and team workflow (after M6) | Not started | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
@@ -46,11 +50,17 @@ flowchart LR
     M3 --> M5S[E5.1 order-book spec]
     M4 --> M5[M5 order book]
     M5S --> M5
+    M5 --> M6[M6 epochs and timestamps]
+    M5 --> W1[W1 trading web app]
+    M6 -.-> W1
+    M6 --> M7[M7 ADRs and team workflow]
 ```
 
 The simulator scheduler and the toy executor depend only on M1 types, so they can
 proceed in parallel with the M2 reducer. The order-book specification can start
-once M3 fixes the execution interface; its implementation waits for M4.
+once M3 fixes the execution interface; its implementation waits for M4. The web
+track builds on M5's read API, which M6 does not change; it waits on M6 only for
+block times (E6.2) and epoch views (E6.5).
 
 ## Next up
 
@@ -108,16 +118,16 @@ In order, the work that unblocks the most:
 27. ~~M5 exit gate review: replay equivalence, conservation, deterministic matching.~~ Done
     (2026-11-10): every criterion met, the recorded negative controls and four new ones
     caught, and the full TLC set passes; see [M5 exit gate](verification.md#m5-exit-gate).
-28. M6 planning: epoch reconfiguration (D-135), starting with an E6.1 specification and TLA+
-    model of the handoff, and block timestamps (D-138) in the same header change. Required
-    cases carried in from the verification review (2026-11-10), which M6 cannot close without:
-    - [ ] Cross-epoch replay under each epoch's own set: a vote, timeout, proposal, state vote
-          or certificate signed in one epoch does not verify in another epoch with a different
-          validator set. (Signatures over another epoch's statements inside a certificate that
-          claims this epoch are already refused: `testkit/certs::signatures_over_another_epoch_do_not_certify_this_one`.)
-    - [ ] Live membership change rejected: a validator-set change that is not finalized by the
-          outgoing set, or that arrives other than as the specified set-change transaction, is
-          rejected (today no path can change the set at all).
+28. ~~M6 planning.~~ Done (2026-11-11): M6 is epics E6.1 to E6.5 below, and the web track
+    W1 (frontend) runs beside it.
+29. ~~E6.1 specification and TLA+ model of the epoch handoff.~~ Done (2026-11-13):
+    D-149 to D-153 and `spec/tla/Epochs.tla`.
+30. W1.1 web-track decisions, then W1.2 the TypeScript SDK; in parallel with item 29, owned
+    by the frontend side.
+31. ~~E6.2 header version 2 with block timestamps.~~ Done (2026-11-13): D-154 to D-160.
+    Next E6.3 and E6.4, then E6.5 and the M6 exit gate.
+32. M7 after the M6 exit gate: ADRs and team workflow (E7.1 to E7.5 below). Its CI work
+    absorbs item 1, CI as a required check.
 
 ---
 
@@ -766,6 +776,250 @@ Decisions D-137, D-139 to D-141.
 
 Done when: single and batch checks agree on every vector and a property test, and the baseline
 still meets its targets. Both hold (every baseline target met, 2026-11-10).
+
+---
+
+## M6 — Epoch reconfiguration and block timestamps (D-135, D-138)
+
+A validator-set change becomes an on-chain transaction that takes effect at an epoch
+boundary: the outgoing set finalizes the boundary block, and the incoming set starts
+the next epoch at view 0, justified by that commit (D-135). Blocks carry the
+proposer's time (D-138). Owner: protocol and backend.
+
+Required cases carried in from the verification review (2026-11-10), which M6 cannot
+close without:
+
+- [ ] Cross-epoch replay under each epoch's own set: a vote, timeout, proposal, state vote
+      or certificate signed in one epoch does not verify in another epoch with a different
+      validator set. (Signatures over another epoch's statements inside a certificate that
+      claims this epoch are already refused: `testkit/certs::signatures_over_another_epoch_do_not_certify_this_one`.)
+- [ ] Live membership change rejected: a validator-set change that is not finalized by the
+      outgoing set, or that arrives other than as the specified set-change transaction, is
+      rejected (today no path can change the set at all).
+
+### E6.1 Specification and TLA+ model of the handoff
+
+- [x] Decide who may submit a set change and how the boundary is chosen: a quorum of the
+      outgoing set (D-149), fixed-length epochs (D-150).
+- [x] Specify the set-change transaction (encoding, domain, validity: D-142 canonical keys,
+      non-empty set, weights, D-15 size limit), the epoch record (number, set, set hash, first
+      height), the boundary block, and how the incoming set's view 0 is justified.
+- [x] Specify what crosses the boundary: certificates and state certificates by epoch, the
+      leader schedule per epoch (D-13 already hashes the set), reputation reset, safety journal
+      records, range sync and checkpoint sync proofs that chain epoch changes.
+- [x] Extend `spec/tla/` with two epochs and a set change; `Safety` across the boundary; negative
+      controls for an incoming set starting without the boundary commit and an outgoing set
+      certifying past it.
+- [x] ~~Golden vectors for the set-change transaction and the epoch record.~~ Moved to E6.2,
+      where their Rust encodings land.
+
+Done when: the handoff passes TLC with its negative controls caught, and the specification
+answers every question the later epics need. Done (2026-11-13): the
+[epochs section](protocol.md#epochs-and-reconfiguration) of the protocol, D-149 to D-153,
+and `spec/tla/Epochs.tla` (593,235 states; both negative controls caught).
+
+### E6.2 Header version 2: block timestamps
+
+- [x] Golden vectors (`tools/vectors/gen.py`, `crates/testkit/tests/vectors/v2.txt`, 24
+      entries) for the version 2 genesis and header, the payload entry kinds, the set change
+      and its statement, the epoch records and the boundary state claim.
+- [x] Protocol version 2 header with the proposer's time in milliseconds: above the parent's,
+      and no vote for a block more than `MAX_CLOCK_AHEAD` (500 ms) ahead of the local clock;
+      clock readings arrive with the messages and batches that use them, so the reducer
+      stays pure (D-138, D-154 to D-156).
+- [x] Golden vectors and one-encoding tests for the new header; version 0 and 1 chains keep
+      their bytes and still decode (`testkit/tests/versions.rs`).
+- [x] Block times in reads: fills, `/trades` and `/tx` carry their block's time (W1 shows it).
+- [x] Tagged payload entries (D-157), the boundary state claim (D-159), and version 2 as an
+      opt-in genesis option (D-158): `genesis --protocol-version 2`, `devnet.py
+      --protocol-version 2`.
+
+Done when: traces show refused future timestamps and accepted ones, and the simulator runs
+with skewed clocks inside the bound. Done (2026-11-13): `consensus/tests/timestamps.rs`,
+the `clock-skew` scenario (one clock 5 s ahead, two 700 ms apart) and the simulator's own
+check that no vote is signed for a block beyond its node's clock bound; D-154 to D-160.
+
+### E6.3 Validator-set changes in execution
+
+- [ ] The set-change transaction executes in a system section of state covered by the state
+      root, for both applications, and queues the new set for the next boundary.
+- [ ] Refusals: not authorized, invalid set, or a change already pending (the second
+      required case above).
+
+### E6.4 Consensus, sync and storage across epochs
+
+- [ ] Each epoch's certificates, votes, timeouts, proposals and state votes verify only under
+      that epoch's set (the first required case above).
+- [ ] The reducer ends an epoch at the boundary commit and starts the next at view 0; the
+      pacemaker, reputation and vote buffers reset; the safety journal records the epoch.
+- [ ] Range sync and certified checkpoint sync across one or more epoch changes.
+- [ ] Crash points through the handoff: a node killed at each one restarts in the right epoch.
+
+### E6.5 Simulator, devnet and exit gate
+
+- [ ] Scenarios: add a validator, remove one, replace a compromised key, and a handoff under
+      partition, crashes and a Byzantine outgoing member.
+- [ ] Devnet: a fifth process joins and one leaves while clients trade; the baseline still
+      meets its targets.
+- [ ] Make protocol version 2 the default for new chains (D-158), and re-record the
+      fixtures, vectors and reports that change.
+- [ ] M6 exit gate: the roadmap's criteria and both required cases, with the full TLC set.
+
+Done when: the M6 exit gate passes.
+
+---
+
+## W1 — Trading web app (frontend track)
+
+A browser client for the devnet exchange: markets, book, trades, balances and orders,
+and order entry signed in the browser. It runs beside M6 on the M5 read API (D-131 to
+D-134). Owner: frontend. Lives in this repository under `web/` (Next.js, TypeScript).
+
+### W1.1 Decisions
+
+- [ ] Workspace layout: `web/sdk` (the TypeScript SDK) and `web/app` (the Next.js app), with
+      their own CI job beside the Rust one.
+- [ ] API access: the app's server proxies the node's API, which stays on localhost (D-88),
+      or the node gains a CORS setting.
+- [ ] Key custody on the devnet: an Ed25519 key generated in the browser, kept in IndexedDB,
+      exportable, never sent to a server.
+- [ ] Funding: a devnet faucet service that holds the genesis faucet key (D-116) and mints to
+      new accounts, rate limited.
+- [ ] Updates: polling the D-134 cursors first, or a push stream from the node (W1.3).
+
+### W1.2 TypeScript SDK (`web/sdk`)
+
+- [ ] Canonical encodings: the transaction envelope (D-17), order bodies and actions
+      (D-113), receipts and action results (D-124); BLAKE3 domain digests with the context
+      strings of `types::domain`; account IDs; Ed25519 signing.
+- [ ] The SDK reproduces every entry it covers in `crates/testkit/tests/vectors/v0.txt` and
+      `crates/orderbook/tests/vectors/orderbook.txt`, checked in CI, so it cannot drift from
+      the node.
+
+### W1.3 Node API for the browser (backend sub-task)
+
+- [ ] The access path chosen in W1.1, with request limits.
+- [ ] If chosen: a server-sent events stream of book changes by height, fills by cursor and an
+      account's receipts, with a bounded buffer per client (refines D-134).
+
+### W1.4 Market screens
+
+- [ ] Markets, depth ladder, trade tape, and a price chart drawn from fills; each view shows
+      the height it reflects and the highest certified height (D-131).
+
+### W1.5 Account and order entry
+
+- [ ] Create or import a key, fund it, see balances and open orders (paged), place GTC, IOC and
+      post-only orders, cancel; each action's result and reason code from its receipt.
+- [ ] Nonce tracking and resend, following the `/tx` answers (D-145, D-148).
+
+### W1.6 Verification
+
+- [ ] SDK vector tests, component tests, and end-to-end tests against `scripts/devnet.py`: two
+      browsers trade and both see the fill; a validator restarts mid-session.
+- [ ] Accessibility check of every screen.
+
+Done when: on the devnet, a user creates a key, gets funds, places and cancels orders, and
+sees fills and balances agree with every node, and the SDK matches every golden vector it
+covers. Block times wait on E6.2; epoch views on E6.5.
+
+---
+
+## M7 — Architecture decision records and team workflow
+
+Every decision becomes an architecture decision record (ADR) that a team can propose,
+review, find by area and check automatically, and the repository gains the review rules and
+tooling for more than one contributor. Runs after M6, so M6's decisions are migrated with the
+rest. Decided 2026-11-13: MADR plus project front matter; every `D-xx` converted with its
+number kept; enforcement by deterministic checks plus an advisory AI review. Owner: process
+and tooling.
+
+### E7.1 ADR format and process
+
+- [ ] Template `docs/adr/template.md`: the MADR sections (context and problem, options
+      considered, decision, consequences good and bad, confirmation) and front matter a script
+      can check: `id`, `title`, `status`, `date`, `deciders`, `area`, `refines`, `supersedes`,
+      `superseded_by`, and `enforced_by` (test paths, scripts, TLC configurations, or `review`).
+- [ ] One status vocabulary: `proposed` (pull request open) → `accepted` (merged with the
+      area's approvals) or `rejected`; `accepted` → `superseded` (by a new ADR, linked both
+      ways) or `deprecated`. An accepted ADR's text never changes; only status and links do.
+- [ ] Areas, each mapped to crates and docs: protocol, consensus, safety, pacemaker, crypto,
+      types and encodings, storage, network, mempool, execution, order book, node and
+      operations, simulator, tooling, process, web.
+- [ ] When an ADR is required: signed or hashed bytes, encodings and protocol versions,
+      consensus, safety or commit rules, storage formats, public APIs, new dependencies, crate
+      boundaries, performance targets, and anything a reviewer asks to be recorded.
+- [ ] The "Unresolved choices" table becomes `proposed` ADRs.
+
+Done when: the format and process are themselves an accepted ADR, and one new decision has
+gone through the full cycle.
+
+### E7.2 Migrate every decision
+
+- [ ] `scripts/adr/migrate.py`: one file per `D-xx` row, `docs/adr/D-xxx-<slug>.md`, number
+      kept; the decision column becomes the decision, the rationale column the context and
+      consequences; `refines`, `replaces` and `supersedes` in the text become links, ambiguous
+      ones go on a review list; status `accepted` unless a later decision replaced it.
+- [ ] A round-trip check that every word of every row is in its file.
+- [ ] `docs/decisions.md` becomes a generated index, by area and by status.
+- [ ] Area owners review their area's records and fill in options considered and
+      consequences where the old row only implied them.
+
+Done when: every `D-xx` exists as an ADR, the index is generated, and every area is reviewed.
+
+### E7.3 Deterministic checks
+
+- [ ] `scripts/check_adr.py` with `--self-test`: front matter schema, the status vocabulary,
+      unique IDs, links consistent both ways, superseded records name their successor, every
+      `D-xx` reference in code, tests and docs resolves to an ADR that is not rejected
+      (deprecated or superseded: a warning naming the successor), the index up to date, and
+      every `enforced_by` entry exists (tests resolved as `check_verification.py` does).
+- [ ] Fitness functions: attach the existing checks to their ADRs (`check_core_deps.py`,
+      `tools/vectors/gen.py --check`, the TLC configurations, `check_verification.py`) and add
+      checks for decisions code can show: dependency direction between crates; no hash maps,
+      floats, clocks or randomness in core crates; no `unsafe`.
+- [ ] An enforcement report: the share of accepted ADRs enforced by tests, scripts or models,
+      by area, against a target set in E7.1.
+
+Done when: `check_adr.py` is a required CI check, and the report meets its target.
+
+### E7.4 Advisory AI review
+
+- [ ] On each pull request: changed files → areas → the accepted ADRs of those areas; a
+      model reviews the diff against each and answers compliant, possible violation, or cannot
+      tell from the code, with its reason, as a comment; never a required check.
+- [ ] Scope, from Su et al., "Evaluating LLMs for Detecting Architectural Decision
+      Violations" (arXiv 2602.07609, [local copy](articles/adr.pdf)): models were above
+      90 % accurate on decisions visible in code and weakest on infrastructure and
+      deployment, intent-level and cross-module decisions, and on telling missing evidence
+      from a violation. ADRs of those kinds are
+      `review` in `enforced_by` and skipped; the model sees only the touched code and the ADR.
+- [ ] Calibrate before enabling: a labelled sample from history (recorded negative controls
+      and mutants, real fixes such as D-146 and D-148, clean pull requests), with precision
+      and recall reported; flag only when two independent reviews agree, and send
+      disagreements to a person.
+- [ ] No keys or data directories in prompts; a cost limit per pull request.
+
+Done when: the calibration report is published and the review runs on pull requests.
+
+### E7.5 Team workflow
+
+- [ ] `CONTRIBUTING.md`: branches, pull request size, commit messages, the routine
+      verification list, and how to write an ADR.
+- [ ] `CODEOWNERS` by area; changes to consensus, safety, crypto, encodings or storage formats
+      need two approvals plus model, vector or crash-test evidence.
+- [ ] A pull request template: ADRs touched, new or superseded, and the verification run.
+- [ ] CI as a required check with branch protection on main (Next up item 1, open since E1.1).
+- [ ] An architecture overview for onboarding: crates, data flow, and the ADR index by area.
+
+Done when: a contributor new to the codebase opens and merges a pull request with a new ADR
+using only these documents.
+
+M7 exit gate: every decision is an ADR with valid front matter and links; `check_adr.py` is a
+required CI check and passes; every `D-xx` reference resolves; every accepted ADR names what
+enforces it, and the target share of code-visible decisions is enforced automatically; the
+advisory review's precision and recall are published and it runs on pull requests; a new
+contributor completes an ADR and a pull request from the documentation alone.
 
 ---
 

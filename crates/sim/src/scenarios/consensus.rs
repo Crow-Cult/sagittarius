@@ -18,8 +18,9 @@ use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::{JournalFault, MemoryBlockStore, MemoryJournal};
 use sagittarius_types::{
     BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
-    FetchId, Height, IntentId, Payload, ProtocolLimits, RequestId, Round, SafetyJournal, SyncKind,
-    SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock, ValidatorId,
+    FetchId, Height, IntentId, MAX_CLOCK_AHEAD, Millis, Payload, ProtocolLimits, RequestId, Round,
+    SafetyJournal, SyncKind, SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock,
+    ValidatorId,
 };
 
 use crate::cluster::Cluster;
@@ -108,6 +109,23 @@ impl Setup {
                 sagittarius_config::Application::Exchange(genesis),
             ),
             tx_queue: DEFAULT_TX_QUEUE,
+        }
+    }
+
+    /// The same validators, timing and application at protocol `version`
+    /// (D-154); version 2 gets epoch length 1,000.
+    #[must_use]
+    pub fn at_version(self, powers: &[u64], version: u16) -> Self {
+        let genesis = self.net.genesis();
+        Self {
+            net: TestNetwork::with_version(
+                powers,
+                *genesis.timing(),
+                *genesis.limits(),
+                genesis.application().clone(),
+                Some(version),
+            ),
+            tx_queue: self.tx_queue,
         }
     }
 
@@ -224,6 +242,14 @@ pub enum Violation {
         slots: usize,
         min_percent: u32,
     },
+    /// D-138: a node signed a vote for a block stamped more than
+    /// `MAX_CLOCK_AHEAD` after its own clock.
+    ClockAhead {
+        node: usize,
+        view: u64,
+        timestamp: u64,
+        clock: u64,
+    },
 }
 
 /// Runtime steps the node schedules for itself.
@@ -271,6 +297,9 @@ pub struct ConsensusNode<'a> {
     pub program: Option<Program>,
     /// Extra delay on every message an honest node sends (a slow link).
     pub slow_ms: u64,
+    /// This node's wall clock minus the virtual clock (D-156): the clock
+    /// readings it hands its reducer.
+    pub clock_skew_ms: i64,
     state: Option<ConsensusState>,
     journal: MemoryJournal<Vec<u8>>,
     /// Durable finalized chain (D-57).
@@ -318,6 +347,7 @@ impl<'a> ConsensusNode<'a> {
             byzantine: parts.roles.is_byzantine(validator),
             program: None,
             slow_ms: 0,
+            clock_skew_ms: 0,
             state: None,
             journal: MemoryJournal::new(),
             store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
@@ -599,6 +629,7 @@ impl<'a> ConsensusNode<'a> {
                 );
             }
             Effect::SignAuthorized(durable) => {
+                self.check_vote_clock(ctx, durable.authorization());
                 ctx.schedule(1, Local::Sign(durable));
             }
             Effect::PersistFinality { commit, record } => {
@@ -656,6 +687,42 @@ impl<'a> ConsensusNode<'a> {
         )
     }
 
+    /// D-138, checked from outside the reducer: a vote is signed only for a
+    /// block at most `MAX_CLOCK_AHEAD` ahead of this node's clock.
+    fn check_vote_clock(&mut self, ctx: &Ctx<'_, ConsensusMsg, Local>, auth: &Authorization) {
+        let Authorization::Vote(statement) = auth else {
+            return;
+        };
+        let clock = self.clock(ctx);
+        let timestamp = self
+            .state
+            .as_ref()
+            .and_then(|st| st.tree().get(&statement.block_id))
+            .and_then(ValidatedBlock::timestamp);
+        if let Some(timestamp) = timestamp
+            && timestamp.get() > clock.get().saturating_add(MAX_CLOCK_AHEAD.get())
+        {
+            self.violations.push(Violation::ClockAhead {
+                node: self.index,
+                view: statement.view.get(),
+                timestamp: timestamp.get(),
+                clock: clock.get(),
+            });
+        }
+    }
+
+    /// Proposals this node refused for a timestamp too far ahead (D-138).
+    pub fn clock_refusals(&self) -> usize {
+        self.state
+            .as_ref()
+            .map_or(0, |st| st.clock_refusals().len())
+    }
+
+    /// This node's wall clock: virtual time plus its skew, never below zero.
+    fn clock(&self, ctx: &Ctx<'_, ConsensusMsg, Local>) -> Millis {
+        Millis::new(ctx.now().saturating_add_signed(self.clock_skew_ms))
+    }
+
     /// D-53: answers `RequestBatch` from the queue front, within the
     /// reducer's limits.
     fn reap_batch(
@@ -666,16 +733,24 @@ impl<'a> ConsensusNode<'a> {
         max_bytes: u32,
     ) {
         let limits = self.parts.net.genesis().limits();
+        let context = self.parts.net.context();
+        // D-157: each entry is one byte longer than its transaction from v2.
+        let tag = usize::from(context.is_v2());
         let txs = self.queue.reap(
             usize::try_from(max_txs).unwrap_or(usize::MAX),
             usize::try_from(max_bytes).unwrap_or(usize::MAX),
-            Vec::len,
+            |tx: &Vec<u8>| tx.len() + tag,
         );
-        let payload = Payload::new(txs)
+        let entries = txs
+            .iter()
+            .map(|tx| sagittarius_types::Transaction::to_entry(tx, context))
+            .collect();
+        let payload = Payload::new(entries)
             .validate(limits)
             .or_else(|_| Payload::new(Vec::new()).validate(limits));
         if let Ok(payload) = payload {
-            ctx.schedule(1, Local::Input(Input::BatchReady(request, payload)));
+            let now = self.clock(ctx);
+            ctx.schedule(1, Local::Input(Input::BatchReady(request, payload, now)));
         }
     }
 
@@ -712,6 +787,8 @@ impl<'a> ConsensusNode<'a> {
             block_id: block.id(),
             commitment: sagittarius_types::COMMITMENT_LTHASH,
             state_root: result.state_root,
+            // D-152: the set never changes in the simulator yet (E6.3).
+            next_set_hash: net.genesis().unchanged_next_set_hash(block.height()),
         };
         let vote = sagittarius_types::StateVote::sign(
             net.signer(self.validator),
@@ -833,6 +910,7 @@ impl SimNode for ConsensusNode<'_> {
                 let input = Input::Message {
                     from: net.id(self.parts.roles.layout[from]),
                     msg,
+                    now: self.clock(ctx),
                 };
                 self.step(ctx, input);
             }

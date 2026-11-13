@@ -97,6 +97,7 @@ fn trade_json(t: &Trade) -> Value {
         "size": t.size,
         "taker_fee": t.taker_fee,
         "maker_fee": t.maker_fee,
+        "time": t.time,
     })
 }
 

@@ -36,7 +36,7 @@ async fn junk_proposals_cost_no_signature_checks_and_faulty_gossip_mutes_its_pee
         set: net.set().clone(),
         keys: keys.clone(),
         identity: Identity::sign(net.signer(3), net.context(), &keys.public),
-        limits: FrameLimits::new(*net.genesis().limits()),
+        limits: FrameLimits::new(net.wire()),
     };
     let mut config = Config::new(net.id(3), cluster.addrs[&net.id(3)]);
     config.peers = cluster.addrs.clone();

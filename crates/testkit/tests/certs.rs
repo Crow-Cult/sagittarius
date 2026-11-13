@@ -140,6 +140,7 @@ fn signatures_over_another_epoch_do_not_certify_this_one() {
         block_id: block,
         commitment: COMMITMENT_LTHASH,
         state_root: Digest::new([7; 32]),
+        next_set_hash: None,
     };
     let state = |epoch| StateStatement {
         context: *net.context(),

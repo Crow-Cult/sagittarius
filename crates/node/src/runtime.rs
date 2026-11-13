@@ -36,11 +36,11 @@ use sagittarius_safety::{SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_storage::journal::COMPACT_AT;
 use sagittarius_storage::{BlockDb, DataDir, DbError, DirError, Journal, JournalError};
 use sagittarius_types::{
-    BlockId, BlockStore, COMMITMENT_LTHASH, CommitId, ConsensusMsg, DecodeLimits, Digest, Encode,
-    EpochNumber, ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height, InlinePayload,
-    ParentRef, Payload, RequestId, Round, SafetyJournal, StateCertificate, StateClaim, StateVote,
-    SyncKind, SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId, account_id,
-    decode_exact, is_certified_height,
+    BlockId, BlockStore, COMMITMENT_LTHASH, CommitId, ConsensusMsg, Digest, Encode, EpochNumber,
+    ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height, InlinePayload, Millis, ParentRef,
+    Payload, RequestId, Round, SafetyJournal, StateCertificate, StateClaim, StateVote, SyncKind,
+    SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId, account_id,
+    decode_exact_with, is_certified_height,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -363,7 +363,8 @@ fn took_effect(receipt: &[u8]) -> bool {
 /// nothing about the transaction its ID names.
 #[derive(Default)]
 struct CommitIndex {
-    txs: BTreeMap<TxId, (u64, Vec<u8>)>,
+    /// Height, block time (from version 2) and receipt.
+    txs: BTreeMap<TxId, (u64, Option<u64>, Vec<u8>)>,
     order: VecDeque<TxId>,
     /// D-133: recent fills, from exchange receipts.
     trades: sagittarius_orderbook::TradeLog,
@@ -384,6 +385,7 @@ impl CommitIndex {
             genesis.application(),
             sagittarius_config::Application::Exchange(_)
         );
+        let time = block.timestamp().map(Millis::get);
         for (index, (entry, receipt)) in block
             .payload()
             .transactions()
@@ -391,7 +393,9 @@ impl CommitIndex {
             .zip(&result.receipts)
             .enumerate()
         {
-            let Ok(tx) = Transaction::decode_entry(entry, genesis.limits()) else {
+            let Some(Ok(tx)) = Transaction::entry_body(entry, genesis.context())
+                .map(|bytes| Transaction::decode_entry(bytes, genesis.limits()))
+            else {
                 continue;
             };
             if receipt.first() == Some(&RECEIPT_BAD_SIGNATURE) {
@@ -407,6 +411,7 @@ impl CommitIndex {
             {
                 self.trades.record(
                     block.height().get(),
+                    time,
                     u32::try_from(index).unwrap_or(u32::MAX),
                     sender,
                     &body.actions,
@@ -416,11 +421,12 @@ impl CommitIndex {
             ids.push(id);
             match self.txs.get_mut(&id) {
                 None => {
-                    self.txs.insert(id, (block.height().get(), receipt.clone()));
+                    self.txs
+                        .insert(id, (block.height().get(), time, receipt.clone()));
                     self.order.push_back(id);
                 }
-                Some(kept) if took_effect(receipt) && !took_effect(&kept.1) => {
-                    *kept = (block.height().get(), receipt.clone());
+                Some(kept) if took_effect(receipt) && !took_effect(&kept.2) => {
+                    *kept = (block.height().get(), time, receipt.clone());
                 }
                 Some(_) => {}
             }
@@ -592,7 +598,7 @@ async fn start_transport(
         set: genesis.validator_set().clone(),
         keys: spec.noise.clone(),
         identity: Identity::sign(&*spec.signer, genesis.context(), &spec.noise.public),
-        limits: FrameLimits::new(*genesis.limits()),
+        limits: FrameLimits::new(genesis.wire()),
     };
     let mut net = NetConfig::new(me, spec.listen);
     net.peers.clone_from(&spec.peers);
@@ -990,9 +996,10 @@ impl Runtime<'_> {
                 let _ = reply.send(self.store.state_cert(Height::new(height)).ok().flatten());
             }
             ApiRequest::Lookup { id, reply } => {
-                let answer = if let Some((height, receipt)) = self.committed.txs.get(&id) {
+                let answer = if let Some((height, time, receipt)) = self.committed.txs.get(&id) {
                     Lookup::Committed {
                         height: *height,
+                        time: *time,
                         receipt: receipt.clone(),
                     }
                 } else {
@@ -1082,7 +1089,11 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
-        self.pending.push_back(Input::Message { from, msg });
+        self.pending.push_back(Input::Message {
+            from,
+            msg,
+            now: wall_clock(),
+        });
         Ok(())
     }
 
@@ -1101,6 +1112,9 @@ impl Runtime<'_> {
             block_id: block.id(),
             commitment: COMMITMENT_LTHASH,
             state_root: result.state_root,
+            // D-152: until set changes execute (E6.3) the next epoch's set is
+            // this one.
+            next_set_hash: self.genesis.unchanged_next_set_hash(block.height()),
         };
         let vote = StateVote::sign(
             self.signer,
@@ -1162,7 +1176,7 @@ impl Runtime<'_> {
             return;
         };
         let certs = self.genesis.cert_verifier(&Ed25519Verifier);
-        let cert = decode_exact::<StateCertificate>(&bytes, DecodeLimits::new(0, 0))
+        let cert = decode_exact_with::<StateCertificate>(&bytes, &self.genesis.wire())
             .ok()
             .and_then(|c| certs.verify_state_cert(&c).ok());
         if let Some(cert) = cert.filter(|c| c.claim().height == height) {
@@ -1321,7 +1335,8 @@ impl Runtime<'_> {
                 let payload = Payload::new(txs)
                     .validate(self.genesis.limits())
                     .unwrap_or_else(|_| self.empty.clone());
-                self.pending.push_back(Input::BatchReady(request, payload));
+                self.pending
+                    .push_back(Input::BatchReady(request, payload, wall_clock()));
             }
             Effect::ArmTimer { timer, duration_ms } => {
                 self.timers
@@ -1371,6 +1386,16 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+}
+
+/// The local wall clock in milliseconds since the Unix epoch (D-156): the only
+/// clock reading the reducer sees, for block timestamps (D-138). A clock set
+/// before 1970 reads as zero.
+fn wall_clock() -> Millis {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Millis::new(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -1423,7 +1448,7 @@ mod tests {
         // change nothing.
         index.add(&blocks[1], &result(1, Receipt::Applied), net.genesis());
         index.add(&blocks[2], &result(2, stale), net.genesis());
-        assert_eq!(index.txs[&id], (2, Receipt::Applied.to_bytes()));
+        assert_eq!(index.txs[&id], (2, None, Receipt::Applied.to_bytes()));
         assert_eq!(index.order.len(), 1);
 
         // Without a copy that took effect, the first correctly signed one
@@ -1436,11 +1461,39 @@ mod tests {
         index.add(&blocks[0], &result(0, Receipt::BadSignature), net.genesis());
         index.add(&blocks[1], &result(1, gapped), net.genesis());
         index.add(&blocks[2], &result(2, stale), net.genesis());
-        assert_eq!(index.txs[&id], (2, gapped.to_bytes()));
+        assert_eq!(index.txs[&id], (2, None, gapped.to_bytes()));
         index.add(&blocks[3], &result(3, Receipt::Malformed), net.genesis());
-        assert_eq!(index.txs[&id], (4, Receipt::Malformed.to_bytes()));
+        assert_eq!(index.txs[&id], (4, None, Receipt::Malformed.to_bytes()));
         index.add(&blocks[3], &result(3, Receipt::Applied), net.genesis());
-        assert_eq!(index.txs[&id], (4, Receipt::Malformed.to_bytes()), "final");
+        assert_eq!(
+            index.txs[&id],
+            (4, None, Receipt::Malformed.to_bytes()),
+            "final"
+        );
         assert_eq!(index.order.len(), 1);
+    }
+
+    /// D-138: on a version 2 chain the index keeps each block's time.
+    #[test]
+    fn the_index_keeps_the_block_time_from_version_2() {
+        let net = TestNetwork::v2(&[1, 1, 1, 1]);
+        let tx = Transaction::sign(&signer(100), net.context(), 0, b"x".to_vec());
+        let id = tx.id(&Blake3Hasher, net.context());
+        let entry = Transaction::to_entry(&tx.to_canonical_bytes(), net.context());
+        let blocks = net.chain_of([vec![entry]]);
+        let time = blocks[0]
+            .timestamp()
+            .expect("version 2 blocks are stamped")
+            .get();
+        let result = ExecutionResult {
+            block_id: blocks[0].id(),
+            height: blocks[0].height(),
+            state_root: Digest::new([0; 32]),
+            receipts: vec![Receipt::Applied.to_bytes()],
+        };
+        let mut index = CommitIndex::default();
+        let (_, ids) = index.add(&blocks[0], &result, net.genesis());
+        assert_eq!(ids, vec![id]);
+        assert_eq!(index.txs[&id], (1, Some(time), Receipt::Applied.to_bytes()));
     }
 }

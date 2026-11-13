@@ -2,9 +2,10 @@ use sagittarius_config::{Application, GenesisConfig, ValidatedGenesis};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
 use sagittarius_types::{
     Block, BlockHeader, BlockId, BlockValidator, CertVerifier, CertificateProof, CommitProof,
-    EpochNumber, ParentCertificate, ParentRef, Payload, Proposal, ProtocolContext, ProtocolLimits,
-    QuorumCertificate, Round, SignerBitmap, Statement, Timeout, TimeoutCertificate,
-    TimeoutStatement, Timing, ValidatedBlock, ValidatorId, ValidatorSet, Vote, VoteStatement,
+    EpochNumber, Millis, PROTOCOL_V2, ParentCertificate, ParentRef, Payload, Proposal,
+    ProtocolContext, ProtocolLimits, QuorumCertificate, Round, SignerBitmap, Statement, Timeout,
+    TimeoutCertificate, TimeoutStatement, Timing, ValidatedBlock, ValidatorId, ValidatorSet, Vote,
+    VoteStatement, Wire,
 };
 
 /// The signing key with seed `[seed; 32]`.
@@ -53,6 +54,38 @@ impl TestNetwork {
         limits: ProtocolLimits,
         application: Application,
     ) -> Self {
+        Self::with_version(powers, timing, limits, application, None)
+    }
+
+    /// A protocol version 2 key-value network (D-154) with epoch length
+    /// 1,000 (D-150): block timestamps and tagged payload entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting genesis is invalid.
+    pub fn v2(powers: &[u64]) -> Self {
+        Self::with_version(
+            powers,
+            Timing::DEFAULT,
+            ProtocolLimits::DEFAULT,
+            Application::KeyValue,
+            Some(PROTOCOL_V2),
+        )
+    }
+
+    /// Like [`TestNetwork::with_application`] at `version` (the builder's
+    /// default if `None`); version 2 gets epoch length 1,000.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting genesis is invalid.
+    pub fn with_version(
+        powers: &[u64],
+        timing: Timing,
+        limits: ProtocolLimits,
+        application: Application,
+        version: Option<u16>,
+    ) -> Self {
         let seeds: Vec<u8> = (1..=powers.len())
             .map(|i| u8::try_from(i).expect("at most 255 test validators"))
             .collect();
@@ -67,6 +100,10 @@ impl TestNetwork {
         let config = match application {
             Application::KeyValue => config,
             Application::Exchange(exchange) => config.exchange(exchange),
+        };
+        let config = match version {
+            Some(version) => config.protocol_version(version).epoch_length(1_000),
+            None => config,
         }
         .build();
         let genesis = config.validate().expect("test genesis is valid");
@@ -96,6 +133,11 @@ impl TestNetwork {
 
     pub fn context(&self) -> &ProtocolContext {
         self.genesis.context()
+    }
+
+    /// The decoding parameters of this network's chain.
+    pub fn wire(&self) -> Wire {
+        self.genesis.wire()
     }
 
     pub fn set(&self) -> &ValidatorSet {
@@ -257,12 +299,31 @@ impl TestNetwork {
         round: Round,
         payload: Payload,
     ) -> Block {
+        let timestamp = Millis::new(parent.timestamp.get() + 1);
+        self.block_at(parent, justify, round, payload, timestamp)
+    }
+
+    /// [`TestNetwork::block`] with the proposer's `timestamp` (D-138), which
+    /// the header carries from version 2 only.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `parent` is at the maximum height.
+    pub fn block_at(
+        &self,
+        parent: &ParentRef,
+        justify: ParentCertificate,
+        round: Round,
+        payload: Payload,
+        timestamp: Millis,
+    ) -> Block {
         Block {
             header: BlockHeader {
                 parent_id: parent.id,
                 height: parent.height.checked_next().expect("height below maximum"),
                 round,
                 epoch: EpochNumber::ZERO,
+                timestamp: self.context().is_v2().then_some(timestamp),
                 proposer: self.id(self.leader_index(round)),
                 payload_hash: payload.hash(&Blake3Hasher),
                 justify,

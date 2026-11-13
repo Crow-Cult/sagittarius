@@ -22,7 +22,7 @@ use crate::cert::{CertError, CertVerifier, CertificateProof, QuorumCertificate};
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::domain::Domain;
-use crate::params::{DecodeWith, ProtocolLimits, bounded_len};
+use crate::params::{DecodeWith, Wire, bounded_len};
 use crate::primitives::{
     BlockId, Digest, EpochNumber, Height, RequestId, SignatureBytes, ValidatorId,
 };
@@ -41,13 +41,25 @@ pub const fn is_certified_height(height: Height) -> bool {
     height.get() > 0 && height.get().is_multiple_of(CERTIFY_EVERY)
 }
 
-/// What a state vote and a state certificate sign.
+/// What a state vote and a state certificate sign: `height ‖ block_id ‖
+/// commitment ‖ state_root`, then at an epoch's boundary height (version 2)
+/// `‖ next_set_hash`, the hash of the set that runs the next epoch (D-152).
+/// Whether the hash is there follows from the height (D-159), so each claim
+/// has one encoding; [`Self::fits`] checks a locally built claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StateClaim {
     pub height: Height,
     pub block_id: BlockId,
     pub commitment: u8,
     pub state_root: Digest,
+    pub next_set_hash: Option<Digest>,
+}
+
+impl StateClaim {
+    /// Whether the next set's hash is present exactly at a boundary height.
+    pub fn fits(&self, wire: &Wire) -> bool {
+        self.next_set_hash.is_some() == wire.is_boundary(self.height)
+    }
 }
 
 impl Encode for StateClaim {
@@ -56,16 +68,25 @@ impl Encode for StateClaim {
         self.block_id.encode(out);
         self.commitment.encode(out);
         self.state_root.encode(out);
+        if let Some(hash) = &self.next_set_hash {
+            hash.encode(out);
+        }
     }
 }
 
-impl Decode for StateClaim {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl DecodeWith for StateClaim {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
+        let height = Height::decode(reader)?;
         Ok(Self {
-            height: Height::decode(reader)?,
+            height,
             block_id: BlockId::decode(reader)?,
             commitment: u8::decode(reader)?,
             state_root: Digest::decode(reader)?,
+            next_set_hash: if wire.is_boundary(height) {
+                Some(Digest::decode(reader)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -131,11 +152,11 @@ impl Encode for StateVote {
     }
 }
 
-impl Decode for StateVote {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl DecodeWith for StateVote {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         Ok(Self {
             epoch: EpochNumber::decode(reader)?,
-            claim: StateClaim::decode(reader)?,
+            claim: StateClaim::decode_with(reader, wire)?,
             voter: ValidatorId::decode(reader)?,
             signature: SignatureBytes::decode(reader)?,
         })
@@ -160,10 +181,10 @@ impl Encode for StateCertificate {
     }
 }
 
-impl Decode for StateCertificate {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl DecodeWith for StateCertificate {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         let epoch = EpochNumber::decode(reader)?;
-        let claim = StateClaim::decode(reader)?;
+        let claim = StateClaim::decode_with(reader, wire)?;
         let signers = SignerBitmap::decode(reader)?;
         let proof = CertificateProof::decode(reader, signers)?;
         Ok(Self {
@@ -374,12 +395,13 @@ impl Encode for SnapshotResponse {
 }
 
 impl DecodeWith for SnapshotResponse {
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
+        let limits = wire.limits();
         let request_id = RequestId::decode(reader)?;
         let offer = match u8::decode(reader)? {
             0 => None,
             1 => {
-                let certificate = StateCertificate::decode(reader)?;
+                let certificate = StateCertificate::decode_with(reader, wire)?;
                 let len = u32::decode(reader)?;
                 if u64::from(len) > MAX_SNAPSHOT_BYTES {
                     return Err(DecodeError::LengthLimit {
@@ -393,7 +415,7 @@ impl DecodeWith for SnapshotResponse {
                 let count = bounded_len(reader, limits.max_sync_blocks)?;
                 let mut blocks = Vec::with_capacity(count);
                 for _ in 0..count {
-                    blocks.push(Block::decode_with(reader, limits)?);
+                    blocks.push(Block::decode_with(reader, wire)?);
                 }
                 let tip_qc = QuorumCertificate::decode(reader)?;
                 Some(Box::new(SnapshotOffer {
@@ -430,6 +452,7 @@ mod tests {
             block_id: BlockId::new(Digest::new([7; 32])),
             commitment: COMMITMENT_LTHASH,
             state_root: Digest::new([root; 32]),
+            next_set_hash: None,
         }
     }
 
@@ -458,7 +481,7 @@ mod tests {
                 let bytes = vote.to_canonical_bytes();
                 assert_eq!(bytes.len(), 8 + 73 + 32 + 64);
                 assert_eq!(
-                    decode_exact::<StateVote>(&bytes, DecodeLimits::new(0, 0)),
+                    decode_exact_with::<StateVote>(&bytes, &Wire::DEFAULT),
                     Ok(vote)
                 );
                 v.verify_state_vote(&vote).unwrap()
@@ -467,7 +490,7 @@ mod tests {
         let cert = v.assemble_state_cert(&votes).unwrap();
         assert_eq!(v.verify_state_cert(cert.cert()).unwrap(), cert);
         let bytes = cert.cert().to_canonical_bytes();
-        let back: StateCertificate = decode_exact(&bytes, DecodeLimits::new(0, 0)).unwrap();
+        let back: StateCertificate = decode_exact_with(&bytes, &Wire::DEFAULT).unwrap();
         assert_eq!(&back, cert.cert());
         assert!(matches!(
             v.assemble_state_cert(&votes[..2]),
@@ -562,7 +585,7 @@ mod tests {
 
     #[test]
     fn snapshot_messages_round_trip() {
-        let limits = ProtocolLimits::DEFAULT;
+        let limits = Wire::DEFAULT;
         let request = SnapshotRequest {
             request_id: RequestId::new(3),
             above: Height::new(1_000),

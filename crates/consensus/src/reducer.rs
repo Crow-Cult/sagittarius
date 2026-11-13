@@ -3,7 +3,8 @@
 //! It wires the logical pacemaker, the safety rules, and the block tree to
 //! the transition table in `docs/protocol.md`. Every input is processed to
 //! completion and returns its effects in the order the runtime must carry them
-//! out. The reducer reads no clock, performs no I/O, and draws no randomness;
+//! out. The reducer reads no clock (clock readings arrive with the inputs that
+//! need them, D-156), performs no I/O, and draws no randomness;
 //! signature verification is deterministic and happens here, signing never
 //! does (it is the `SignAuthorized` effect).
 
@@ -16,11 +17,11 @@ use sagittarius_safety::{
 };
 use sagittarius_types::{
     Block, BlockHeader, BlockId, BlockValidator, CommitId, CommitProof, ConsensusMsg, Encode,
-    ExecutionResult, FetchId, Hasher, Height, InlinePayload, IntentId, JournalSequence, NewView,
-    ParentCertificate, ParentRef, Proposal, QuorumCertificate, RequestId, Round, SignatureBytes,
-    SyncKind, SyncRequest, SyncResponse, Timeout, TimeoutMsg, TimerId, Timing, TimingError,
-    ValidatedBlock, ValidatedProposal, ValidatorId, VerifiedParent, VerifiedQc, VerifiedTc,
-    VerifiedVote, Verifier,
+    ExecutionResult, FetchId, Hasher, Height, InlinePayload, IntentId, JournalSequence,
+    MAX_CLOCK_AHEAD, Millis, NewView, ParentCertificate, ParentRef, Proposal, QuorumCertificate,
+    RequestId, Round, SignatureBytes, SyncKind, SyncRequest, SyncResponse, Timeout, TimeoutMsg,
+    TimerId, Timing, TimingError, ValidatedBlock, ValidatedProposal, ValidatorId, VerifiedParent,
+    VerifiedQc, VerifiedTc, VerifiedVote, Verifier,
 };
 
 use crate::reputation::{Activity, ChainMeta, Reputation, on_track_leader};
@@ -40,13 +41,17 @@ pub enum Input {
     Start,
     /// A decoded message from `from`. Every signature and certificate in it is
     /// verified here; sender authentication is the transport's job (M4).
+    /// `now` is the runtime's clock when the message was taken in (D-156),
+    /// for the vote rule on block timestamps (D-138).
     Message {
         from: ValidatorId,
         msg: ConsensusMsg,
+        now: Millis,
     },
     TimerExpired(TimerId),
-    /// The payload asked for by `RequestBatch`.
-    BatchReady(RequestId, InlinePayload),
+    /// The payload asked for by `RequestBatch`, and the runtime's clock when
+    /// it was ready: the proposal's timestamp from version 2 (D-138).
+    BatchReady(RequestId, InlinePayload, Millis),
     SafetyPersisted(IntentId, JournalSequence),
     /// The journal append failed: signing stops until restart.
     SafetyPersistFailed(IntentId),
@@ -240,6 +245,12 @@ pub struct ConsensusState {
     /// was below its lock. After GST an honest leader's proposal must never
     /// be among them: that is what the leader wait (and D-69) guarantee.
     lock_refusals: Vec<Round>,
+    /// The latest clock reading from the runtime (D-156), never decreasing.
+    clock: Millis,
+    /// Rounds of valid proposals this node did not vote for because their
+    /// timestamp was more than `MAX_CLOCK_AHEAD` ahead of its clock (D-138),
+    /// newest last.
+    clock_refusals: Vec<Round>,
 }
 
 impl ConsensusState {
@@ -290,6 +301,8 @@ impl ConsensusState {
             halt,
             started: false,
             lock_refusals: Vec::new(),
+            clock: Millis::ZERO,
+            clock_refusals: Vec::new(),
             relays: BTreeMap::new(),
             heard: BTreeMap::new(),
             collected: Vec::new(),
@@ -353,6 +366,20 @@ impl ConsensusState {
         &self.lock_refusals
     }
 
+    /// Rounds of proposals refused for a timestamp too far ahead (D-138).
+    pub fn clock_refusals(&self) -> &[Round] {
+        &self.clock_refusals
+    }
+
+    /// The latest clock reading the runtime handed in.
+    pub fn clock(&self) -> Millis {
+        self.clock
+    }
+
+    fn observe_clock(&mut self, now: Millis) {
+        self.clock = self.clock.max(now);
+    }
+
     /// Buffered votes, for resource checks.
     pub fn buffered_votes(&self) -> usize {
         self.votes.len()
@@ -382,7 +409,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let mut out = Vec::new();
         match input {
             Input::Start => self.start(st, &mut out),
-            Input::Message { from, msg } => self.on_message(st, from, msg, &mut out),
+            Input::Message { from, msg, now } => {
+                st.observe_clock(now);
+                self.on_message(st, from, msg, &mut out);
+            }
             Input::TimerExpired(timer) if timer.get() & RELAY_TIMER != 0 => {
                 Self::relay_qc(st, Round::new(timer.get() & !RELAY_TIMER), &mut out);
             }
@@ -399,7 +429,10 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 let actions = st.pacemaker.on_timer(timer);
                 self.pacemaker_actions(st, actions, &mut out);
             }
-            Input::BatchReady(request, payload) => self.on_batch(st, request, payload, &mut out),
+            Input::BatchReady(request, payload, now) => {
+                st.observe_clock(now);
+                self.on_batch(st, request, payload, &mut out);
+            }
             Input::SafetyPersisted(intent, sequence) => {
                 Self::on_persisted(st, intent, sequence, &mut out);
             }
@@ -929,6 +962,17 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         }
         let block = proposal.block();
         st.proposal_seen = st.proposal_seen.max(block.round());
+        // D-138: no vote for a block whose time is too far ahead of this
+        // node's clock. It stays in the tree: a quorum may still certify it.
+        if let Some(timestamp) = block.timestamp()
+            && timestamp.get() > st.clock.get().saturating_add(MAX_CLOCK_AHEAD.get())
+        {
+            if st.clock_refusals.len() == LOCK_REFUSALS_KEPT {
+                st.clock_refusals.remove(0);
+            }
+            st.clock_refusals.push(block.round());
+            return;
+        }
         match st.safety.authorize_vote(block, st.pacemaker.current_view()) {
             Ok(intent) => persist(st, &intent, Purpose::Vote, out),
             Err(Refusal::ConflictingCertificates(evidence)) => self.halt(st, *evidence, out),
@@ -1227,12 +1271,18 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             return;
         };
         let certs = self.validator.certs();
+        // D-138: the proposer's clock, kept above the parent's timestamp.
+        let timestamp = certs.context().is_v2().then(|| {
+            st.clock
+                .max(Millis::new(parent.timestamp.get().saturating_add(1)))
+        });
         let block = Block {
             header: BlockHeader {
                 parent_id: parent.id,
                 height,
                 round: view,
                 epoch: certs.set().epoch(),
+                timestamp,
                 proposer: st.self_id,
                 payload_hash: payload.payload().hash(self.validator.hasher()),
                 justify,

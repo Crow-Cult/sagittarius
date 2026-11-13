@@ -9,7 +9,7 @@ protocol contract for the consensus reducer.
 
 - Malkhi and Nayak, *Extended Abstract: HotStuff-2: Optimal Two-Phase Responsive
   BFT*, Cryptology ePrint Archive 2023/397. The local copy is
-  [`2023-397.pdf`](2023-397.pdf) (7 pages). The ePrint page labels it an extended
+  [`articles/hotstuff-2.pdf`](articles/hotstuff-2.pdf) (7 pages). The ePrint page labels it an extended
   abstract; no longer version with a pipelined specification has been published.
 - Espresso Systems, *The Espresso Sequencing Network*, ePrint 2024/1189, §5.2.
   Describes HotShot, a pipelined protocol based on HotStuff-2. Used to cross-check
@@ -308,7 +308,7 @@ All values use the canonical codec (decision D-11). `‖` is concatenation.
 ```text
 ProtocolContext   = chain_id [32] ‖ protocol_version u16
 chain_id          = BLAKE3(ProtocolConfig domain, canonical genesis config)
-protocol_version  = 0
+protocol_version  = 0, 1 or 2, fixed by genesis (D-123, D-154)
 
 VoteStatement     = context ‖ epoch u64 ‖ view u64 ‖ block_id [32]
 TimeoutStatement  = context ‖ epoch u64 ‖ view u64
@@ -367,9 +367,10 @@ GenesisConfig = protocol_version u16
               ‖ delta_ms u64 ‖ base_ms u64 ‖ cap_ms u64
               ‖ max_tx_bytes u32 ‖ max_block_txs u32 ‖ max_payload_bytes u32
               ‖ max_sync_blocks u32
-              ‖ application                         (protocol version 1 only, D-123:
+              ‖ application                         (from protocol version 1, D-123:
                                                      0x00 key-value | 0x01 ‖ ExchangeGenesis,
                                                      see orderbook.md)
+              ‖ epoch_length u64                    (from protocol version 2, D-150, D-154)
 chain_id      = BLAKE3(ProtocolConfig domain, GenesisConfig)
 
 GenesisHeader = BlockHeader with parent_id = 0^32, height 0, round 0, epoch 0,
@@ -380,7 +381,8 @@ genesis_id    = block_id(GenesisHeader)
 
 The genesis validator set is epoch 0; entries are in ascending ID order and every
 key must pass registration (no weak keys). Genesis validation requires
-`protocol_version = 0`, `delta_ms > 0`, `base_ms >= 4 · delta_ms`,
+`protocol_version` at most 2 (an exchange needs at least 1; an epoch length exactly
+from 2, a positive multiple of 1,000), `delta_ms > 0`, `base_ms >= 4 · delta_ms`,
 `cap_ms >= base_ms`, every limit positive, `max_tx_bytes <= max_payload_bytes`,
 and every limit at or below its protocol maximum: 64 MiB payload, 1,048,576
 transactions per block, 1,024 blocks per sync response. Defaults (decision D-31):
@@ -391,6 +393,48 @@ M4 tooling concern and must convert to exactly these bytes.
 
 `ParentCertificate` tag `0x00` is valid only in a header whose `parent_id` is
 `genesis_id`. It never verifies as a certificate for any other block.
+
+### Protocol version 2 (D-154 to D-160)
+
+Version 2 is the first step of M6. A chain's version is fixed by its genesis; every
+decoder takes the genesis version, limits and (from version 2) epoch length, so each
+version has one encoding and version 0 and 1 bytes are unchanged (D-154). Version 2
+is opt-in until E6.5 (D-158).
+
+```text
+GenesisConfig v2 = GenesisConfig v1 ‖ epoch_length u64     (D-150: a positive multiple of 1,000)
+BlockHeader v2   = parent_id [32] ‖ height u64 ‖ round u64 ‖ epoch u64 ‖ timestamp u64
+                   ‖ proposer [32] ‖ payload_hash [32] ‖ justify ParentCertificate
+GenesisHeader v2 = as before, timestamp 0
+Payload v2       = as before; each entry is kind u8 ‖ body:
+                   0x00 ‖ Transaction                     (D-157)
+                   0x01 ‖ SetChange                        (D-149, executed from E6.3)
+SetChange        = next_epoch u64 ‖ validators Vec<ValidatorEntry> ‖ signers SignerBitmap
+                   ‖ signatures Vec<[64]>                 (count = popcount(signers), D-160)
+SetChangeStatement = context ‖ epoch u64 ‖ next_epoch u64 ‖ set_hash [32]
+set_hash         = BLAKE3(ValidatorSet domain, next_epoch u64 ‖ validators)
+EpochRecord      = epoch u64 ‖ first_height u64 ‖ validators Vec<ValidatorEntry>
+                   ‖ closing Option<block_id>             (set hash derived, D-160)
+StateClaim v2    = StateClaim ‖ next_set_hash [32]         (at heights k · epoch_length, k > 0, D-159)
+```
+
+`SetChangeStatement` is signed in the `set-change-signature` domain
+(`sagittarius 2026-11-13 v0 set-change-signature`).
+
+Timestamps (D-138, D-155) are milliseconds since the Unix epoch. A version 2 block
+is valid only with a timestamp above its parent's; a header without one (version 2)
+or with one (versions 0 and 1) is refused. A validator does not vote for a block whose
+timestamp is more than `MAX_CLOCK_AHEAD` = 500 ms ahead of its own clock; the block
+stays in its tree, so the other validators may still certify it. A proposer stamps the
+later of its clock and its parent's timestamp plus 1 ms. The runtime hands the reducer
+its clock reading with each message and each batch (D-156).
+
+A transaction's payload entry is `0x00 ‖ Transaction`, so a submitted transaction may
+be at most `max_tx_bytes − 1` bytes; mempools and gossip carry bare transactions and
+the block builder adds the kind. Until E6.3 every entry that is not a transaction gets
+the `Malformed` receipt (D-157). Fills in `/trades` and `/account/{id}/trades` and
+committed transactions in `/tx/{id}` carry their block's `time` (`null` before
+version 2).
 
 ### Toy transactions (decision D-17)
 
@@ -449,6 +493,7 @@ the sender and binds each session to the chain.
 
 ```text
 StateClaim       = height u64 ‖ block_id [32] ‖ commitment u8 ‖ state_root [32]
+                   ‖ next_set_hash [32]   (version 2, boundary heights only: D-152, D-159)
 StateStatement   = context ‖ epoch u64 ‖ StateClaim
 signature        = Ed25519(BLAKE3(StateSignature domain, StateStatement))
 StateVote        = epoch u64 ‖ StateClaim ‖ voter [32] ‖ signature [64]
@@ -545,6 +590,120 @@ finalized heights the node stores the snapshot in the block store (the newest tw
 are kept); on restart it takes the newest whose block is the finalized block at its
 height and whose root recomputes from its contents, and replays only later blocks.
 
+## Epochs and reconfiguration
+
+Status: specified 2026-11-13 (D-149 to D-153); the handoff is model-checked in
+`spec/tla/Epochs.tla`. Implementation follows in E6.2 to E6.5.
+
+The validator set changes only at epoch boundaries. A change is a payload entry
+signed by a quorum of the current set; it takes effect at the next boundary,
+after the outgoing set has finalized the boundary block; the incoming set then
+starts the next epoch at view 0 on top of that block (D-135).
+
+### Epochs
+
+- Genesis fixes `epoch_length` L, a multiple of the checkpoint interval (1,000)
+  and so of `CERTIFY_EVERY` (10). Default 10,000; tests use 1,000 (D-150).
+- Epoch e covers heights e·L + 1 to (e + 1)·L. Its boundary height is
+  H_e = (e + 1)·L. Epoch 0 starts on the genesis block.
+- Every boundary runs the handoff, whether or not the set changed: epoch e + 1
+  always starts at view 0 with the set S_{e+1}, which equals S_e when no change
+  was committed.
+- Each epoch has an epoch record: number, set, set hash (`validator_set_hash`), first height,
+  and, once it has ended, its closing block ID.
+
+### Set changes (D-149)
+
+A set change is a payload entry of kind `0x01` (protocol version 2 gives every
+payload entry a kind byte: `0x00` transaction, `0x01` set change; version 1
+chains keep untagged entries):
+
+```text
+SetChange          = next_epoch u64 ‖ ValidatorSet ‖ SignerBitmap ‖ Vec<Signature>
+SetChangeStatement = context ‖ epoch u64 ‖ next_epoch u64 ‖ set_hash [32]
+```
+
+- `ValidatorSet` is the full next set, encoded as in genesis: canonical keys
+  (D-142), positive powers, at most the D-15 maximum, no duplicate keys or IDs.
+  `set_hash` is `validator_set_hash` of that set, the hash the leader schedule uses (D-13).
+- The signatures are by validators of the current epoch e over
+  `SetChangeStatement` in the new domain `set-change-signature`, checked as one
+  batch (D-141). Valid when the signers hold quorum power of S_e
+  (`W − ⌊(W − 1)/3⌋`, `quorum_threshold`) and `next_epoch = e + 1`.
+- Anyone may submit one; it needs no sender, nonce or fee. There is no
+  governance or administrator key.
+- Execution (both applications): the first valid set change for e + 1
+  committed at a height of epoch e (at most H_e) becomes the pending set; any
+  later one for the same epoch is refused (`AlreadyPending`), as is one for any
+  other epoch (`WrongEpoch`), one whose set is invalid (`InvalidSet`), or one
+  without quorum (`NoQuorum`). Each gets a receipt like a transaction.
+- The pending set lives in a system section of the executed state, covered by
+  the state root and the snapshot in both applications, and is cleared when the
+  epoch it names begins.
+
+### The boundary (D-151)
+
+Model-checked in `spec/tla/Epochs.tla` (rules B1 to B3):
+
+- **B1 Suffix.** Blocks of epoch e above H_e are valid only with an empty
+  payload. They let the boundary block commit when the view after it fails.
+  C1 in epoch e finalizes only blocks at or below H_e: a commit whose tip lies
+  above H_e finalizes its ancestors up to H_e and nothing above.
+- **B2 Closing.** The closing block T_e is epoch e's finalized block at height
+  H_e. Its closing proof is a C1 commit of an epoch-e block X at height ≥ H_e
+  that descends from T_e: QC(X), the QC of X's child in the next view, and the
+  headers from T_e to X. The first block of epoch e + 1 has parent T_e, height
+  H_e + 1, and as justify the closing proof (a new `ParentCertificate` kind,
+  `EpochStart`), which ranks as view 0 for the vote rule, as genesis does.
+- **B3 Separation.** Every vote, timeout, proposal, state vote and certificate
+  names its epoch and verifies only under that epoch's set. Each epoch has its
+  own safety state (last voted view, lock) in the safety journal; the pacemaker,
+  leader reputation window and vote buffers start fresh at each epoch; the
+  leader schedule uses S_{e+1} and its set hash (D-13 already hashes the set).
+
+A validator of epoch e stops proposing, voting and sending timeouts in epoch e
+once it holds a closing proof; it keeps answering sync for epoch e. A validator
+of epoch e + 1 acts in it once it has executed T_e, which tells it S_{e+1} (the
+runtime hands the reducer an `EpochStart(e + 1, set)` input).
+
+### Proving an epoch change (D-152)
+
+H_e is a certified height. At boundary heights the state claim also names the
+next epoch's set hash:
+
+```text
+StateClaim = height ‖ block_id ‖ commitment ‖ state_root ‖ next_set_hash (boundary heights only)
+```
+
+The state certificate at H_e is signed by a quorum of S_e after executing T_e,
+so it proves both that T_e closed epoch e and which set runs epoch e + 1. The
+epoch-change proof is that certificate plus S_{e+1} itself; a node syncing by
+ranges or from a certified checkpoint chains these proofs from genesis, then
+verifies each epoch's blocks and certificates under that epoch's set.
+
+### Followers (D-153)
+
+A node whose key is not in the current set runs as a follower: it syncs,
+executes, keeps epoch records and serves reads, and never signs. It becomes a
+validator at the start of the first epoch whose set contains its key. A
+validator leaving the set becomes a follower and keeps serving sync. Followers
+are also the base for a read gateway (W1).
+
+### Fault assumption across epochs
+
+Each epoch's safety needs Byzantine power below a third of that epoch's set for
+as long as nodes sync through that epoch. Keys of a past set that are later
+compromised could sign a conflicting closing proof or boundary certificate for
+an epoch that already ended; a node refuses a second epoch-change proof for an
+epoch it already holds, and syncs from genesis or from a trusted certified
+checkpoint (weak subjectivity). Slashing and evidence for this are later work.
+
+### Required cases (verification review, 2026-11-10)
+
+- Cross-epoch replay: B3; tested in E6.4.
+- A live set change accepted only as the specified set-change entry, with a
+  quorum of the outgoing set: D-149; tested in E6.3.
+
 ## Safety model check
 
 The TLA+ model `spec/tla/HotStuff2.tla` encodes the five rules the safety
@@ -577,6 +736,11 @@ Results with TLC 2.19 (tla2tools v1.7.4), 5 workers, Apple silicon, 2026-10-31:
 | `equal` | 3 honest and 1 Byzantine, power 1 each; W = 4, quorum 3 | 1–6 | 68,630,251 | 19 | 46 min 52 s | Pass |
 | `weighted` | Honest 1, 2, 2; Byzantine 2; W = 7, quorum 5 | 1–5 | 26,956,095 | 16 | 13 min 8 s | Pass |
 | `heavy` | Honest 1, 2; Byzantine 1; W = 4, quorum 3 | 1–6 | 10,965,672 | 13 | 6 min 39 s | Pass |
+| `epochs` (`Epochs.tla`) | Epoch 0: 3 honest, 1 Byzantine; epoch 1: a new 3 honest, 1 Byzantine; power 1 each; boundary at height 2 | 1–4, then 1–2 | 593,235 | 19 | 12 min 45 s | Pass |
+
+The `epochs` row is from 2026-11-13 on the 2-core Linux container. `spec/tla/Epochs.tla`
+checks the epoch handoff (rules B1 to B3 of [epochs](#epochs-and-reconfiguration)) on the
+same vote rule, lock and C1, with two epochs whose sets have no validator in common.
 
 Re-run 2026-11-10 on a 2-core Linux container: `heavy` and `weighted` pass with the
 same distinct-state counts (15 min 50 s and 32 min), and every negative control below
@@ -599,6 +763,10 @@ violated:
 | `broken` | 2 honest and 2 Byzantine, so `3B >= W` | `Safety` |
 | `witness_commit` | Asserts no block above view 1 commits | `NoCommitAboveView2` |
 | `witness_fork` | Asserts certified blocks never conflict | `NoCertifiedFork` |
+| `epochs_nocommit` | Epoch 1 may start from any certified block at the boundary height (B2 broken) | `Safety`: epoch 1 commits on a certified boundary block while epoch 0 commits another one |
+| `epochs_notruncate` | Epoch 0 finalizes suffix blocks above the boundary (B1 broken) | `Safety` |
+| `witness_epoch_commit` | Asserts epoch 1 commits nothing | `NoEpochOneCommit` |
+| `witness_suffix` | Asserts epoch 0 certifies nothing above the boundary | `NoCertifiedSuffix` |
 
 `spec/tla/run.sh` downloads the pinned jar, verifies its checksum, and checks
 every configuration against its expected outcome. The model does not check

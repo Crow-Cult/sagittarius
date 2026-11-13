@@ -1,5 +1,6 @@
-//! Recomputes the golden vectors in `vectors/v0.txt`, which an independent
-//! Python implementation (`tools/vectors/gen.py`) generates from the spec.
+//! Recomputes the golden vectors in `vectors/v0.txt` and `vectors/v2.txt`,
+//! which an independent Python implementation (`tools/vectors/gen.py`)
+//! generates from the spec.
 
 use sagittarius_config::GenesisConfig;
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
@@ -9,7 +10,7 @@ use sagittarius_types::{
     COMMITMENT_LTHASH, ConsensusMsg, Domain, Encode, EpochNumber, Height, JournalSequence, NewView,
     ParentCertificate, Payload, ProposalStatement, ProtocolLimits, RequestId, Round,
     SnapshotRequest, SnapshotResponse, StateClaim, StateStatement, StateVote, SyncKind,
-    SyncRequest, SyncResponse, TimeoutMsg, Transaction, account_id, decode_exact_with,
+    SyncRequest, SyncResponse, TimeoutMsg, Transaction, Wire, account_id, decode_exact_with,
     genesis_header,
 };
 
@@ -38,7 +39,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     emit("validator_set_hash", genesis.set_hash().as_bytes());
     emit(
         "genesis_header",
-        &genesis_header(&Blake3Hasher).to_canonical_bytes(),
+        &genesis_header(&Blake3Hasher, context).to_canonical_bytes(),
     );
     emit("genesis_id", genesis.genesis_id().as_bytes());
 
@@ -190,7 +191,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     for (name, message) in messages {
         let bytes = message.to_canonical_bytes();
         assert_eq!(
-            decode_exact_with::<ConsensusMsg>(&bytes, &ProtocolLimits::DEFAULT),
+            decode_exact_with::<ConsensusMsg>(&bytes, &Wire::DEFAULT),
             Ok(message),
             "{name} round-trips"
         );
@@ -306,6 +307,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         block_id: block1_id,
         commitment: COMMITMENT_LTHASH,
         state_root: snapshot.state_root,
+        next_set_hash: None,
     };
     let statement = StateStatement {
         context: *context,
@@ -352,7 +354,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
     ] {
         let bytes = message.to_canonical_bytes();
         assert_eq!(
-            decode_exact_with::<ConsensusMsg>(&bytes, &ProtocolLimits::DEFAULT),
+            decode_exact_with::<ConsensusMsg>(&bytes, &Wire::DEFAULT),
             Ok(message),
             "{name} round-trips"
         );
@@ -439,7 +441,7 @@ fn every_golden_encoding_is_the_only_encoding_of_its_value() {
             .collect();
         let decode: Box<Reencode<'_>> = match name {
             n if n.starts_with("msg_") => Box::new(|b: &[u8]| {
-                decode_exact_with::<ConsensusMsg>(b, &limits)
+                decode_exact_with::<ConsensusMsg>(b, &Wire::new(0, limits))
                     .ok()
                     .map(|m| m.to_canonical_bytes())
             }),
@@ -470,4 +472,212 @@ fn every_golden_encoding_is_the_only_encoding_of_its_value() {
         decoded > 10_000,
         "the changes reach decodable inputs: {decoded}"
     );
+}
+
+const VECTORS_V2: &str = include_str!("vectors/v2.txt");
+
+/// Follows `gen.py`'s `build_v2` step for step (D-154 to D-160).
+#[allow(clippy::too_many_lines)]
+fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
+    use sagittarius_types::{
+        EpochRecord, Millis, SetChange, SetChangeStatement, SignerBitmap, Statement, ValidatorEntry,
+    };
+    let mut out: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    let mut emit = |name, value: &[u8]| out.push((name, value.to_vec()));
+
+    let net = TestNetwork::with_version(
+        &[1, 2, 3, 4],
+        sagittarius_types::Timing::DEFAULT,
+        ProtocolLimits::DEFAULT,
+        sagittarius_config::Application::KeyValue,
+        Some(2),
+    );
+    let genesis = net.genesis();
+    let context = net.context();
+    let wire = net.wire();
+    emit("genesis_config", &genesis.config().to_bytes());
+    emit("chain_id", genesis.chain_id().as_bytes());
+    emit("context", &context.to_canonical_bytes());
+    emit(
+        "genesis_header",
+        &genesis_header(&Blake3Hasher, context).to_canonical_bytes(),
+    );
+    emit("genesis_id", genesis.genesis_id().as_bytes());
+
+    let tx = Transaction::sign(&signer(9), context, 1, b"hello".to_vec());
+    let tx_bytes = tx.to_canonical_bytes();
+    let tx_entry = Transaction::to_entry(&tx_bytes, context);
+    emit("tx", &tx_bytes);
+    emit("tx_id", tx.id(&Blake3Hasher, context).as_bytes());
+    emit("tx_entry", &tx_entry);
+
+    let entries: Vec<ValidatorEntry> = net
+        .set()
+        .validators()
+        .iter()
+        .map(|v| ValidatorEntry {
+            id: v.id(),
+            public_key: *v.public_key(),
+            voting_power: v.voting_power(),
+        })
+        .collect();
+    let unsigned = SetChange {
+        next_epoch: EpochNumber::new(1),
+        validators: entries.clone(),
+        signers: SignerBitmap::from_indices([0, 1, 2], net.len()).unwrap(),
+        signatures: Vec::new(),
+    };
+    let statement: SetChangeStatement =
+        unsigned.statement(*context, EpochNumber::ZERO, &Blake3Hasher);
+    let change = SetChange {
+        signatures: (0..3).map(|i| statement.sign_with(net.signer(i))).collect(),
+        ..unsigned
+    };
+    let change_bytes = change.to_canonical_bytes();
+    let mut change_entry = vec![sagittarius_types::ENTRY_SET_CHANGE];
+    change_entry.extend_from_slice(&change_bytes);
+    emit("set_change_statement", &statement.to_canonical_bytes());
+    emit(
+        "set_change_digest",
+        digest(Domain::SetChangeSignature, &statement.to_canonical_bytes()).as_bytes(),
+    );
+    emit("set_change", &change_bytes);
+    emit("set_change_entry", &change_entry);
+
+    let payload = Payload::new(vec![tx_entry, change_entry]);
+    emit("payload", &payload.to_canonical_bytes());
+    emit("payload_hash", payload.hash(&Blake3Hasher).as_bytes());
+
+    let parent = net.genesis_parent();
+    let block1 = net.block_at(
+        &parent,
+        ParentCertificate::Genesis,
+        Round::new(1),
+        payload,
+        Millis::new(1_800_000_000_000),
+    );
+    let block1_id = net
+        .block_validator()
+        .validate_block(block1.clone(), &parent)
+        .expect("block 1 is valid")
+        .id();
+    emit("block1_header", &block1.header.to_canonical_bytes());
+    emit("block1_id", block1_id.as_bytes());
+    emit("block1", &block1.to_canonical_bytes());
+    let proposal = ConsensusMsg::Proposal(Box::new(net.proposal(block1, None)));
+    let bytes = proposal.to_canonical_bytes();
+    assert_eq!(
+        decode_exact_with::<ConsensusMsg>(&bytes, &wire),
+        Ok(proposal)
+    );
+    emit("msg_proposal", &bytes);
+
+    let closed = EpochRecord {
+        closing: Some(block1_id),
+        ..EpochRecord::open(EpochNumber::ZERO, 1_000, entries.clone())
+    };
+    emit("epoch0_record", &closed.to_canonical_bytes());
+    emit(
+        "epoch1_record",
+        &EpochRecord::open(EpochNumber::new(1), 1_000, entries).to_canonical_bytes(),
+    );
+
+    let next_set = genesis.unchanged_next_set_hash(Height::new(1_000));
+    assert_eq!(next_set, Some(statement.set_hash));
+    for (name_statement, name_vote, height, next_set_hash) in [
+        ("state_statement_990", "msg_state_vote_990", 990, None),
+        (
+            "state_statement_1000",
+            "msg_state_vote_1000",
+            1_000,
+            next_set,
+        ),
+    ] {
+        let claim = StateClaim {
+            height: Height::new(height),
+            block_id: block1_id,
+            commitment: COMMITMENT_LTHASH,
+            state_root: sagittarius_types::Digest::new([0x33; 32]),
+            next_set_hash,
+        };
+        assert!(claim.fits(&wire));
+        let statement = StateStatement {
+            context: *context,
+            epoch: EpochNumber::ZERO,
+            claim,
+        };
+        let vote = ConsensusMsg::StateVote(StateVote::sign(
+            net.signer(0),
+            *context,
+            EpochNumber::ZERO,
+            claim,
+            net.id(0),
+        ));
+        let bytes = vote.to_canonical_bytes();
+        assert_eq!(decode_exact_with::<ConsensusMsg>(&bytes, &wire), Ok(vote));
+        emit(name_statement, &statement.to_canonical_bytes());
+        emit(name_vote, &bytes);
+    }
+    out
+}
+
+#[test]
+fn rust_matches_independent_python_v2_vectors() {
+    let expected: Vec<(&str, &str)> = VECTORS_V2
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .map(|line| line.split_once(' ').expect("`name hex` line"))
+        .collect();
+    let actual = compute_v2();
+    let expected_names: Vec<&str> = expected.iter().map(|(name, _)| *name).collect();
+    let actual_names: Vec<&str> = actual.iter().map(|(name, _)| *name).collect();
+    assert_eq!(actual_names, expected_names, "vector names and order");
+    for ((name, want), (_, got)) in expected.iter().zip(&actual) {
+        assert_eq!(&hex(got), want, "vector {name}");
+    }
+}
+
+/// One encoding per value for the version 2 wire types: messages, the
+/// genesis, set changes and epoch records.
+#[test]
+fn every_v2_golden_encoding_is_the_only_encoding_of_its_value() {
+    use sagittarius_types::{EpochRecord, SetChange, decode_exact};
+    let wire = Wire::with_epochs(2, ProtocolLimits::DEFAULT, 1_000);
+    let limits = sagittarius_types::DecodeLimits::new(1 << 16, 1 << 16);
+    let mut checked = 0;
+    for line in VECTORS_V2
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let (name, value) = line.split_once(' ').expect("`name hex` line");
+        let bytes: Vec<u8> = (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+            .collect();
+        let decode: Box<Reencode<'_>> = match name {
+            n if n.starts_with("msg_") => Box::new(|b: &[u8]| {
+                decode_exact_with::<ConsensusMsg>(b, &wire)
+                    .ok()
+                    .map(|m| m.to_canonical_bytes())
+            }),
+            "genesis_config" => {
+                Box::new(|b: &[u8]| GenesisConfig::from_bytes(b).ok().map(|g| g.to_bytes()))
+            }
+            "set_change" => Box::new(|b: &[u8]| {
+                decode_exact::<SetChange>(b, limits)
+                    .ok()
+                    .map(|c| c.to_canonical_bytes())
+            }),
+            n if n.starts_with("epoch") => Box::new(|b: &[u8]| {
+                decode_exact::<EpochRecord>(b, limits)
+                    .ok()
+                    .map(|r| r.to_canonical_bytes())
+            }),
+            _ => continue,
+        };
+        assert_one_encoding(name, &bytes, decode);
+        checked += 1;
+    }
+    // A proposal, two state votes, genesis, a set change, two epoch records.
+    assert_eq!(checked, 7);
 }

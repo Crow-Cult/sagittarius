@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use sagittarius_config::ValidatedGenesis;
 use sagittarius_crypto::{Blake3Hasher, CachedVerifier};
 use sagittarius_network::Inbound;
-use sagittarius_types::{ConsensusMsg, ProtocolContext, ProtocolLimits, Transaction, ValidatorId};
+use sagittarius_types::{
+    ConsensusMsg, ProtocolContext, ProtocolLimits, Transaction, ValidatorId, Wire,
+};
 use tokio::sync::mpsc;
 
 /// How long a peer's gossip is ignored after it carried a transaction that
@@ -78,6 +80,7 @@ struct Shared {
 pub struct Preverify {
     context: ProtocolContext,
     limits: ProtocolLimits,
+    wire: Wire,
     verifier: CachedVerifier,
     /// The chain runs the exchange (D-123), so receipts are its (D-124).
     exchange: bool,
@@ -85,10 +88,16 @@ pub struct Preverify {
 }
 
 impl Preverify {
+    /// The chain's decoding parameters (D-154).
+    pub fn wire(&self) -> &Wire {
+        &self.wire
+    }
+
     pub fn new(genesis: &ValidatedGenesis, verifier: CachedVerifier) -> Self {
         Self {
             context: *genesis.context(),
             limits: *genesis.limits(),
+            wire: genesis.wire(),
             verifier,
             exchange: matches!(
                 genesis.application(),
@@ -195,7 +204,13 @@ pub fn stage(mut inbox: mpsc::Receiver<Inbound>, pre: Preverify) -> mpsc::Receiv
                 if !pre.gossip_open(&from) {
                     continue;
                 }
-                let entries = payload.transactions.clone();
+                // Gossip carries bare transactions; checked as the payload
+                // entries they would become (D-157).
+                let entries = payload
+                    .transactions
+                    .iter()
+                    .map(|tx| Transaction::to_entry(tx, &pre.context))
+                    .collect();
                 let (pre, out) = (pre.clone(), out.clone());
                 tokio::spawn(async move {
                     match pre.bad_off_loop(entries).await {

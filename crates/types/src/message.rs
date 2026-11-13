@@ -9,7 +9,7 @@ use crate::cert::{
 };
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
-use crate::params::{DecodeWith, ProtocolLimits, bounded_len};
+use crate::params::{DecodeWith, Wire, bounded_len};
 use crate::payload::Payload;
 use crate::primitives::{BlockId, Height, RequestId, Round, SignatureBytes, ValidatorId};
 use crate::scheme::{Hasher, Signer, Verifier};
@@ -64,9 +64,9 @@ impl Encode for Proposal {
 }
 
 impl DecodeWith for Proposal {
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         Ok(Self {
-            block: Block::decode_with(reader, limits)?,
+            block: Block::decode_with(reader, wire)?,
             entry_tc: Option::decode(reader)?,
             signature: SignatureBytes::decode(reader)?,
         })
@@ -434,7 +434,8 @@ impl Encode for SyncRequest {
 }
 
 impl DecodeWith for SyncRequest {
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
+        let limits = wire.limits();
         let request_id = RequestId::decode(reader)?;
         let kind = match u8::decode(reader)? {
             0 => SyncKind::Ancestors {
@@ -484,12 +485,13 @@ impl Encode for SyncResponse {
 }
 
 impl DecodeWith for SyncResponse {
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
+        let limits = wire.limits();
         let request_id = RequestId::decode(reader)?;
         let count = bounded_len(reader, limits.max_sync_blocks)?;
         let mut blocks = Vec::with_capacity(count);
         for _ in 0..count {
-            blocks.push(Block::decode_with(reader, limits)?);
+            blocks.push(Block::decode_with(reader, wire)?);
         }
         Ok(Self {
             request_id,
@@ -575,20 +577,20 @@ impl Encode for ConsensusMsg {
 }
 
 impl DecodeWith for ConsensusMsg {
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         Ok(match u8::decode(reader)? {
-            0 => Self::Proposal(Box::new(Proposal::decode_with(reader, limits)?)),
+            0 => Self::Proposal(Box::new(Proposal::decode_with(reader, wire)?)),
             1 => Self::Vote(Vote::decode(reader)?),
             2 => Self::Timeout(TimeoutMsg::decode(reader)?),
             3 => Self::TimeoutCertificate(TimeoutCertificate::decode(reader)?),
             4 => Self::NewView(NewView::decode(reader)?),
-            5 => Self::SyncRequest(SyncRequest::decode_with(reader, limits)?),
-            6 => Self::SyncResponse(SyncResponse::decode_with(reader, limits)?),
-            7 => Self::Transactions(Payload::decode_with(reader, limits)?),
-            8 => Self::StateVote(crate::state_cert::StateVote::decode(reader)?),
+            5 => Self::SyncRequest(SyncRequest::decode_with(reader, wire)?),
+            6 => Self::SyncResponse(SyncResponse::decode_with(reader, wire)?),
+            7 => Self::Transactions(Payload::decode_with(reader, wire)?),
+            8 => Self::StateVote(crate::state_cert::StateVote::decode_with(reader, wire)?),
             9 => Self::SnapshotRequest(crate::state_cert::SnapshotRequest::decode(reader)?),
             10 => Self::SnapshotResponse(crate::state_cert::SnapshotResponse::decode_with(
-                reader, limits,
+                reader, wire,
             )?),
             tag => {
                 return Err(DecodeError::InvalidTag {
@@ -607,7 +609,7 @@ mod tests {
     use crate::block::genesis_id;
     use crate::block::tests::{certify, child};
     use crate::cert::CertificateProof;
-    use crate::params::decode_exact_with;
+    use crate::params::{ProtocolLimits, decode_exact_with};
     use crate::payload::Payload;
     use crate::primitives::{Digest, EpochNumber};
     use crate::statement::TimeoutStatement;
@@ -635,7 +637,7 @@ mod tests {
             BlockValidator::new(
                 CertVerifier::new(context(1), &self.set, self.genesis.id, &FakeScheme),
                 &FakeHasher,
-                ProtocolLimits::DEFAULT,
+                Wire::DEFAULT,
             )
         }
 
@@ -898,10 +900,13 @@ mod tests {
 
     #[test]
     fn sync_limits_are_enforced_while_decoding() {
-        let limits = ProtocolLimits {
-            max_sync_blocks: 2,
-            ..ProtocolLimits::DEFAULT
-        };
+        let limits = Wire::new(
+            0,
+            ProtocolLimits {
+                max_sync_blocks: 2,
+                ..ProtocolLimits::DEFAULT
+            },
+        );
         let decode =
             |m: &SyncRequest| decode_exact_with::<SyncRequest>(&m.to_canonical_bytes(), &limits);
         assert_eq!(decode(&sync_request(2)), Ok(sync_request(2)));
@@ -984,18 +989,15 @@ mod tests {
             let bytes = message.to_canonical_bytes();
             assert_eq!(usize::from(bytes[0]), tag);
             assert_eq!(
-                decode_exact_with::<ConsensusMsg>(&bytes, &ProtocolLimits::DEFAULT),
+                decode_exact_with::<ConsensusMsg>(&bytes, &Wire::DEFAULT),
                 Ok(message)
             );
             for cut in [1, bytes.len() / 2, bytes.len() - 1] {
-                assert!(
-                    decode_exact_with::<ConsensusMsg>(&bytes[..cut], &ProtocolLimits::DEFAULT)
-                        .is_err()
-                );
+                assert!(decode_exact_with::<ConsensusMsg>(&bytes[..cut], &Wire::DEFAULT).is_err());
             }
         }
         assert_eq!(
-            decode_exact_with::<ConsensusMsg>(&[11], &ProtocolLimits::DEFAULT),
+            decode_exact_with::<ConsensusMsg>(&[11], &Wire::DEFAULT),
             Err(DecodeError::InvalidTag {
                 type_name: "ConsensusMsg",
                 tag: 11
@@ -1006,7 +1008,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn decoding_arbitrary_bytes_never_panics(bytes: Vec<u8>) {
-            let _ = decode_exact_with::<ConsensusMsg>(&bytes, &ProtocolLimits::DEFAULT);
+            let _ = decode_exact_with::<ConsensusMsg>(&bytes, &Wire::DEFAULT);
         }
     }
 }

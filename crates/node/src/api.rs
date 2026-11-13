@@ -3,7 +3,7 @@
 //! | Route | Request | Response |
 //! | --- | --- | --- |
 //! | `POST /tx` | `{"tx": "<hex of the canonical transaction>"}` | `200 {"id", "status": "admitted" \| "known"}`, or `400 {"error", "id"?}` |
-//! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "receipt"?}`, or `404 {"status": "unknown"}`; an exchange receipt also lists its `actions` (D-124) |
+//! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "time"?, "receipt"?}`, or `404 {"status": "unknown"}`; `time` is the block's timestamp in milliseconds, `null` before protocol version 2 (D-138); an exchange receipt also lists its `actions` (D-124) |
 //! | `GET /status` | | `200 {...}`: the node's [`Status`] |
 //! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
 //! | `GET /markets` | | `200 {"assets", "markets"}` (D-132) |
@@ -12,8 +12,8 @@
 //! | `GET /account/{id}` | | `200 {"account", "nonce", "open_orders", "balances"}` |
 //! | `GET /account/{id}/orders?after=H.T.A&limit=N` | | `200 {"orders", "next"}`: resting orders, oldest first |
 //! | `GET /account/{id}/trades?limit=N` | | `200 {"trades", ...}`: the account's newest fills (D-133) |
-//! | `GET /trades/{market}?after=CURSOR&limit=N` | | `200 {"trades", "next", "truncated"}`: fills after the cursor, or the newest (D-134) |
-//! | `GET /certificate/{height}` | | `200 {"height", "block_id", "commitment", "state_root", "signers", "bytes"}`: the state certificate (D-127), or `404` |
+//! | `GET /trades/{market}?after=CURSOR&limit=N` | | `200 {"trades", "next", "truncated"}`: fills after the cursor, or the newest (D-134); each fill carries its block's `time` (milliseconds, `null` before version 2) |
+//! | `GET /certificate/{height}` | | `200 {"height", "block_id", "commitment", "state_root", "next_set_hash", "signers", "bytes"}`: the state certificate (D-127), or `404`; `next_set_hash` is set at version 2 boundary heights (D-159), else `null` |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
@@ -69,8 +69,15 @@ pub enum Submitted {
 /// What the runtime knows about a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lookup {
-    Pending { in_flight: bool },
-    Committed { height: u64, receipt: Vec<u8> },
+    Pending {
+        in_flight: bool,
+    },
+    /// `time`: the block's timestamp in milliseconds, from version 2.
+    Committed {
+        height: u64,
+        time: Option<u64>,
+        receipt: Vec<u8>,
+    },
     Unknown,
 }
 
@@ -269,10 +276,15 @@ async fn lookup(State(api): State<Api>, Path(id): Path<String>) -> Response {
             "status": if in_flight { "in_flight" } else { "pending" },
         }))
         .into_response(),
-        Ok(Lookup::Committed { height, receipt }) => Json(json!({
+        Ok(Lookup::Committed {
+            height,
+            time,
+            receipt,
+        }) => Json(json!({
             "id": id,
             "status": "committed",
             "height": height,
+            "time": time,
             "receipt": receipt_json(api.pre.exchange(), &receipt),
         }))
         .into_response(),
@@ -343,12 +355,10 @@ async fn certificate(State(api): State<Api>, Path(height): Path<u64>) -> Respons
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
     }
+    let wire = *api.pre.wire();
     let decoded = |bytes: &[u8]| {
-        sagittarius_types::decode_exact::<sagittarius_types::StateCertificate>(
-            bytes,
-            sagittarius_types::DecodeLimits::new(0, 0),
-        )
-        .ok()
+        sagittarius_types::decode_exact_with::<sagittarius_types::StateCertificate>(bytes, &wire)
+            .ok()
     };
     match answer.await {
         Ok(Some(bytes)) => match decoded(&bytes) {
@@ -357,6 +367,7 @@ async fn certificate(State(api): State<Api>, Path(height): Path<u64>) -> Respons
                 "block_id": hex(cert.claim.block_id.as_bytes()),
                 "commitment": cert.claim.commitment,
                 "state_root": hex(cert.claim.state_root.as_bytes()),
+                "next_set_hash": cert.claim.next_set_hash.map(|h| hex(h.as_bytes())),
                 "signers": cert.signers.iter().collect::<Vec<_>>(),
                 "bytes": hex(&bytes),
             }))

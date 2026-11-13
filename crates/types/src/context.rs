@@ -3,8 +3,12 @@
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::primitives::ChainId;
 
-/// The only protocol version this implementation accepts.
+/// The base protocol version (the key-value application only).
 pub const PROTOCOL_VERSION: u16 = 0;
+
+/// Version 2 (M6, D-154): block headers carry the proposer's timestamp
+/// (D-138) and payload entries carry a kind byte (D-149).
+pub const PROTOCOL_V2: u16 = 2;
 
 /// `chain_id ‖ protocol_version`, prefixed to every signed statement and to
 /// every block-ID preimage, so nothing signed on one chain or version is valid
@@ -29,6 +33,11 @@ impl ProtocolContext {
 
     pub const fn protocol_version(&self) -> u16 {
         self.protocol_version
+    }
+
+    /// Version 2 and later: block timestamps and payload entry kinds.
+    pub const fn is_v2(&self) -> bool {
+        self.protocol_version >= PROTOCOL_V2
     }
 }
 

@@ -55,6 +55,9 @@ pub struct Outcome {
     pub liveness_ms: Option<u64>,
     /// The first event at which an invariant broke, if any.
     pub first: Option<FirstViolation>,
+    /// Proposals honest nodes refused for a timestamp too far ahead of their
+    /// clock (D-138), the last 64 per node at most.
+    pub clock_refusals: usize,
 }
 
 impl Outcome {
@@ -133,7 +136,11 @@ where
 /// - `lanes = n`: per-sender lane capacity (D-58);
 /// - `liveness = off`: skip the D-50 bound (for experiments);
 /// - `app = exchange`: the devnet exchange with every client funded and
-///   client 0 its faucet; clients send orders (D-126).
+///   client 0 its faucet; clients send orders (D-126);
+/// - `version = n`: protocol version `n` (D-154), the builder's default
+///   otherwise; version 2 stamps blocks and tags payload entries;
+/// - `skew.N = ms`: node `N`'s clock offset from virtual time, signed
+///   (D-156).
 ///
 /// Scenarios:
 /// - `healthy`: fixed `delay_ms`.
@@ -170,6 +177,15 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
         ),
         (Some(other), _) => return Err(invalid("app", other)),
     };
+    let setup = match fixture.get("version") {
+        None => setup,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(version) if version <= sagittarius_config::MAX_PROTOCOL_VERSION => {
+                setup.at_version(&powers, version)
+            }
+            _ => return Err(invalid("version", raw)),
+        },
+    };
     let (roles, programs) = roles_from_fixture(fixture, powers.len())?;
     let run = Run {
         scenario,
@@ -185,6 +201,7 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
         },
         liveness: fixture.get("liveness") != Some("off"),
         slow: node_values(fixture, "slow.", powers.len())?,
+        skew: node_values(fixture, "skew.", powers.len())?,
         min_led: node_values(fixture, "min_led.", powers.len())?,
     };
     let parts = setup.parts_with(roles);
@@ -305,6 +322,9 @@ struct Run {
     liveness: bool,
     /// `slow.N = ms`: honest node `N` sends everything this much later.
     slow: Vec<(NodeIndex, u64)>,
+    /// `skew.N = ms`: node `N`'s clock runs this far ahead (negative:
+    /// behind) of virtual time (D-156).
+    skew: Vec<(NodeIndex, i64)>,
     /// `min_led.N = percent`: honest validator `N` proposes at least this
     /// share of the finalized blocks in its D-13 views after the activity
     /// window (D-104).
@@ -478,6 +498,9 @@ impl Run {
         for &(node, ms) in &self.slow {
             cluster.node_mut(node).slow_ms = ms;
         }
+        for &(node, ms) in &self.skew {
+            cluster.node_mut(node).clock_skew_ms = ms;
+        }
         for i in 0..cluster.len() {
             cluster.start(i);
         }
@@ -531,6 +554,11 @@ impl Run {
             bound_ms: bound,
             liveness_ms,
             first: monitor.first,
+            clock_refusals: cluster
+                .nodes()
+                .filter(|n| !n.byzantine)
+                .map(ConsensusNode::clock_refusals)
+                .sum(),
         }
     }
 }

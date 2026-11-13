@@ -218,6 +218,19 @@ pub fn catalog() -> Vec<Fixture> {
                 ("byzantine.3", "split=0 withhold=votes"),
             ],
         ),
+        // D-138: protocol version 2 with skewed clocks. Node 0's clock runs
+        // 5 s ahead, so every other node refuses its blocks and its views
+        // fail as a faulty leader's would; nodes 1 and 2 are 700 ms apart,
+        // so 1 refuses 2's blocks but the other three certify them.
+        with(
+            scenario("clock-skew", 27, &four, 40),
+            &[
+                ("version", "2"),
+                ("skew.0", "5000"),
+                ("skew.1", "-400"),
+                ("skew.2", "300"),
+            ],
+        ),
         with(
             scenario("beyond-the-bound", 18, &four, 30),
             &[
@@ -278,6 +291,9 @@ pub fn about(name: &str) -> &'static str {
         }
         "twins-livelessness" => "The same attack with Twins showing proposals to different nodes.",
         "resource-flood" => "One node sends everything 200 times into 64-message lanes.",
+        "clock-skew" => {
+            "Protocol version 2 (block timestamps); one clock 5 s ahead, two others 700 ms apart: far-ahead blocks get no votes."
+        }
         "exchange-healthy" => {
             "The devnet exchange on four equal validators: clients trade, cancel, transfer and mint; roots certified every ten heights."
         }

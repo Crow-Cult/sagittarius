@@ -32,6 +32,13 @@ fn the_scenario_matrix_passes_and_renders_the_report() {
         "{crashed:.1} blocks/s against {healthy:.1}"
     );
 
+    // D-138: far-ahead blocks were refused, and every node still committed.
+    let skew = catalog
+        .iter()
+        .find(|e| e.name == "clock-skew")
+        .expect("the clock-skew scenario ran");
+    assert!(skew.outcome.clock_refusals > 0, "{:?}", skew.outcome);
+
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
     let regressions = run_dir(&dir).unwrap();
     let report = render(&catalog, &regressions);
@@ -100,4 +107,25 @@ fn a_missed_liveness_bound_is_reported() {
         "{:?}",
         outcome.violations
     );
+}
+
+/// D-138: on version 2 with every clock agreeing, no proposal is refused;
+/// one clock beyond the bound only costs its own views.
+#[test]
+fn clocks_within_the_bound_refuse_nothing() {
+    use sagittarius_sim::scenarios::catalog::find;
+    let mut fixture = find("clock-skew").unwrap();
+    for n in 0..3 {
+        fixture.set(&format!("skew.{n}"), 0);
+    }
+    let outcome = run_fixture(&fixture).unwrap();
+    assert!(outcome.passed(), "{:?}", outcome.violations);
+    assert_eq!(outcome.clock_refusals, 0);
+    // Only the far-ahead node's blocks are refused: 0 ahead by 5 s.
+    let mut ahead = find("clock-skew").unwrap();
+    ahead.set("skew.1", 0);
+    ahead.set("skew.2", 0);
+    let outcome = run_fixture(&ahead).unwrap();
+    assert!(outcome.passed(), "{:?}", outcome.violations);
+    assert!(outcome.clock_refusals > 0);
 }

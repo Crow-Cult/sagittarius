@@ -16,10 +16,10 @@ use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
 use sagittarius_network::{Inbound, Transport};
 use sagittarius_storage::{BlockDb, DataDir};
 use sagittarius_types::{
-    BlockStore, COMMITMENT_LTHASH, CommitProof, ConsensusMsg, DecodeLimits, Encode, Executor,
-    ExecutorSnapshot, Height, MAX_SNAPSHOT_BYTES, RequestId, SnapshotOffer, SnapshotRequest,
-    SnapshotResponse, StateCertificate, SyncKind, SyncRequest, ValidatedBlock, ValidatorId,
-    VerifiedParent, VerifiedStateCert, decode_exact,
+    BlockStore, COMMITMENT_LTHASH, CommitProof, ConsensusMsg, Encode, Executor, ExecutorSnapshot,
+    Height, MAX_SNAPSHOT_BYTES, RequestId, SnapshotOffer, SnapshotRequest, SnapshotResponse,
+    StateCertificate, SyncKind, SyncRequest, ValidatedBlock, ValidatorId, VerifiedParent,
+    VerifiedStateCert, decode_exact_with,
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -50,7 +50,7 @@ pub(crate) fn offer(
             .state_cert(height)
             .ok()
             .flatten()
-            .and_then(|b| decode_exact::<StateCertificate>(&b, DecodeLimits::new(0, 0)).ok())
+            .and_then(|b| decode_exact_with::<StateCertificate>(&b, &genesis.wire()).ok())
         else {
             continue;
         };
@@ -274,6 +274,7 @@ mod tests {
             block_id: snapshot.block_id,
             commitment: COMMITMENT_LTHASH,
             state_root: snapshot.state_root,
+            next_set_hash: None,
         };
         let certs = net.genesis().cert_verifier(&Ed25519Verifier);
         let votes: Vec<_> = (0..3)

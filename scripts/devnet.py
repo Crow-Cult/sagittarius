@@ -18,6 +18,9 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
     scripts/devnet.py --binary PATH   use an existing binary
     scripts/devnet.py --dir PATH      keep keys, configs, data, and logs there
     scripts/devnet.py --app key-value the toy key-value application instead
+    scripts/devnet.py --protocol-version 2
+                                      a version 2 chain (D-154): every committed
+                                      transaction also reports its block time
 
 Standard library only.
 """
@@ -164,10 +167,11 @@ def build(release):
 FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
 
 
-def setup(binary, workdir, timing=FAST, app="exchange", fund=()):
+def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version=None):
     """Keys, genesis and configs. On the exchange (D-125) the client key is
     funded and is the faucet, and each `fund` entry (`SEED:COUNT`) funds the
-    load generator's accounts of that seed."""
+    load generator's accounts of that seed. `version` overrides the protocol
+    version (D-158)."""
     identities = []
     for i in range(NODES):
         identities.append(run(binary, "keygen", "--out", workdir / f"v{i}" / "keys"))
@@ -181,9 +185,14 @@ def setup(binary, workdir, timing=FAST, app="exchange", fund=()):
         args += ["--fund-key", key, "--faucet", key]
         for entry in fund:
             args += ["--fund", entry]
+    if version is not None:
+        args += ["--protocol-version", version]
+        if int(version) >= 2:
+            # Short epochs, so a long run certifies a boundary claim (D-159).
+            args += ["--epoch-length", "1000"]
     chain = run(binary, *args)
-    log(f"chain {chain['chain_id'][:16]}… ({chain['application']}) with {NODES} validators "
-        f"in {workdir}")
+    log(f"chain {chain['chain_id'][:16]}… ({chain['application']}, version "
+        f"{chain['protocol_version']}) with {NODES} validators in {workdir}")
     nodes = [Node(i, binary, workdir, identities[i]) for i in range(NODES)]
     for node in nodes:
         node.write_config(genesis, nodes)
@@ -210,8 +219,11 @@ def submit(binary, genesis, client_dir, nonce, node, app="exchange"):
     return tx["id"]
 
 
-def committed_everywhere(nodes, ids):
+def committed_everywhere(nodes, ids, timed=False):
+    """Every node reports the same applied receipt for each transaction; with
+    `timed` (version 2, D-138) also the same block time."""
     receipts = {}
+    times = {}
     for node in nodes:
         for tx in ids:
             code, body = http(node.api, "GET", f"/tx/{tx}")
@@ -224,6 +236,11 @@ def committed_everywhere(nodes, ids):
                 raise RuntimeError(f"v{node.index}: {tx} has receipt {receipt}")
             if receipts.setdefault(tx, receipt["bytes"]) != receipt["bytes"]:
                 raise RuntimeError(f"v{node.index}: {tx} has a different receipt")
+            if timed and (
+                not isinstance(body.get("time"), int)
+                or times.setdefault(tx, body["time"]) != body["time"]
+            ):
+                raise RuntimeError(f"v{node.index}: {tx} has block time {body.get('time')}")
     return True
 
 
@@ -259,8 +276,25 @@ def same_certificates(nodes):
     return height
 
 
-def scenario(binary, workdir, keep, app):
-    nodes, genesis, client = setup(binary, workdir, app=app)
+def boundary_certificates(nodes, boundary=1000):
+    """D-159: on version 2 the claim at a boundary height names the next set's
+    hash, the same on every node. False if not every node certified it yet."""
+    if min(n.status()["certified"] for n in nodes) < boundary:
+        return False
+    hashes = set()
+    for node in nodes:
+        code, body = http(node.api, "GET", f"/certificate/{boundary}")
+        if code != 200 or not body.get("next_set_hash"):
+            raise RuntimeError(f"v{node.index}: boundary certificate {code} {body}")
+        hashes.add(body["next_set_hash"])
+    if len(hashes) != 1:
+        raise RuntimeError(f"boundary certificates disagree: {hashes}")
+    return True
+
+
+def scenario(binary, workdir, keep, app, version=None):
+    nodes, genesis, client = setup(binary, workdir, app=app, version=version)
+    timed = version is not None and int(version) >= 2
     client_dir = Path(client["dir"])
     for node in nodes:
         node.start()
@@ -270,7 +304,8 @@ def scenario(binary, workdir, keep, app):
 
         ids = [submit(binary, genesis, client_dir, n, random.choice(nodes), app)
                for n in range(20)]
-        wait("20 transactions to commit everywhere", lambda: committed_everywhere(nodes, ids))
+        wait("20 transactions to commit everywhere",
+             lambda: committed_everywhere(nodes, ids, timed))
         log("20 transactions committed with applied receipts on every node")
 
         victim = nodes[2]
@@ -282,7 +317,8 @@ def scenario(binary, workdir, keep, app):
 
         more = [submit(binary, genesis, client_dir, n, nodes[0], app) for n in range(20, 30)]
         wait("progress without v2", lambda: all(n.committed() >= at_kill + 5 for n in survivors))
-        wait("10 more transactions on the survivors", lambda: committed_everywhere(survivors, more))
+        wait("10 more transactions on the survivors",
+             lambda: committed_everywhere(survivors, more, timed))
         log("the other three kept finalizing")
 
         victim.start()
@@ -306,13 +342,15 @@ def scenario(binary, workdir, keep, app):
         heights = {tx: commit_height(nodes[0], tx) for tx in ids + more}
         known = [tx for tx in ids + more if heights[tx] > status["checkpoint"]]
         wait("v2 to report every transaction above its checkpoint",
-             lambda: committed_everywhere([victim], known))
+             lambda: committed_everywhere([victim], known, timed))
         if len(known) < len(ids + more):
             log(f"{len(ids + more) - len(known)} transactions lie at or below v2's checkpoint")
         common = same_blocks(nodes)
         log(f"v2 caught up; all four agree up to height {common}")
         certified = same_certificates(nodes)
         log(f"all four hold the same state certificate at height {certified}")
+        if timed and boundary_certificates(nodes):
+            log("all four certified the epoch boundary at 1000 with the next set's hash")
 
         code, metrics = http(victim.api, "GET", "/metrics")
         if code != 200 or "sagittarius_finalized_height" not in metrics:
@@ -356,13 +394,16 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep running until Ctrl-C")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
+    parser.add_argument("--protocol-version", choices=["0", "1", "2"],
+                        help="the genesis protocol version (default: 1 on the exchange)")
     args = parser.parse_args()
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))
     workdir.mkdir(parents=True, exist_ok=True)
     try:
-        scenario(binary.resolve(), workdir.resolve(), args.keep, args.app)
+        scenario(binary.resolve(), workdir.resolve(), args.keep, args.app,
+                 args.protocol_version)
     except Exception as error:  # noqa: BLE001 - report and fail
         log(f"FAILED: {error}")
         return 1

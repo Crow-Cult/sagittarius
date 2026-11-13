@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Golden vectors for Sagittarius protocol version 0 and the order book.
+"""Golden vectors for Sagittarius protocol versions 0 and 2 and the order book.
 
 An independent implementation of the encodings in docs/protocol.md and
 docs/orderbook.md, written from the specs rather than from the Rust code. It
-writes crates/testkit/tests/vectors/v0.txt and
-crates/orderbook/tests/vectors/orderbook.txt as `name hex` lines; the Rust
+writes crates/testkit/tests/vectors/v0.txt, crates/testkit/tests/vectors/v2.txt
+and crates/orderbook/tests/vectors/orderbook.txt as `name hex` lines; the Rust
 tests crates/testkit/tests/vectors.rs and crates/orderbook/tests/vectors.rs
 recompute every entry.
 
@@ -24,6 +24,7 @@ from nacl.signing import SigningKey
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "crates/testkit/tests/vectors/v0.txt"
+V2_OUTPUT = ROOT / "crates/testkit/tests/vectors/v2.txt"
 ORDERBOOK_OUTPUT = ROOT / "crates/orderbook/tests/vectors/orderbook.txt"
 ZIP215_OUTPUT = ROOT / "crates/crypto/tests/vectors/zip215.txt"
 
@@ -44,6 +45,7 @@ CONTEXTS = {
     "network-identity": "sagittarius 2026-11-04 v0 network-identity",
     "state-element": "sagittarius 2026-11-04 v0 state-element",
     "state-signature": "sagittarius 2026-11-07 v0 state-signature",
+    "set-change-signature": "sagittarius 2026-11-13 v0 set-change-signature",
 }
 
 
@@ -365,6 +367,133 @@ def build():
     emit("msg_state_vote", u8(8) + state_vote)
     emit("msg_snapshot_request", u8(9) + u64(4) + u64(1000))
     emit("msg_snapshot_response_none", u8(10) + u64(4) + b"\x00")
+    return out
+
+
+def build_v2():
+    """Protocol version 2 (D-154 to D-160): the genesis epoch length, block
+    timestamps, tagged payload entries, set changes, epoch records, and the
+    boundary state claim. Same validators, timing and limits as version 0."""
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    validators = []
+    for seed in range(1, 5):
+        sk, pk = keypair(seed)
+        validators.append(
+            {"id": h("validator-id", pk), "pk": pk, "power": seed, "sk": sk}
+        )
+    validators.sort(key=lambda v: v["id"])
+    entries = [v["id"] + v["pk"] + u64(v["power"]) for v in validators]
+    total = sum(v["power"] for v in validators)
+
+    timing = u64(250) + u64(1000) + u64(30000)
+    limits = u32(65536) + u32(10000) + u32(4194304) + u32(64)
+    # Version 1 adds the application (0x00: key-value), version 2 the epoch
+    # length (D-150).
+    config = u16(2) + sequence(entries) + timing + limits + u8(0) + u64(1000)
+    chain_id = h("protocol-config", config)
+    context = chain_id + u16(2)
+    set_hash = h("validator-set", u64(0) + sequence(entries))
+    emit("genesis_config", config)
+    emit("chain_id", chain_id)
+    emit("context", context)
+
+    def block_id(header):
+        return h("block-id", context + header)
+
+    # D-155: the genesis header's timestamp is 0, after the epoch.
+    empty_payload = u32(0)
+    genesis_header = (
+        bytes(32)
+        + u64(0)
+        + u64(0)
+        + u64(0)
+        + u64(0)
+        + bytes(32)
+        + h("payload", empty_payload)
+        + b"\x00"
+    )
+    genesis_id = block_id(genesis_header)
+    emit("genesis_header", genesis_header)
+    emit("genesis_id", genesis_id)
+
+    def leader_index(view):
+        digest = h("leader-election", set_hash + u64(0) + u64(view))
+        point = int.from_bytes(digest, "big") % total
+        cumulative = 0
+        for index, v in enumerate(validators):
+            cumulative += v["power"]
+            if point < cumulative:
+                return index
+        raise AssertionError("point below total power")
+
+    # D-157: a transaction's entry is 0x00 followed by the transaction.
+    tx_sk, tx_pk = keypair(9)
+    tx_preimage = context + tx_pk + u64(1) + byte_string(b"hello")
+    tx = tx_pk + u64(1) + byte_string(b"hello")
+    tx += sign(tx_sk, "transaction-signature", tx_preimage)
+    tx_entry = u8(0) + tx
+    emit("tx", tx)
+    emit("tx_id", h("transaction", tx_preimage))
+    emit("tx_entry", tx_entry)
+
+    # D-149: a set change for epoch 1 keeping the set, signed by set indices
+    # 0, 1 and 2 of epoch 0 (powers above two thirds whatever their order).
+    next_set_hash = h("validator-set", u64(1) + sequence(entries))
+    change_statement = context + u64(0) + u64(1) + next_set_hash
+    signers = [0, 1, 2]
+    signatures = [sign(validators[i]["sk"], "set-change-signature", change_statement) for i in signers]
+    bitmap = u128(sum(1 << i for i in signers))
+    set_change = u64(1) + sequence(entries) + bitmap + sequence(signatures)
+    change_entry = u8(1) + set_change
+    emit("set_change_statement", change_statement)
+    emit("set_change_digest", h("set-change-signature", change_statement))
+    emit("set_change", set_change)
+    emit("set_change_entry", change_entry)
+
+    payload = sequence([byte_string(tx_entry), byte_string(change_entry)])
+    payload_hash = h("payload", payload)
+    emit("payload", payload)
+    emit("payload_hash", payload_hash)
+
+    # Block 1 at 2027-01-15 08:00:00 UTC.
+    leader1 = validators[leader_index(1)]
+    block1_header = (
+        genesis_id
+        + u64(1)
+        + u64(1)
+        + u64(0)
+        + u64(1_800_000_000_000)
+        + leader1["id"]
+        + payload_hash
+        + b"\x00"
+    )
+    block1_id = block_id(block1_header)
+    block1 = block1_header + payload
+    proposal_statement = context + u64(0) + u64(1) + block1_id
+    proposal_signature = sign(leader1["sk"], "proposal-signature", proposal_statement)
+    emit("block1_header", block1_header)
+    emit("block1_id", block1_id)
+    emit("block1", block1)
+    emit("msg_proposal", u8(0) + block1 + option(None) + proposal_signature)
+
+    # Epoch records (D-160): epoch 0 closed by block 1, epoch 1 open.
+    emit("epoch0_record", u64(0) + u64(1) + sequence(entries) + option(block1_id))
+    emit("epoch1_record", u64(1) + u64(1001) + sequence(entries) + option(None))
+
+    # D-152, D-159: the state claim at boundary height 1,000 names the next
+    # set's hash; at 990 it does not.
+    state_root = bytes([0x33]) * 32
+    for height, extra in ((990, b""), (1000, next_set_hash)):
+        claim = u64(height) + block1_id + u8(1) + state_root + extra
+        statement = context + u64(0) + claim
+        signature = sign(validators[0]["sk"], "state-signature", statement)
+        vote = u64(0) + claim + validators[0]["id"] + signature
+        emit(f"state_statement_{height}", statement)
+        emit(f"msg_state_vote_{height}", u8(8) + vote)
     return out
 
 
@@ -716,6 +845,7 @@ def main():
     failed = 0
     for output, vectors in (
         (OUTPUT, build()),
+        (V2_OUTPUT, build_v2()),
         (ORDERBOOK_OUTPUT, build_orderbook()),
         (ZIP215_OUTPUT, build_zip215()),
     ):

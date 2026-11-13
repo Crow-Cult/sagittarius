@@ -259,7 +259,8 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
             hasher,
             verifier,
             context,
-            protocol,
+            // D-157: from version 2 a transaction's entry carries a kind byte.
+            protocol: Transaction::submission_limits(&protocol, &context),
             limits,
             lanes: BTreeMap::new(),
             ids: BTreeMap::new(),
@@ -502,8 +503,9 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         }
     }
 
-    /// The payload for a proposal at `view` whose parent's uncommitted
-    /// chain carries `ancestry` (payload entries, oldest block first):
+    /// The payload entries (D-157: transactions tagged from version 2) for a
+    /// proposal at `view` whose parent's uncommitted chain carries
+    /// `ancestry` (payload entries, oldest block first):
     /// round-robin across senders, each sender's contiguous nonces after
     /// those the ancestry carries, within `max_txs` and `max_bytes`
     /// (D-144). The transactions are in flight from now.
@@ -520,8 +522,10 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         // with a bad signature would not; only a Byzantine leader proposes
         // one, and it can leave a gap with a future nonce anyway.)
         let mut after: BTreeMap<AccountId, u64> = BTreeMap::new();
-        for bytes in ancestry {
-            let Ok(tx) = Transaction::decode_entry(bytes, &self.protocol) else {
+        for entry in ancestry {
+            let Some(Ok(tx)) = Transaction::entry_body(entry, &self.context)
+                .map(|bytes| Transaction::decode_entry(bytes, &self.protocol))
+            else {
                 continue;
             };
             let account = account_id(&self.hasher, &tx.sender);
@@ -572,13 +576,14 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                     full = true;
                     break;
                 }
-                let entry = &self.lanes[account].txs[&nonce];
-                if used + entry.bytes.len() > max_bytes {
+                let entry =
+                    Transaction::to_entry(&self.lanes[account].txs[&nonce].bytes, &self.context);
+                if used + entry.len() > max_bytes {
                     full = true;
                     break;
                 }
-                used += entry.bytes.len();
-                out.push(entry.bytes.clone());
+                used += entry.len();
+                out.push(entry);
                 taken.push((*account, nonce));
                 progress = true;
             }
@@ -617,8 +622,10 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         view: Round,
     ) {
         self.expire(view);
-        for bytes in entries {
-            let Some(id) = self.id_of(bytes) else {
+        for entry in entries {
+            let Some(id) =
+                Transaction::entry_body(entry, &self.context).and_then(|b| self.id_of(b))
+            else {
                 continue;
             };
             if self.seen.len() < 2 * self.limits.max_txs {

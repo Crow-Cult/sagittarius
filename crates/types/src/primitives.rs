@@ -54,6 +54,11 @@ counter!(
     EpochNumber
 );
 counter!(
+    /// Milliseconds since the Unix epoch: a block's proposer time (D-138) and
+    /// the clock readings the runtime hands the reducer.
+    Millis
+);
+counter!(
     /// Logical consensus view. Views can fail, so a round is not a height.
     Round
 );

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::codec::{Decode, DecodeError, DecodeLimits, Encode, Reader};
+use crate::primitives::Height;
 use crate::validator::MAX_VALIDATORS;
 
 /// Resource limits applied while decoding and validating untrusted data.
@@ -75,7 +76,8 @@ impl ProtocolLimits {
     /// Largest encoded block: the header with a QC justify, and the payload
     /// with every entry's length prefix.
     pub fn max_block_bytes(&self) -> u64 {
-        let header = 32 + 8 + 8 + 8 + 32 + 32 + 1 + Self::MAX_QC_BYTES;
+        // Version 2 adds the 8-byte timestamp; the cap covers every version.
+        let header = 32 + 8 + 8 + 8 + 8 + 32 + 32 + 1 + Self::MAX_QC_BYTES;
         let payload = 4 + 4 * u64::from(self.max_block_txs) + u64::from(self.max_payload_bytes);
         header + payload
     }
@@ -240,19 +242,78 @@ impl fmt::Display for TimingError {
 
 impl std::error::Error for TimingError {}
 
-/// Decoding that needs the genesis limits, for values with unbounded parts
-/// (payloads and anything containing them).
-pub trait DecodeWith: Sized {
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError>;
+/// What a decoder needs from genesis (D-154): the protocol version, which
+/// selects the encoding (version 2 adds block timestamps); the resource
+/// limits; and from version 2 the epoch length, which says where a state claim
+/// carries the next set's hash (D-152).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Wire {
+    pub protocol_version: u16,
+    pub limits: ProtocolLimits,
+    pub epoch_length: Option<u64>,
 }
 
-/// Decodes one value under `limits` and rejects trailing bytes.
-pub fn decode_exact_with<T: DecodeWith>(
-    bytes: &[u8],
-    limits: &ProtocolLimits,
-) -> Result<T, DecodeError> {
-    let mut reader = Reader::new(bytes, limits.decode_limits());
-    let value = T::decode_with(&mut reader, limits)?;
+impl Wire {
+    /// Protocol version 0 with the D-31 limits; tests and tools.
+    pub const DEFAULT: Self = Self::new(0, ProtocolLimits::DEFAULT);
+
+    /// A chain before version 2, which has no epoch length.
+    pub const fn new(protocol_version: u16, limits: ProtocolLimits) -> Self {
+        Self {
+            protocol_version,
+            limits,
+            epoch_length: None,
+        }
+    }
+
+    /// A chain from version 2, with its genesis epoch length.
+    pub const fn with_epochs(
+        protocol_version: u16,
+        limits: ProtocolLimits,
+        epoch_length: u64,
+    ) -> Self {
+        Self {
+            protocol_version,
+            limits,
+            epoch_length: Some(epoch_length),
+        }
+    }
+
+    /// Whether `height` ends an epoch (D-150): a positive multiple of the
+    /// epoch length, from version 2.
+    pub fn is_boundary(&self, height: Height) -> bool {
+        self.is_v2()
+            && self.epoch_length.is_some_and(|length| {
+                length > 0 && height.get() > 0 && height.get().is_multiple_of(length)
+            })
+    }
+
+    pub const fn limits(&self) -> &ProtocolLimits {
+        &self.limits
+    }
+
+    /// Version 2 and later: headers carry the proposer's timestamp and payload
+    /// entries carry a kind byte.
+    pub const fn is_v2(&self) -> bool {
+        self.protocol_version >= crate::context::PROTOCOL_V2
+    }
+
+    pub fn decode_limits(&self) -> DecodeLimits {
+        self.limits.decode_limits()
+    }
+}
+
+/// Decoding that needs the genesis version and limits, for values whose
+/// encoding depends on the version or that have unbounded parts (blocks,
+/// payloads, and anything containing them).
+pub trait DecodeWith: Sized {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError>;
+}
+
+/// Decodes one value under `wire` and rejects trailing bytes.
+pub fn decode_exact_with<T: DecodeWith>(bytes: &[u8], wire: &Wire) -> Result<T, DecodeError> {
+    let mut reader = Reader::new(bytes, wire.decode_limits());
+    let value = T::decode_with(&mut reader, wire)?;
     reader.finish()?;
     Ok(value)
 }
