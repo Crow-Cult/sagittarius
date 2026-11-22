@@ -122,14 +122,19 @@ struct Api {
     pre: crate::preverify::Preverify,
 }
 
-/// A receipt as JSON: its kind and bytes, and for the exchange (D-124) the
-/// expected and received nonces or one result per action.
+/// A receipt as JSON: its kind and bytes, for the exchange (D-124) the
+/// expected and received nonces or one result per action, and for a set
+/// change its `outcome` (D-162).
 pub fn receipt_json(exchange: bool, receipt: &[u8]) -> Value {
     use sagittarius_orderbook::ExchangeReceipt;
     if !exchange {
-        let kind =
-            sagittarius_execution::Receipt::from_bytes(receipt).map_or("undecodable", |r| r.kind());
-        return json!({ "kind": kind, "bytes": hex(receipt) });
+        let decoded = sagittarius_execution::Receipt::from_bytes(receipt);
+        let kind = decoded.as_ref().map_or("undecodable", |r| r.kind());
+        let mut out = json!({ "kind": kind, "bytes": hex(receipt) });
+        if let Ok(sagittarius_execution::Receipt::SetChange(outcome)) = decoded {
+            out["outcome"] = json!(outcome.name());
+        }
+        return out;
     }
     let Ok(decoded) = ExchangeReceipt::from_bytes(receipt) else {
         return json!({ "kind": "undecodable", "bytes": hex(receipt) });
@@ -145,6 +150,8 @@ pub fn receipt_json(exchange: bool, receipt: &[u8]) -> Value {
             out["got"] = json!(got);
         }
         ExchangeReceipt::BadSignature | ExchangeReceipt::Malformed => {}
+        // D-162: what became of a set change.
+        ExchangeReceipt::SetChange(outcome) => out["outcome"] = json!(outcome.name()),
     }
     out
 }

@@ -64,6 +64,10 @@ required-features = ["scenarios"]
 name = "exchange"
 required-features = ["scenarios"]
 
+[[test]]
+name = "epochs"
+required-features = ["scenarios"]
+
 [[bin]]
 name = "sagittarius-sim"
 path = "src/main.rs"

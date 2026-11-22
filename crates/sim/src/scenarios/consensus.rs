@@ -18,9 +18,9 @@ use sagittarius_testkit::TestNetwork;
 use sagittarius_testkit::mocks::{JournalFault, MemoryBlockStore, MemoryJournal};
 use sagittarius_types::{
     BlockId, BlockStore, BlockValidator, CommitId, ConsensusMsg, Digest, ExecutionResult, Executor,
-    FetchId, Height, IntentId, MAX_CLOCK_AHEAD, Millis, Payload, ProtocolLimits, RequestId, Round,
-    SafetyJournal, SyncKind, SyncRequest, SyncResponse, TimerId, Timing, ValidatedBlock,
-    ValidatorId,
+    FetchId, Height, IntentId, MAX_CLOCK_AHEAD, Millis, ParentRef, Payload, ProtocolLimits,
+    RequestId, Round, SafetyJournal, SyncKind, SyncRequest, SyncResponse, TimerId, Timing,
+    ValidatedBlock, ValidatorId,
 };
 
 use crate::cluster::Cluster;
@@ -35,6 +35,7 @@ use super::clients::TxKind;
 pub const DEFAULT_TX_QUEUE: usize = 4096;
 
 /// The genesis stake-weighted schedule (D-13), as a runtime supplies it.
+#[derive(Clone, Copy)]
 pub struct Leaders<'a>(pub &'a TestNetwork);
 
 impl LeaderSchedule for Leaders<'_> {
@@ -50,12 +51,64 @@ impl LeaderSchedule for Leaders<'_> {
     }
 }
 
-type Validator<'a> = BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
+type Validator = BlockValidator<Blake3Hasher, Ed25519Verifier>;
+
+/// One epoch's D-13 schedule, owned (D-165): its set and the set's hash.
+#[derive(Clone, Debug)]
+pub struct EpochSchedule {
+    set: sagittarius_types::ValidatorSet,
+    set_hash: Digest,
+}
+
+impl EpochSchedule {
+    pub fn of(set: &sagittarius_types::ValidatorSet) -> Self {
+        Self {
+            set: set.clone(),
+            set_hash: sagittarius_crypto::validator_set_hash(set),
+        }
+    }
+}
+
+impl LeaderSchedule for EpochSchedule {
+    fn leader(&self, view: Round) -> ValidatorId {
+        sagittarius_crypto::leader(&self.set, &self.set_hash, view).id()
+    }
+
+    fn leader_among(&self, view: Round, eligible: &[bool]) -> Option<ValidatorId> {
+        sagittarius_crypto::leader_among(&self.set, &self.set_hash, view, eligible)
+            .map(sagittarius_types::Validator::id)
+    }
+}
+
+/// What a node runs one epoch with (D-165).
+#[derive(Clone, Debug)]
+struct SimEpoch {
+    validator: Validator,
+    leaders: EpochSchedule,
+}
+
+impl SimEpoch {
+    fn of(validator: Validator) -> Self {
+        let leaders = EpochSchedule::of(validator.certs().set());
+        Self { validator, leaders }
+    }
+
+    fn engine(&self) -> Eng {
+        Engine::new(&self.validator, self.leaders.clone())
+    }
+
+    fn epoch(&self) -> sagittarius_types::EpochNumber {
+        self.validator.certs().set().epoch()
+    }
+}
+
+/// Messages for the next epoch kept until a node starts it.
+const NEXT_EPOCH_BUFFER: usize = 1_024;
 
 /// The executor genesis names (D-123): the toy key-value one (E3.4) unless
 /// the scenario runs the exchange (D-126).
 pub type Exec = sagittarius_config::AppExecutor<Blake3Hasher, Ed25519Verifier>;
-type Eng<'a> = Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>;
+type Eng = Engine<Blake3Hasher, Ed25519Verifier, EpochSchedule>;
 
 /// Owns the test network (keys, genesis); [`Setup::parts`] borrows it for the
 /// validator, leader schedule, and engine that nodes share.
@@ -68,8 +121,7 @@ pub struct Setup {
 /// The shared, borrowed collaborators of every node in one simulation.
 pub struct Parts<'a> {
     pub net: &'a TestNetwork,
-    validator: Box<Validator<'a>>,
-    leaders: Box<Leaders<'a>>,
+    genesis: SimEpoch,
     tx_queue: usize,
     pub roles: Roles,
 }
@@ -154,8 +206,7 @@ impl Setup {
         );
         Parts {
             net: &self.net,
-            validator: Box::new(self.net.block_validator()),
-            leaders: Box::new(Leaders(&self.net)),
+            genesis: SimEpoch::of(self.net.block_validator()),
             tx_queue: self.tx_queue,
             roles,
         }
@@ -163,8 +214,9 @@ impl Setup {
 }
 
 impl<'a> Parts<'a> {
-    pub fn engine(&self) -> Eng<'_> {
-        Engine::new(&self.validator, &self.leaders)
+    /// Epoch 0's engine.
+    pub fn engine(&self) -> Eng {
+        self.genesis.engine()
     }
 
     /// One node per entry of the layout (by default one per validator, in
@@ -250,6 +302,13 @@ pub enum Violation {
         timestamp: u64,
         clock: u64,
     },
+    /// D-151 B1: a finalized block is not of the epoch its height is in (a
+    /// suffix block became final, or an epoch started elsewhere).
+    WrongEpoch {
+        node: usize,
+        height: u64,
+        epoch: u64,
+    },
 }
 
 /// Runtime steps the node schedules for itself.
@@ -285,6 +344,8 @@ pub enum Local {
     },
 }
 
+// Each flag is an independent fact (role, membership, halt, certifying).
+#[allow(clippy::struct_excessive_bools)]
 pub struct ConsensusNode<'a> {
     parts: &'a Parts<'a>,
     /// This node's position in the cluster.
@@ -301,6 +362,17 @@ pub struct ConsensusNode<'a> {
     /// readings it hands its reducer.
     pub clock_skew_ms: i64,
     state: Option<ConsensusState>,
+    /// The epochs this node has run, the current last (D-165); volatile,
+    /// rebuilt at start from the store and the executor.
+    epochs: Vec<SimEpoch>,
+    /// Messages for the next epoch, until this node starts it; volatile.
+    next_epoch: Vec<(NodeIndex, ConsensusMsg)>,
+    /// Not in the current epoch's set: consensus stopped (E6.4 part 2
+    /// brings followers).
+    pub retired: bool,
+    /// The set of each epoch after 0 that has begun, durably (as the node's
+    /// store records epochs, D-165).
+    epoch_sets: Vec<Vec<sagittarius_types::ValidatorEntry>>,
     journal: MemoryJournal<Vec<u8>>,
     /// Durable finalized chain (D-57).
     pub store: MemoryBlockStore,
@@ -316,6 +388,10 @@ pub struct ConsensusNode<'a> {
     pub replayed: u64,
     /// Pending client transactions; volatile.
     pub queue: BoundedQueue<Vec<u8>>,
+    /// Set-change entries to propose, by the epoch they are for (D-149).
+    pub set_changes: Vec<(u64, Vec<u8>)>,
+    /// Finality batches whose commit proof bridges suffix blocks (D-168).
+    pub bridged: u64,
     /// Submissions refused because the queue was full, per client (D-58).
     pub rejected: BTreeMap<usize, u64>,
     /// Every statement this validator signed, across incarnations.
@@ -349,6 +425,10 @@ impl<'a> ConsensusNode<'a> {
             slow_ms: 0,
             clock_skew_ms: 0,
             state: None,
+            epochs: vec![parts.genesis.clone()],
+            next_epoch: Vec::new(),
+            retired: false,
+            epoch_sets: Vec::new(),
             journal: MemoryJournal::new(),
             store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
             ledger: Vec::new(),
@@ -357,6 +437,8 @@ impl<'a> ConsensusNode<'a> {
             receipts: BTreeMap::new(),
             replayed: 0,
             queue: BoundedQueue::new(parts.tx_queue),
+            set_changes: Vec::new(),
+            bridged: 0,
             rejected: BTreeMap::new(),
             signed: Vec::new(),
             halted: false,
@@ -404,6 +486,22 @@ impl<'a> ConsensusNode<'a> {
         self.journal.inject(fault);
     }
 
+    /// The voting powers, in set order, of each epoch this node has run.
+    pub fn epoch_powers(&self) -> Vec<Vec<u64>> {
+        self.epochs
+            .iter()
+            .map(|e| {
+                e.validator
+                    .certs()
+                    .set()
+                    .validators()
+                    .iter()
+                    .map(|v| v.voting_power().get())
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Transactions in the applied ledger.
     pub fn applied_txs(&self) -> usize {
         self.ledger
@@ -427,10 +525,21 @@ impl<'a> ConsensusNode<'a> {
             .blocks
             .iter()
             .try_for_each(|b| self.store.insert_validated(b.clone()))
-            .and_then(|()| self.store.index_qc(record.tip_qc.clone()))
+            .and_then(|()| {
+                if record.bridge.is_empty() {
+                    self.store.index_qc(record.tip_qc.clone())
+                } else {
+                    Ok(()) // D-168: the QC certifies a suffix block.
+                }
+            })
             .and_then(|()| self.store.finalize(commit, &ids, record.proof()));
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                if !record.bridge.is_empty() {
+                    self.bridged += 1;
+                }
+                true
+            }
             Err(e) => {
                 self.bad_finality(format!("finalize {commit:?}: {e}"));
                 false
@@ -475,10 +584,10 @@ impl<'a> ConsensusNode<'a> {
     }
 
     fn step(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, input: Input) {
+        let engine = self.current_epoch().engine();
         let Some(state) = self.state.as_mut() else {
             return;
         };
-        let engine = self.parts.engine();
         for effect in engine.step(state, input) {
             self.apply(ctx, effect);
         }
@@ -648,7 +757,137 @@ impl<'a> ConsensusNode<'a> {
                 self.flush_votes(ctx);
             }
             Effect::Halted(_) => self.halted = true,
+            Effect::EpochClosed { closing } => self.next_epoch(ctx, closing),
         }
+    }
+
+    fn current_epoch(&self) -> &SimEpoch {
+        self.epochs.last().unwrap_or(&self.parts.genesis)
+    }
+
+    /// The validator of `epoch`, if this node has run it.
+    fn epoch_validator(&self, epoch: sagittarius_types::EpochNumber) -> Option<&Validator> {
+        self.epochs
+            .iter()
+            .find(|e| e.epoch() == epoch)
+            .map(|e| &e.validator)
+    }
+
+    /// The epoch after the one `closing` closed, with the set execution
+    /// chose: its validator, rooted at `closing` (D-165, D-166).
+    fn following(&self, closing: BlockId) -> Option<SimEpoch> {
+        let current = self.current_epoch();
+        let next = sagittarius_types::EpochNumber::new(current.epoch().get() + 1);
+        let entries = self.executor.system()?.next_validators().to_vec();
+        let set = sagittarius_types::ValidatorSet::try_new(
+            next,
+            entries,
+            &sagittarius_crypto::Blake3IdScheme,
+        )
+        .ok()?;
+        Some(SimEpoch::of(current.validator.for_epoch(&set, closing)))
+    }
+
+    /// D-165: begin the next epoch on the closing block, at view 0.
+    fn next_epoch(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, closing: ParentRef) {
+        let Some(epoch) = self.following(closing.id) else {
+            self.bad_finality("no next epoch at a closing block".into());
+            return;
+        };
+        if let Some(system) = self.executor.system() {
+            self.epoch_sets.push(system.next_validators().to_vec());
+        }
+        self.epochs.push(epoch);
+        for (_, handle) in std::mem::take(&mut self.timers) {
+            ctx.cancel(handle);
+        }
+        for (_, handle) in std::mem::take(&mut self.fetch_timers) {
+            ctx.cancel(handle);
+        }
+        let root = ParentRef {
+            round: Round::ZERO,
+            ..closing
+        };
+        self.state = self.epoch_state(root, &[]);
+        if self.state.is_none() {
+            self.retired = true;
+            self.next_epoch.clear();
+            return;
+        }
+        self.step(ctx, Input::Start);
+        for (from, msg) in std::mem::take(&mut self.next_epoch) {
+            self.handle(ctx, NodeEvent::Message { from, msg });
+        }
+    }
+
+    /// The reducer state for the current epoch rooted at `committed`, from
+    /// the journal; `None` if this node's validator is not in the set.
+    fn epoch_state(
+        &self,
+        committed: ParentRef,
+        recent: &[ValidatedBlock],
+    ) -> Option<ConsensusState> {
+        let net = self.parts.net;
+        let validator = &self.current_epoch().validator;
+        let records: Vec<_> = self
+            .journal
+            .recover()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(s, b)| SafetyRecord::from_bytes(&b).ok().map(|r| (s, r)))
+            .collect();
+        let config = SafetyConfig::new(
+            *net.context(),
+            validator.certs().set(),
+            net.id(self.validator),
+        )
+        .ok()?;
+        let recovered = SafetyRules::recover(config, validator.certs(), &records).ok()?;
+        ConsensusState::for_epoch(
+            recovered,
+            validator.certs().root_certificate(),
+            committed,
+            *net.genesis().timing(),
+            TreeLimits::for_protocol(net.genesis().limits()),
+        )
+        .ok()
+        .map(|state| state.with_recent_chain(recent))
+    }
+
+    /// Every epoch up to the one the finalized tip `committed` is in, or
+    /// begins (when it closes an epoch, recording that one as the runtime's
+    /// store does): sets from the durable records, roots from the ledger
+    /// (D-165).
+    fn recover_epochs(&mut self, committed: ParentRef) -> Vec<SimEpoch> {
+        let mut epochs = vec![self.parts.genesis.clone()];
+        let Some(system) = self.executor.system() else {
+            return epochs;
+        };
+        let length = system.epoch_length();
+        let boundary = u64::try_from(self.epoch_sets.len() + 1)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(length);
+        if committed.height.get() == boundary {
+            self.epoch_sets.push(system.next_validators().to_vec());
+        }
+        for (i, entries) in self.epoch_sets.iter().enumerate() {
+            let number = u64::try_from(i + 1).unwrap_or(u64::MAX);
+            let root_height = usize::try_from(number.saturating_mul(length)).unwrap_or(usize::MAX);
+            let Some(root) = root_height.checked_sub(1).and_then(|h| self.ledger.get(h)) else {
+                break;
+            };
+            let Ok(set) = sagittarius_types::ValidatorSet::try_new(
+                sagittarius_types::EpochNumber::new(number),
+                entries.clone(),
+                &sagittarius_crypto::Blake3IdScheme,
+            ) else {
+                break;
+            };
+            epochs.push(SimEpoch::of(
+                self.parts.genesis.validator.for_epoch(&set, root.id()),
+            ));
+        }
+        epochs
     }
 
     /// Sends a sync request to a peer chosen by the fetch ID (so a retry, which
@@ -741,9 +980,23 @@ impl<'a> ConsensusNode<'a> {
             usize::try_from(max_bytes).unwrap_or(usize::MAX),
             |tx: &Vec<u8>| tx.len() + tag,
         );
-        let entries = txs
+        // A set change for the executed epoch goes first while none is
+        // pending; a duplicate is refused as already pending (D-162).
+        let system = self
+            .executor
+            .system()
+            .filter(|s| s.pending().is_none())
+            .map(|s| s.epoch().get());
+        let entries = self
+            .set_changes
             .iter()
-            .map(|tx| sagittarius_types::Transaction::to_entry(tx, context))
+            .filter(|(epoch, _)| max_txs > 0 && Some(*epoch) == system)
+            .map(|(_, entry)| entry.clone())
+            .take(1)
+            .chain(
+                txs.iter()
+                    .map(|tx| sagittarius_types::Transaction::to_entry(tx, context)),
+            )
             .collect();
         let payload = Payload::new(entries)
             .validate(limits)
@@ -787,13 +1040,21 @@ impl<'a> ConsensusNode<'a> {
             block_id: block.id(),
             commitment: sagittarius_types::COMMITMENT_LTHASH,
             state_root: result.state_root,
-            // D-152: the set never changes in the simulator yet (E6.3).
-            next_set_hash: net.genesis().unchanged_next_set_hash(block.height()),
+            // D-152: the set execution chose for the next epoch.
+            next_set_hash: self.executor.boundary_set_hash(block.height()),
         };
+        // D-151 B3: signed for the block's epoch, by a member of its set.
+        let epoch = block.header().epoch;
+        if self
+            .epoch_validator(epoch)
+            .is_none_or(|v| v.certs().set().index_of(&net.id(self.validator)).is_none())
+        {
+            return;
+        }
         let vote = sagittarius_types::StateVote::sign(
             net.signer(self.validator),
             *net.context(),
-            sagittarius_types::EpochNumber::ZERO,
+            epoch,
             claim,
             net.id(self.validator),
         );
@@ -804,12 +1065,15 @@ impl<'a> ConsensusNode<'a> {
     }
 
     fn on_state_vote(&mut self, vote: &sagittarius_types::StateVote) {
-        let certs = self.parts.net.cert_verifier();
+        let Some(validator) = self.epoch_validator(vote.epoch).cloned() else {
+            return;
+        };
+        let certs = validator.certs();
         let Ok(verified) = certs.verify_state_vote(vote) else {
             return;
         };
         let applied = Height::new(self.ledger.len() as u64);
-        let outcome = self.certifier.add(&certs, verified, applied);
+        let outcome = self.certifier.add(certs, verified, applied);
         self.on_certified(outcome);
     }
 
@@ -894,6 +1158,31 @@ impl SimNode for ConsensusNode<'_> {
                 if let Some(program) = self.program.as_mut() {
                     program.incoming(&msg);
                 }
+                // D-151 B3: consensus messages count only in their own
+                // epoch; the next epoch's wait until this node starts it.
+                if let Some(epoch) = msg.epoch() {
+                    let current = self.current_epoch().epoch();
+                    if self.retired || epoch < current {
+                        return;
+                    }
+                    if epoch > current {
+                        // A later epoch's message also tells the current
+                        // reducer that its epoch closed: it syncs up to its
+                        // boundary.
+                        let input = Input::Message {
+                            from: net.id(self.parts.roles.layout[from]),
+                            msg: msg.clone(),
+                            now: self.clock(ctx),
+                        };
+                        self.step(ctx, input);
+                        if epoch.get() == current.get() + 1
+                            && self.next_epoch.len() < NEXT_EPOCH_BUFFER
+                        {
+                            self.next_epoch.push((from, msg));
+                        }
+                        return;
+                    }
+                }
                 if let ConsensusMsg::StateVote(vote) = &msg {
                     if self.state.is_some() {
                         self.on_state_vote(vote);
@@ -971,38 +1260,26 @@ impl SimNode for ConsensusNode<'_> {
     }
 
     fn start(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>) {
-        let net = self.parts.net;
-        let certs = net.cert_verifier();
-        let records: Vec<_> = self
-            .journal
-            .recover()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(s, b)| SafetyRecord::from_bytes(&b).ok().map(|r| (s, r)))
-            .collect();
-        let Ok(config) = SafetyConfig::new(*net.context(), net.set(), net.id(self.validator))
-        else {
+        let Some(mut committed) = self.recover_from_store() else {
             return;
         };
-        let Ok(recovered) = SafetyRules::recover(config, &certs, &records) else {
-            return;
-        };
-        let Some(committed) = self.recover_from_store() else {
-            return;
-        };
-        // D-103: the root's activity, from the last finalized blocks.
+        self.epochs = self.recover_epochs(committed);
+        if self.current_epoch().validator.certs().root() == committed.id {
+            committed.round = Round::ZERO; // D-166: the root ranks as view 0.
+        }
+        // D-103: the root's activity, from the last finalized blocks of
+        // this epoch (D-151 B3).
         let tip = usize::try_from(committed.height.get()).unwrap_or(usize::MAX);
         let window = usize::try_from(sagittarius_consensus::WINDOW).unwrap_or(usize::MAX);
-        let recent = &self.ledger[tip.saturating_sub(window)..tip.min(self.ledger.len())];
-        self.state = ConsensusState::new(
-            recovered,
-            net.genesis().genesis_id(),
-            committed,
-            *net.genesis().timing(),
-            TreeLimits::for_protocol(net.genesis().limits()),
-        )
-        .ok()
-        .map(|state| state.with_recent_chain(recent));
+        let epoch = self.current_epoch().epoch();
+        let recent: Vec<ValidatedBlock> = self.ledger
+            [tip.saturating_sub(window)..tip.min(self.ledger.len())]
+            .iter()
+            .filter(|b| b.header().epoch == epoch)
+            .cloned()
+            .collect();
+        self.state = self.epoch_state(committed, &recent);
+        self.retired = self.state.is_none() && epoch != sagittarius_types::EpochNumber::ZERO;
         self.timers.clear();
         self.flush_votes(ctx);
         self.step(ctx, Input::Start);
@@ -1021,6 +1298,35 @@ pub(crate) fn root_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
                     b: y.index,
                 });
             }
+        }
+    }
+    out
+}
+
+/// D-151 B1, B2: on a version 2 chain the block at height h is of epoch
+/// (h - 1) / L, so no suffix block is ever final.
+pub(crate) fn epoch_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for node in nodes {
+        let Some(length) = node
+            .parts
+            .net
+            .genesis()
+            .epoch_length()
+            .filter(|_| node.parts.net.context().is_v2())
+        else {
+            continue;
+        };
+        if let Some(block) = node
+            .ledger
+            .iter()
+            .find(|b| b.header().epoch.get() != (b.height().get() - 1) / length)
+        {
+            out.push(Violation::WrongEpoch {
+                node: node.index,
+                height: block.height().get(),
+                epoch: block.header().epoch.get(),
+            });
         }
     }
     out
@@ -1077,20 +1383,30 @@ pub(crate) fn signing_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation>
     }
     let mut out = Vec::new();
     for (validator, signed) in by_validator {
-        let mut votes: BTreeMap<u64, BlockId> = BTreeMap::new();
-        let mut proposals: BTreeMap<u64, BlockId> = BTreeMap::new();
+        // Views restart in each epoch (D-151 B3): a slot is (epoch, view).
+        let mut votes: BTreeMap<(u64, u64), BlockId> = BTreeMap::new();
+        let mut proposals: BTreeMap<(u64, u64), BlockId> = BTreeMap::new();
         let mut reported = BTreeSet::new();
         for a in signed {
-            let (kind, view, block, seen) = match a {
-                Authorization::Vote(s) => ("vote", s.view.get(), s.block_id, &mut votes),
-                Authorization::Proposal(s) => {
-                    ("proposal", s.round.get(), s.block_id, &mut proposals)
-                }
+            let (kind, slot, block, seen) = match a {
+                Authorization::Vote(s) => (
+                    "vote",
+                    (s.epoch.get(), s.view.get()),
+                    s.block_id,
+                    &mut votes,
+                ),
+                Authorization::Proposal(s) => (
+                    "proposal",
+                    (s.epoch.get(), s.round.get()),
+                    s.block_id,
+                    &mut proposals,
+                ),
                 _ => continue,
             };
-            if let Some(previous) = seen.insert(view, block)
+            let view = slot.1;
+            if let Some(previous) = seen.insert(slot, block)
                 && previous != block
-                && reported.insert((kind, view))
+                && reported.insert((kind, slot))
             {
                 out.push(Violation::DoubleSign {
                     validator,

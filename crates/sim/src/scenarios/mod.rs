@@ -58,6 +58,12 @@ pub struct Outcome {
     /// Proposals honest nodes refused for a timestamp too far ahead of their
     /// clock (D-138), the last 64 per node at most.
     pub clock_refusals: usize,
+    /// The voting powers, in set order, of each epoch the node with the
+    /// shortest ledger has run (D-165).
+    pub epoch_powers: Vec<Vec<u64>>,
+    /// Finality batches, over honest nodes, whose commit proof bridged
+    /// suffix blocks above an epoch boundary (D-168).
+    pub bridged: u64,
 }
 
 impl Outcome {
@@ -68,7 +74,8 @@ impl Outcome {
 
 /// Collects the cross-node invariants every scenario checks at the end,
 /// over honest nodes only (D-49): no node-local violation or halt, committed
-/// prefixes and state roots agree, no honest validator signed conflicting
+/// prefixes and state roots agree, every finalized block is of its height's
+/// epoch, no honest validator signed conflicting
 /// statements, and no certificate counts an honest vote that was never
 /// signed. Byzantine validators may do anything; see [`equivocations`].
 pub fn check<Net: Network<ConsensusMsg>>(
@@ -85,6 +92,7 @@ pub fn check<Net: Network<ConsensusMsg>>(
     violations.extend(consensus::prefix_violations(&nodes));
     violations.extend(consensus::signing_violations(&nodes));
     violations.extend(consensus::root_violations(&nodes));
+    violations.extend(consensus::epoch_violations(&nodes));
     violations.extend(consensus::certificate_violations(&nodes));
     violations.extend(consensus::attribution_violations(&nodes));
     violations
@@ -140,7 +148,11 @@ where
 /// - `version = n`: protocol version `n` (D-154), the builder's default
 ///   otherwise; version 2 stamps blocks and tags payload entries;
 /// - `skew.N = ms`: node `N`'s clock offset from virtual time, signed
-///   (D-156).
+///   (D-156);
+/// - `set_change.E = p,...` (version 2): while epoch `E` has no pending set,
+///   every proposer puts a set change to the next epoch at the front of its
+///   batches, with the same keys at powers `p` (in set order, by ID) and
+///   signed by every validator of epoch `E` (D-149, D-161).
 ///
 /// Scenarios:
 /// - `healthy`: fixed `delay_ms`.
@@ -203,6 +215,7 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
         slow: node_values(fixture, "slow.", powers.len())?,
         skew: node_values(fixture, "skew.", powers.len())?,
         min_led: node_values(fixture, "min_led.", powers.len())?,
+        set_changes: set_changes_from_fixture(fixture, powers.len())?,
     };
     let parts = setup.parts_with(roles);
     match run.scenario.as_str() {
@@ -283,6 +296,63 @@ fn node_values<T: std::str::FromStr>(
         .collect()
 }
 
+fn set_changes_from_fixture(
+    fixture: &Fixture,
+    validators: usize,
+) -> Result<Vec<(u64, Vec<u64>)>, FixtureError> {
+    fixture
+        .entries_with_prefix("set_change.")
+        .map(|(key, value)| {
+            let epoch = key["set_change.".len()..].parse::<u64>().ok();
+            let powers: Option<Vec<u64>> =
+                value.split(',').map(|p| p.trim().parse().ok()).collect();
+            match (epoch, powers) {
+                (Some(epoch), Some(powers)) if powers.len() == validators => Ok((epoch, powers)),
+                _ => Err(invalid(key, value)),
+            }
+        })
+        .collect()
+}
+
+/// The payload entry of a set change to epoch `epoch + 1`: the validators of
+/// `net` at `powers`, signed by all of them over epoch `epoch`'s statement.
+fn set_change_entry(net: &sagittarius_testkit::TestNetwork, epoch: u64, powers: &[u64]) -> Vec<u8> {
+    use sagittarius_types::{Encode, EpochNumber, SetChange, SignerBitmap, ValidatorEntry};
+    let mut validators: Vec<ValidatorEntry> = net
+        .set()
+        .validators()
+        .iter()
+        .zip(powers)
+        .map(|(v, &power)| ValidatorEntry {
+            id: v.id(),
+            public_key: *v.public_key(),
+            voting_power: sagittarius_types::VotingPower::new(power),
+        })
+        .collect();
+    validators.sort_by_key(|e| e.id);
+    let count = net.set().len();
+    let unsigned = SetChange {
+        next_epoch: EpochNumber::new(epoch + 1),
+        validators,
+        signers: SignerBitmap::from_indices(0..count, count).unwrap_or_else(|_| unreachable!()),
+        signatures: Vec::new(),
+    };
+    let statement = unsigned.statement(
+        *net.context(),
+        EpochNumber::new(epoch),
+        &sagittarius_crypto::Blake3Hasher,
+    );
+    let change = SetChange {
+        signatures: (0..count)
+            .map(|i| sagittarius_types::Statement::sign_with(&statement, net.signer(i)))
+            .collect(),
+        ..unsigned
+    };
+    let mut out = vec![sagittarius_types::ENTRY_SET_CHANGE];
+    change.encode(&mut out);
+    out
+}
+
 /// A node's crash and optional restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crash {
@@ -329,6 +399,8 @@ struct Run {
     /// share of the finalized blocks in its D-13 views after the activity
     /// window (D-104).
     min_led: Vec<(NodeIndex, u32)>,
+    /// `set_change.E = powers`: the new powers proposed during epoch `E`.
+    set_changes: Vec<(u64, Vec<u64>)>,
 }
 
 impl Run {
@@ -461,6 +533,32 @@ impl Run {
         (stop, monitor, liveness_ms)
     }
 
+    /// Hands each node its fixture settings: Byzantine programs, slowness,
+    /// clock skew and set changes to propose.
+    fn configure<Net: Network<ConsensusMsg>>(
+        &mut self,
+        cluster: &mut Cluster<ConsensusNode<'_>, Net>,
+        parts: &Parts<'_>,
+    ) {
+        for (node, program) in std::mem::take(&mut self.programs) {
+            cluster.node_mut(node).set_program(program);
+        }
+        for &(node, ms) in &self.slow {
+            cluster.node_mut(node).slow_ms = ms;
+        }
+        for &(node, ms) in &self.skew {
+            cluster.node_mut(node).clock_skew_ms = ms;
+        }
+        let set_changes: Vec<(u64, Vec<u8>)> = self
+            .set_changes
+            .iter()
+            .map(|(epoch, powers)| (*epoch, set_change_entry(parts.net, *epoch, powers)))
+            .collect();
+        for i in 0..cluster.len() {
+            cluster.node_mut(i).set_changes.clone_from(&set_changes);
+        }
+    }
+
     fn execute<Net: Network<ConsensusMsg>>(
         mut self,
         parts: &Parts<'_>,
@@ -492,15 +590,7 @@ impl Run {
             }
             _ => None,
         };
-        for (node, program) in std::mem::take(&mut self.programs) {
-            cluster.node_mut(node).set_program(program);
-        }
-        for &(node, ms) in &self.slow {
-            cluster.node_mut(node).slow_ms = ms;
-        }
-        for &(node, ms) in &self.skew {
-            cluster.node_mut(node).clock_skew_ms = ms;
-        }
+        self.configure(&mut cluster, parts);
         for i in 0..cluster.len() {
             cluster.start(i);
         }
@@ -558,6 +648,12 @@ impl Run {
                 .nodes()
                 .filter(|n| !n.byzantine)
                 .map(ConsensusNode::clock_refusals)
+                .sum(),
+            epoch_powers: shortest.map_or_else(Vec::new, ConsensusNode::epoch_powers),
+            bridged: cluster
+                .nodes()
+                .filter(|n| !n.byzantine)
+                .map(|n| n.bridged)
                 .sum(),
         }
     }

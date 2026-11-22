@@ -18,10 +18,10 @@ use sagittarius_safety::{
 use sagittarius_types::{
     Block, BlockHeader, BlockId, BlockValidator, CommitId, CommitProof, ConsensusMsg, Encode,
     ExecutionResult, FetchId, Hasher, Height, InlinePayload, IntentId, JournalSequence,
-    MAX_CLOCK_AHEAD, Millis, NewView, ParentCertificate, ParentRef, Proposal, QuorumCertificate,
-    RequestId, Round, SignatureBytes, SyncKind, SyncRequest, SyncResponse, Timeout, TimeoutMsg,
-    TimerId, Timing, TimingError, ValidatedBlock, ValidatedProposal, ValidatorId, VerifiedParent,
-    VerifiedQc, VerifiedTc, VerifiedVote, Verifier,
+    MAX_CLOCK_AHEAD, Millis, NewView, ParentCertificate, ParentRef, Payload, Proposal,
+    QuorumCertificate, RequestId, Round, SignatureBytes, SyncKind, SyncRequest, SyncResponse,
+    Timeout, TimeoutMsg, TimerId, Timing, TimingError, ValidatedBlock, ValidatedProposal,
+    ValidatorId, VerifiedParent, VerifiedQc, VerifiedTc, VerifiedVote, Verifier,
 };
 
 use crate::reputation::{Activity, ChainMeta, Reputation, on_track_leader};
@@ -127,6 +127,13 @@ pub enum Effect {
     /// H1: the node stopped voting, proposing, and timing out. For operators.
     /// Emitted again at `Start` when the recovered safety state holds a halt.
     Halted(HaltEvidence),
+    /// The epoch's closing block `closing` is final and durable, and handed
+    /// to execution just before (D-151 B2, D-165): this reducer no longer
+    /// proposes, votes or times out. Once execution has applied `closing`,
+    /// the runtime starts the next epoch's reducer on it.
+    EpochClosed {
+        closing: ParentRef,
+    },
 }
 
 /// What a finality batch stores: the blocks, in ascending height, and the
@@ -138,6 +145,9 @@ pub struct FinalityRecord {
     pub tip_qc: VerifiedQc,
     pub child: Box<ValidatedBlock>,
     pub child_qc: VerifiedQc,
+    /// Suffix blocks between the batch's last block and the committed one,
+    /// at an epoch's boundary (D-151 B1, D-168); empty otherwise.
+    pub bridge: Vec<ValidatedBlock>,
 }
 
 impl FinalityRecord {
@@ -147,6 +157,7 @@ impl FinalityRecord {
             tip_qc: self.tip_qc.clone(),
             child: (*self.child).clone(),
             child_qc: self.child_qc.clone(),
+            bridge: self.bridge.clone(),
         }
     }
 }
@@ -221,6 +232,9 @@ pub struct ConsensusState {
     /// After a range that committed nothing, range sync waits for a
     /// proposal above this height.
     range_paused: Height,
+    /// A message from a later epoch arrived: this epoch is closed elsewhere,
+    /// so range sync runs up to the boundary (D-151 B3).
+    epoch_ahead: bool,
     /// Finality batches handed to storage, in order.
     finality: BTreeMap<CommitId, (BlockId, Vec<ValidatedBlock>)>,
     /// The tip of the last batch handed to storage (or the committed tip).
@@ -230,6 +244,9 @@ pub struct ConsensusState {
     /// The last execution result reported.
     applied: Option<ExecutionResult>,
     halt: Option<HaltEvidence>,
+    /// The epoch's closing block, once final (D-151 B2): the reducer stops
+    /// acting in the epoch.
+    closed: Option<ParentRef>,
     started: bool,
     /// QCs this node formed as the second collector (D-98), by view, waiting
     /// Δ to see whether the first collector moved the view on.
@@ -264,6 +281,25 @@ impl ConsensusState {
         timing: Timing,
         limits: TreeLimits,
     ) -> Result<Self, TimingError> {
+        Self::for_epoch(
+            recovered,
+            VerifiedParent::Genesis { genesis_id },
+            committed,
+            timing,
+            limits,
+        )
+    }
+
+    /// State for an epoch whose first block is justified by `root_cert`
+    /// (D-166): genesis for epoch 0, else the epoch start on its root, the
+    /// closing block of the epoch before, which `committed` then is.
+    pub fn for_epoch(
+        recovered: Recovered,
+        root_cert: VerifiedParent,
+        committed: ParentRef,
+        timing: Timing,
+        limits: TreeLimits,
+    ) -> Result<Self, TimingError> {
         let Recovered { rules, resume } = recovered;
         let self_id = rules.config().self_id();
         // H1 survives a restart: a durable halt keeps the node halted until
@@ -282,7 +318,7 @@ impl ConsensusState {
             self_id,
             pacemaker: Pacemaker::new(PacemakerConfig::new(timing, self_id)?),
             safety: rules,
-            tree: BlockTree::rooted_at(genesis_id, committed, limits),
+            tree: BlockTree::rooted_at_epoch(root_cert, committed, limits),
             votes: VoteCollector::default(),
             intents,
             resume,
@@ -293,12 +329,14 @@ impl ConsensusState {
             next_range: 0,
             range_target: committed.height,
             range_paused: committed.height,
+            epoch_ahead: false,
             finality: BTreeMap::new(),
             finality_tip: committed,
             next_commit: CommitId::new(1),
             next_request: RequestId::new(1),
             applied: None,
             halt,
+            closed: None,
             started: false,
             lock_refusals: Vec::new(),
             clock: Millis::ZERO,
@@ -351,6 +389,11 @@ impl ConsensusState {
         self.halt.as_ref()
     }
 
+    /// The epoch's closing block, once it is final (D-151 B2).
+    pub fn closed(&self) -> Option<ParentRef> {
+        self.closed
+    }
+
     /// The tip of the finalized chain as acknowledged by storage.
     pub fn committed(&self) -> ParentRef {
         self.tree.committed()
@@ -388,14 +431,28 @@ impl ConsensusState {
 
 /// The reducer's fixed collaborators for one epoch: block and certificate
 /// validation, and the leader schedule. Shared by every node in a simulation.
-pub struct Engine<'a, H, V, L> {
-    validator: &'a BlockValidator<'a, H, V>,
-    leaders: &'a L,
+/// Owns its epoch's block validator and leader schedule (D-165), so a
+/// runtime can keep one per epoch.
+pub struct Engine<H, V, L> {
+    validator: BlockValidator<H, V>,
+    leaders: L,
 }
 
-impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
-    pub fn new(validator: &'a BlockValidator<'a, H, V>, leaders: &'a L) -> Self {
-        Self { validator, leaders }
+impl<H: Hasher, V: Verifier, L: LeaderSchedule> Engine<H, V, L> {
+    pub fn new(validator: &BlockValidator<H, V>, leaders: L) -> Self {
+        Self {
+            validator: validator.clone(),
+            leaders,
+        }
+    }
+
+    /// The block validator of this engine's epoch.
+    pub fn validator(&self) -> &BlockValidator<H, V> {
+        &self.validator
+    }
+
+    pub fn leaders(&self) -> &L {
+        &self.leaders
     }
 
     /// The pure form: consumes the state and returns the next one.
@@ -462,7 +519,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
 
     fn view_leaders<'s>(&'s self, tree: &'s BlockTree) -> ViewLeaders<'s, L> {
         ViewLeaders {
-            schedule: self.leaders,
+            schedule: &self.leaders,
             set: self.validator.certs().set(),
             tree,
         }
@@ -477,7 +534,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
 
     fn rule(&self) -> Reputation<'_, L> {
         Reputation {
-            schedule: self.leaders,
+            schedule: &self.leaders,
             set: self.validator.certs().set(),
         }
     }
@@ -492,7 +549,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
     fn on_track(&self, tree: &BlockTree, view: Round, parent: &BlockId) -> Option<ValidatorId> {
         let meta = tree.chain_meta(parent)?;
         Some(on_track_leader(
-            self.leaders,
+            &self.leaders,
             self.validator.certs().set(),
             view,
             &meta,
@@ -544,6 +601,15 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             | ConsensusMsg::StateVote(_)
             | ConsensusMsg::SnapshotRequest(_)
             | ConsensusMsg::SnapshotResponse(_) => {}
+            // D-151 B3: a later epoch's message is not for this reducer, but
+            // it shows that this epoch closed: fetch up to the closing block.
+            _ if msg.epoch().is_some_and(|epoch| epoch > certs.set().epoch()) => {
+                if let Some(boundary) = self.validator.boundary() {
+                    st.epoch_ahead = true;
+                    st.range_target = st.range_target.max(boundary);
+                    self.range_sync(st, out);
+                }
+            }
             ConsensusMsg::Proposal(proposal) => {
                 if proposal.block.header.height > st.range_target {
                     st.range_target = proposal.block.header.height;
@@ -551,7 +617,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 }
                 let events = st
                     .tree
-                    .receive_proposal(*proposal, &self.rule(), self.validator);
+                    .receive_proposal(*proposal, &self.rule(), &self.validator);
                 self.tree_events(st, events, out);
             }
             ConsensusMsg::Vote(vote) => {
@@ -739,10 +805,16 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
     fn range_sync(&self, st: &mut ConsensusState, out: &mut Vec<Effect>) {
         let max = self.validator.limits().max_sync_blocks;
         let tip = st.finality_tip.height;
+        // Behind a closed epoch, any gap counts, and each later-epoch message
+        // may retry (another peer) until the closing block is final.
+        let closing = st.epoch_ahead
+            && st.closed.is_none()
+            && self.validator.boundary().is_some_and(|b| tip < b);
         if st.range.is_some()
             || st.halt.is_some()
-            || st.range_target <= st.range_paused
-            || st.range_target.get() <= tip.get().saturating_add(u64::from(max / 2))
+            || (!closing
+                && (st.range_target <= st.range_paused
+                    || st.range_target.get() <= tip.get().saturating_add(u64::from(max / 2))))
         {
             return;
         }
@@ -780,7 +852,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         if let Some(child_qc) = child_qc {
             let events = st
                 .tree
-                .receive_committed(response.blocks, &self.rule(), self.validator);
+                .receive_committed(response.blocks, &self.rule(), &self.validator);
             self.tree_events(st, events, out);
             let events = st.tree.observe_qc(&child_qc);
             self.tree_events(st, events, out);
@@ -862,7 +934,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
     ) {
         let events = st
             .tree
-            .receive_fetched(response.blocks, &self.rule(), self.validator);
+            .receive_fetched(response.blocks, &self.rule(), &self.validator);
         self.tree_events(st, events, out);
         if let Some(qc) = response.tip_qc
             && let Ok(qc) = self.validator.certs().verify_qc(&qc)
@@ -962,6 +1034,9 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         }
         let block = proposal.block();
         st.proposal_seen = st.proposal_seen.max(block.round());
+        if st.closed.is_some() {
+            return; // D-151 B2: the epoch is over for this node.
+        }
         // D-138: no vote for a block whose time is too far ahead of this
         // node's clock. It stays in the tree: a quorum may still certify it.
         if let Some(timestamp) = block.timestamp()
@@ -1016,19 +1091,37 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         let Ok(path) = st.tree.commit_path(&tip) else {
             return;
         };
-        let blocks: Vec<ValidatedBlock> = path
+        let mut blocks: Vec<ValidatedBlock> = path
             .iter()
             .filter_map(|id| st.tree.get(id))
             .filter(|b| b.height() > finalized.height)
             .cloned()
             .collect();
-        let Some(tip_ref) = st.tree.parent_ref(&tip) else {
+        // D-151 B1: the epoch finalizes nothing above its boundary; a commit
+        // of a suffix block finalizes its ancestors up to the boundary, and
+        // the suffix blocks become the proof's bridge (D-168).
+        let boundary = self.validator.boundary();
+        let bridge = match boundary {
+            Some(boundary) => {
+                let at = blocks.partition_point(|b| b.height() <= boundary);
+                blocks.split_off(at)
+            }
+            None => Vec::new(),
+        };
+        let Some(last) = blocks.last() else {
+            return; // The boundary block is already final.
+        };
+        let last = last.id();
+        let Some(tip_ref) = st.tree.parent_ref(&last) else {
             return;
         };
         let commit = st.next_commit;
         st.next_commit = commit.checked_next().unwrap_or(commit);
         st.finality_tip = tip_ref;
-        st.finality.insert(commit, (tip, blocks.clone()));
+        st.finality.insert(commit, (last, blocks.clone()));
+        if boundary == Some(tip_ref.height) {
+            self.close(st, tip_ref, out);
+        }
         out.push(Effect::PersistFinality {
             commit,
             record: FinalityRecord {
@@ -1036,8 +1129,19 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 tip_qc,
                 child: Box::new(child_block),
                 child_qc,
+                bridge,
             },
         });
+    }
+
+    /// D-151 B2: the closing block is final; stop acting in this epoch.
+    /// Validators that missed the closing commit catch up by range sync once
+    /// they see the next epoch's messages (D-169).
+    fn close(&self, st: &mut ConsensusState, closing: ParentRef, out: &mut Vec<Effect>) {
+        st.closed = Some(closing);
+        st.proposing = None;
+        let actions = st.pacemaker.halt();
+        self.pacemaker_actions(st, actions, out);
     }
 
     /// Evidence that committing `tip` would replace finalized history.
@@ -1064,7 +1168,14 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
         if st.tree.mark_committed(&tip).is_err() {
             return;
         }
+        let last = blocks.last().map(ValidatedBlock::as_parent);
         out.push(Effect::ApplyCommitted { commit, blocks });
+        if let Some(closing) = st.closed
+            && last == Some(closing)
+        {
+            out.push(Effect::EpochClosed { closing });
+            return;
+        }
         self.range_sync(st, out);
         // Keep a sync window of committed blocks, plus the lock and high_qc blocks.
         let committed = st.tree.committed().height;
@@ -1144,7 +1255,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
     // ----- proposing (P2) ------------------------------------------------
 
     fn start_proposal(&self, st: &mut ConsensusState, view: Round, out: &mut Vec<Effect>) {
-        if st.halt.is_some() {
+        if st.halt.is_some() || st.closed.is_some() {
             return;
         }
         let request = st.next_request;
@@ -1163,11 +1274,18 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
             waiting,
         });
         let limits = self.validator.limits();
+        let parent = st.tree.high_qc().block_id();
+        // D-151 B1: a suffix block is empty, so ask for nothing.
+        let suffix = self.validator.boundary().is_some_and(|boundary| {
+            st.tree
+                .parent_ref(&parent)
+                .is_some_and(|p| p.height >= boundary)
+        });
         out.push(Effect::RequestBatch {
             request,
-            parent: st.tree.high_qc().block_id(),
-            max_txs: limits.max_block_txs,
-            max_bytes: limits.max_payload_bytes,
+            parent,
+            max_txs: if suffix { 0 } else { limits.max_block_txs },
+            max_bytes: if suffix { 0 } else { limits.max_payload_bytes },
         });
     }
 
@@ -1264,11 +1382,18 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                         |full| ParentCertificate::Quorum(full.qc().clone()),
                     )
             }
-            VerifiedParent::Genesis { .. } => high_qc.to_raw(),
+            VerifiedParent::Genesis { .. } | VerifiedParent::EpochStart { .. } => high_qc.to_raw(),
         };
         st.proposing = None;
         let Some(height) = parent.height.checked_next() else {
             return;
+        };
+        // D-151 B1: blocks above the epoch's boundary are empty.
+        let payload = match self.validator.boundary() {
+            Some(boundary) if height > boundary => Payload::default()
+                .validate(self.validator.limits())
+                .unwrap_or(payload),
+            _ => payload,
         };
         let certs = self.validator.certs();
         // D-138: the proposer's clock, kept above the parent's timestamp.
@@ -1401,7 +1526,7 @@ impl<'a, H: Hasher, V: Verifier, L: LeaderSchedule> Engine<'a, H, V, L> {
                 ))));
                 let events = st
                     .tree
-                    .receive_proposal(proposal, &self.rule(), self.validator);
+                    .receive_proposal(proposal, &self.rule(), &self.validator);
                 self.tree_events(st, events, out);
             }
             Purpose::Halt | Purpose::Discard => {}

@@ -77,18 +77,21 @@ pub struct TimeoutCertificate {
     pub proof: CertificateProof,
 }
 
-/// A block's `justify`: tag `0x00` for the genesis certificate, `0x01` for a QC.
+/// A block's `justify`: tag `0x00` for the genesis certificate, `0x01` for a
+/// QC, `0x02 ‖ epoch` for the start of epoch `epoch > 0` (D-166), pinned like
+/// genesis to that epoch's root, the closing block of the epoch before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParentCertificate {
     Genesis,
     Quorum(QuorumCertificate),
+    EpochStart(EpochNumber),
 }
 
 impl ParentCertificate {
-    /// View of the certificate; genesis is view 0.
+    /// View of the certificate; genesis and epoch starts are view 0.
     pub fn view(&self) -> Round {
         match self {
-            Self::Genesis => Round::ZERO,
+            Self::Genesis | Self::EpochStart(_) => Round::ZERO,
             Self::Quorum(qc) => qc.view,
         }
     }
@@ -153,6 +156,10 @@ impl Encode for ParentCertificate {
                 out.push(1);
                 qc.encode(out);
             }
+            Self::EpochStart(epoch) => {
+                out.push(2);
+                epoch.encode(out);
+            }
         }
     }
 }
@@ -162,6 +169,11 @@ impl Decode for ParentCertificate {
         match u8::decode(reader)? {
             0 => Ok(Self::Genesis),
             1 => QuorumCertificate::decode(reader).map(Self::Quorum),
+            // Epoch 0 starts with the genesis certificate: one encoding each.
+            2 => match EpochNumber::decode(reader)? {
+                EpochNumber::ZERO => Err(DecodeError::Invalid("epoch start of epoch 0")),
+                epoch => Ok(Self::EpochStart(epoch)),
+            },
             tag => Err(DecodeError::InvalidTag {
                 type_name: "ParentCertificate",
                 tag,
@@ -253,7 +265,9 @@ pub enum CertError {
         index: usize,
     },
     UnknownValidator(ValidatorId),
-    /// The genesis certificate justifies only a child of the genesis block.
+    /// The genesis certificate justifies only a child of the genesis block,
+    /// an epoch start only a child of its epoch's root (D-166), and each only
+    /// in its own epoch.
     GenesisMismatch,
     /// The certificate is for a different block than the one it must certify.
     WrongBlock {
@@ -285,7 +299,9 @@ impl fmt::Display for CertError {
             }
             Self::BadSignature { index } => write!(f, "bad signature from validator {index}"),
             Self::UnknownValidator(id) => write!(f, "unknown validator {id}"),
-            Self::GenesisMismatch => write!(f, "genesis certificate for a non-genesis parent"),
+            Self::GenesisMismatch => {
+                write!(f, "root certificate for another parent or epoch")
+            }
             Self::WrongBlock { expected, found } => {
                 write!(f, "certificate for block {found}, expected {expected}")
             }
@@ -368,14 +384,21 @@ impl VerifiedTc {
 /// A verified `justify`. The genesis variant is pinned to the genesis block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifiedParent {
-    Genesis { genesis_id: BlockId },
+    Genesis {
+        genesis_id: BlockId,
+    },
     Quorum(VerifiedQc),
+    /// The start of `epoch` on its root (D-166).
+    EpochStart {
+        root: BlockId,
+        epoch: EpochNumber,
+    },
 }
 
 impl VerifiedParent {
     pub fn view(&self) -> Round {
         match self {
-            Self::Genesis { .. } => Round::ZERO,
+            Self::Genesis { .. } | Self::EpochStart { .. } => Round::ZERO,
             Self::Quorum(qc) => qc.view(),
         }
     }
@@ -383,6 +406,7 @@ impl VerifiedParent {
     pub fn block_id(&self) -> BlockId {
         match self {
             Self::Genesis { genesis_id } => *genesis_id,
+            Self::EpochStart { root, .. } => *root,
             Self::Quorum(qc) => qc.block_id(),
         }
     }
@@ -390,8 +414,15 @@ impl VerifiedParent {
     pub fn to_raw(&self) -> ParentCertificate {
         match self {
             Self::Genesis { .. } => ParentCertificate::Genesis,
+            Self::EpochStart { epoch, .. } => ParentCertificate::EpochStart(*epoch),
             Self::Quorum(qc) => ParentCertificate::Quorum(qc.qc.clone()),
         }
+    }
+
+    /// Whether this is an epoch's root certificate (genesis or an epoch
+    /// start), view 0.
+    pub fn is_root(&self) -> bool {
+        !matches!(self, Self::Quorum(_))
     }
 }
 
@@ -456,42 +487,93 @@ impl VerifiedTimeout {
 }
 
 /// Verifies certificates and signed messages for one epoch.
-pub struct CertVerifier<'a, V> {
+/// Owns its set and verifier (D-165): cheap clones, so a runtime can hold
+/// one per epoch.
+#[derive(Clone, Debug)]
+pub struct CertVerifier<V> {
     context: ProtocolContext,
-    set: &'a ValidatorSet,
+    set: ValidatorSet,
     genesis_id: BlockId,
-    verifier: &'a V,
+    /// The epoch's root: genesis for epoch 0, else the closing block of the
+    /// epoch before (D-166).
+    root: BlockId,
+    verifier: V,
 }
 
-impl<'a, V: Verifier> CertVerifier<'a, V> {
+impl<V: Verifier> CertVerifier<V> {
     pub fn new(
         context: ProtocolContext,
-        set: &'a ValidatorSet,
+        set: &ValidatorSet,
         genesis_id: BlockId,
-        verifier: &'a V,
+        verifier: &V,
     ) -> Self {
         Self {
             context,
-            set,
+            set: set.clone(),
             genesis_id,
-            verifier,
+            root: genesis_id,
+            verifier: verifier.clone(),
         }
+    }
+
+    /// The verifier of the epoch `set` runs, rooted at `root` (D-165,
+    /// D-166): same chain, context and verifier.
+    #[must_use]
+    pub fn for_epoch(&self, set: &ValidatorSet, root: BlockId) -> Self {
+        Self {
+            context: self.context,
+            set: set.clone(),
+            genesis_id: self.genesis_id,
+            root: if set.epoch() == EpochNumber::ZERO {
+                self.genesis_id
+            } else {
+                root
+            },
+            verifier: self.verifier.clone(),
+        }
+    }
+
+    /// The epoch's root block: genesis for epoch 0.
+    pub fn root(&self) -> BlockId {
+        self.root
+    }
+
+    /// The certificate that justifies the epoch's first block (D-166).
+    pub fn root_certificate(&self) -> VerifiedParent {
+        if self.set.epoch() == EpochNumber::ZERO {
+            VerifiedParent::Genesis {
+                genesis_id: self.genesis_id,
+            }
+        } else {
+            VerifiedParent::EpochStart {
+                root: self.root,
+                epoch: self.set.epoch(),
+            }
+        }
+    }
+
+    /// `cert` as this epoch's root certificate, if it is one.
+    fn root_cert(&self, cert: &ParentCertificate) -> Option<VerifiedParent> {
+        (cert.view() == Round::ZERO
+            && !matches!(cert, ParentCertificate::Quorum(_))
+            && *cert == self.root_certificate().to_raw())
+        .then(|| self.root_certificate())
     }
 
     pub fn context(&self) -> &ProtocolContext {
         &self.context
     }
 
-    pub fn set(&self) -> &'a ValidatorSet {
-        self.set
+    pub fn set(&self) -> &ValidatorSet {
+        &self.set
     }
 
     pub fn genesis_id(&self) -> BlockId {
         self.genesis_id
     }
 
-    pub fn verifier(&self) -> &'a V {
-        self.verifier
+    pub fn verifier(&self) -> &V {
+        &self.verifier
     }
 
     pub fn verify_qc(&self, qc: &QuorumCertificate) -> Result<VerifiedQc, CertError> {
@@ -531,9 +613,9 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         cert: &ParentCertificate,
     ) -> Result<VerifiedParent, CertError> {
         match cert {
-            ParentCertificate::Genesis => Ok(VerifiedParent::Genesis {
-                genesis_id: self.genesis_id,
-            }),
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_) => {
+                self.root_cert(cert).ok_or(CertError::GenesisMismatch)
+            }
             ParentCertificate::Quorum(qc) => self.verify_qc(qc).map(VerifiedParent::Quorum),
         }
     }
@@ -545,7 +627,9 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         parent_id: &BlockId,
     ) -> Result<VerifiedParent, CertError> {
         match cert {
-            ParentCertificate::Genesis if *parent_id != self.genesis_id => {
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_)
+                if *parent_id != self.root =>
+            {
                 Err(CertError::GenesisMismatch)
             }
             ParentCertificate::Quorum(qc) if qc.block_id != *parent_id => {
@@ -725,12 +809,14 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         parent_id: &BlockId,
     ) -> Result<VerifiedParent, CertError> {
         match cert {
-            ParentCertificate::Genesis if *parent_id != self.genesis_id => {
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_)
+                if *parent_id != self.root =>
+            {
                 Err(CertError::GenesisMismatch)
             }
-            ParentCertificate::Genesis => Ok(VerifiedParent::Genesis {
-                genesis_id: self.genesis_id,
-            }),
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_) => {
+                self.root_cert(cert).ok_or(CertError::GenesisMismatch)
+            }
             ParentCertificate::Quorum(qc) if qc.block_id != *parent_id => {
                 Err(CertError::WrongBlock {
                     expected: *parent_id,
@@ -822,7 +908,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
     ) -> Result<(), CertError> {
         statement
             .verify_with(
-                self.verifier,
+                &self.verifier,
                 self.set.validators()[index].public_key(),
                 signature,
             )
@@ -1382,11 +1468,18 @@ mod tests {
             decode_exact::<ParentCertificate>(&[0], LIMITS),
             Ok(ParentCertificate::Genesis)
         );
+        // D-166: tag 2 is an epoch start, for an epoch above 0.
+        let start = ParentCertificate::EpochStart(EpochNumber::new(3));
+        let bytes = start.to_canonical_bytes();
+        assert_eq!(bytes, [2, 0, 0, 0, 0, 0, 0, 0, 3]);
+        assert_eq!(decode_exact::<ParentCertificate>(&bytes, LIMITS), Ok(start));
+        assert!(decode_exact::<ParentCertificate>(&[2], LIMITS).is_err());
+        assert!(decode_exact::<ParentCertificate>(&[2, 0, 0, 0, 0, 0, 0, 0, 0], LIMITS).is_err());
         assert_eq!(
-            decode_exact::<ParentCertificate>(&[2], LIMITS),
+            decode_exact::<ParentCertificate>(&[3], LIMITS),
             Err(DecodeError::InvalidTag {
                 type_name: "ParentCertificate",
-                tag: 2
+                tag: 3
             })
         );
 

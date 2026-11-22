@@ -11,7 +11,9 @@ use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::params::{DecodeWith, Wire, bounded_len};
 use crate::payload::Payload;
-use crate::primitives::{BlockId, Height, RequestId, Round, SignatureBytes, ValidatorId};
+use crate::primitives::{
+    BlockId, EpochNumber, Height, RequestId, Round, SignatureBytes, ValidatorId,
+};
 use crate::scheme::{Hasher, Signer, Verifier};
 use crate::statement::{ProposalStatement, Statement};
 
@@ -175,7 +177,7 @@ impl ValidatedProposal {
     }
 }
 
-impl<H: Hasher, V: Verifier> BlockValidator<'_, H, V> {
+impl<H: Hasher, V: Verifier> BlockValidator<H, V> {
     /// Checks only that `leader(round)` signed this header, which needs no
     /// parent. Lets a node buffer a proposal whose parent it has not seen yet
     /// without buffering unsigned data; [`Self::validate_signed_proposal`]
@@ -372,7 +374,7 @@ impl VerifiedNewView {
     }
 }
 
-impl<V: Verifier> CertVerifier<'_, V> {
+impl<V: Verifier> CertVerifier<V> {
     pub fn verify_new_view(&self, new_view: &NewView) -> Result<VerifiedNewView, NewViewError> {
         let qc_view = new_view.high_qc.view();
         if qc_view >= new_view.view {
@@ -525,6 +527,31 @@ pub enum ConsensusMsg {
     SnapshotResponse(crate::state_cert::SnapshotResponse),
 }
 
+impl ConsensusMsg {
+    /// The epoch a consensus message belongs to (D-151 B3): proposals,
+    /// votes, timeouts, timeout certificates and new-views. Sync, gossip,
+    /// state votes and checkpoint messages belong to none.
+    pub fn epoch(&self) -> Option<EpochNumber> {
+        match self {
+            Self::Proposal(p) => Some(p.block.header.epoch),
+            Self::Vote(v) => Some(v.epoch),
+            Self::Timeout(t) => Some(t.timeout.epoch),
+            Self::TimeoutCertificate(tc) => Some(tc.epoch),
+            Self::NewView(n) => Some(match &n.high_qc {
+                ParentCertificate::Genesis => EpochNumber::ZERO,
+                ParentCertificate::EpochStart(epoch) => *epoch,
+                ParentCertificate::Quorum(qc) => qc.epoch,
+            }),
+            Self::SyncRequest(_)
+            | Self::SyncResponse(_)
+            | Self::Transactions(_)
+            | Self::StateVote(_)
+            | Self::SnapshotRequest(_)
+            | Self::SnapshotResponse(_) => None,
+        }
+    }
+}
+
 impl Encode for ConsensusMsg {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
@@ -611,7 +638,7 @@ mod tests {
     use crate::cert::CertificateProof;
     use crate::params::{ProtocolLimits, decode_exact_with};
     use crate::payload::Payload;
-    use crate::primitives::{Digest, EpochNumber};
+    use crate::primitives::Digest;
     use crate::statement::TimeoutStatement;
     use crate::test_scheme::{FakeHasher, FakeScheme, FakeSigner, context, fake_set};
     use crate::validator::ValidatorSet;
@@ -633,7 +660,7 @@ mod tests {
             }
         }
 
-        fn validator(&self) -> BlockValidator<'_, FakeHasher, FakeScheme> {
+        fn validator(&self) -> BlockValidator<FakeHasher, FakeScheme> {
             BlockValidator::new(
                 CertVerifier::new(context(1), &self.set, self.genesis.id, &FakeScheme),
                 &FakeHasher,

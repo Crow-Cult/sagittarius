@@ -26,12 +26,12 @@ use tokio::time::Instant;
 
 use crate::runtime::{NodeError, NodeSpec};
 
-type Store<'a> = BlockDb<'a, Blake3Hasher, Ed25519Verifier>;
+type Store = BlockDb<Blake3Hasher, Ed25519Verifier>;
 
 /// The newest stored checkpoint above `above` that has a certificate and a
 /// provable range, as an offer (D-130).
 pub(crate) fn offer(
-    store: &Store<'_>,
+    store: &Store,
     genesis: &ValidatedGenesis,
     request: &SnapshotRequest,
 ) -> SnapshotResponse {
@@ -126,6 +126,7 @@ pub(crate) fn check(genesis: &ValidatedGenesis, offer: &SnapshotOffer) -> Result
         tip_qc,
         child,
         child_qc,
+        bridge: Vec::new(),
     };
     if !proof.proves(&tip.id()) {
         return Err("the range is not proven final".into());

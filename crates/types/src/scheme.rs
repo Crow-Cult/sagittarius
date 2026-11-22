@@ -9,7 +9,9 @@ use std::fmt;
 use crate::domain::Domain;
 use crate::primitives::{Digest, PublicKeyBytes, SignatureBytes};
 
-pub trait Hasher {
+/// Implementations are cheap to clone (unit structs or shared state), so
+/// owners of an epoch's verification keep their own copy (D-165).
+pub trait Hasher: Clone {
     fn digest(&self, domain: Domain, bytes: &[u8]) -> Digest;
 
     /// Fills `out` with the extendable output for `bytes` under `domain`; its
@@ -47,7 +49,8 @@ pub struct SignatureCheck<'a> {
 }
 
 /// Verifies a signature over the digest of `statement` in `domain`.
-pub trait Verifier {
+/// Cheap to clone, like [`Hasher`].
+pub trait Verifier: Clone {
     fn verify(
         &self,
         key: &PublicKeyBytes,
@@ -55,6 +58,11 @@ pub trait Verifier {
         statement: &[u8],
         signature: &SignatureBytes,
     ) -> Result<(), SignatureError>;
+
+    /// Whether `key` may join a validator set (D-142, D-163): usable for
+    /// verification and in its canonical encoding. Genesis and set changes
+    /// apply the same rule.
+    fn check_key(&self, key: &PublicKeyBytes) -> Result<(), SignatureError>;
 
     /// Checks every item, answering for each exactly what
     /// [`Verifier::verify`] answers (D-137). Implementations may check them

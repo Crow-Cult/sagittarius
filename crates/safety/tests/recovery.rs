@@ -257,6 +257,7 @@ fn records_round_trip_through_their_encoding() {
                 ParentCertificate::Quorum(qc.clone()),
             ] {
                 let record = SafetyRecord {
+                    epoch: EpochNumber::new(3),
                     last_voted_view: r(2),
                     last_proposed_view: r(2),
                     locked_qc,

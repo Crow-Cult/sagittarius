@@ -29,6 +29,9 @@ const NONCE_TAG: u8 = 1;
 
 /// Snapshot format version (D-100).
 pub const SNAPSHOT_VERSION: u8 = 1;
+/// The same contents followed by the system section, on protocol version 2
+/// chains (D-164). Versions 2 and 4 are the exchange's.
+pub const SNAPSHOT_VERSION_SYSTEM: u8 = 3;
 
 /// `LtHash16`: a multiset hash with 1,024 lanes of 16 bits.
 #[derive(Clone, PartialEq, Eq)]
@@ -67,6 +70,16 @@ impl LtHash16 {
         for (acc, lane) in self.0.iter_mut().zip(Self::lanes(hasher, element)) {
             *acc = acc.wrapping_sub(lane);
         }
+    }
+
+    /// The multiset union of `self` and `other`: lane-wise sums.
+    #[must_use]
+    pub fn combined(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        for (acc, lane) in out.0.iter_mut().zip(other.0) {
+            *acc = acc.wrapping_add(lane);
+        }
+        out
     }
 
     /// The lanes as little-endian `u16`s.
@@ -155,11 +168,7 @@ impl KvState {
 
     /// The bytes the root commits to: `height ‖ block_id ‖ accumulator`.
     pub fn root_preimage(&self, height: Height, block_id: &BlockId) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 32 + LTHASH_BYTES);
-        height.encode(&mut out);
-        block_id.encode(&mut out);
-        out.extend_from_slice(&self.acc.to_bytes());
-        out
+        root_preimage(height, block_id, &self.acc)
     }
 
     /// The local state root after the block at `height` (D-52, D-99; not
@@ -168,24 +177,42 @@ impl KvState {
         hasher.digest(Domain::StateRoot, &self.root_preimage(height, block_id))
     }
 
+    /// [`KvState::root`] over this state and `system`'s elements together
+    /// (D-161).
+    pub fn root_with(
+        &self,
+        hasher: &impl Hasher,
+        height: Height,
+        block_id: &BlockId,
+        system: Option<&LtHash16>,
+    ) -> Digest {
+        let acc = system.map_or_else(|| self.acc.clone(), |s| self.acc.combined(s));
+        hasher.digest(Domain::StateRoot, &root_preimage(height, block_id, &acc))
+    }
+
     /// The canonical contents (D-100): `version ‖ entries ‖ nonces`, each
     /// sequence `u32`-counted and in key order, each entry `account ‖ key ‖
     /// value` (byte strings length-prefixed), each nonce `account ‖ u64`.
     /// The accumulator is not stored; [`KvState::from_bytes`] recomputes it.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![SNAPSHOT_VERSION];
-        count(self.entries.len()).encode(&mut out);
-        for ((account, key), value) in &self.entries {
-            account.encode(&mut out);
-            encode_bytes(key, &mut out);
-            encode_bytes(value, &mut out);
-        }
-        count(self.nonces.len()).encode(&mut out);
-        for (account, nonce) in &self.nonces {
-            account.encode(&mut out);
-            nonce.encode(&mut out);
-        }
+        self.encode_contents(&mut out);
         out
+    }
+
+    /// The snapshot without its version byte.
+    pub fn encode_contents(&self, out: &mut Vec<u8>) {
+        count(self.entries.len()).encode(out);
+        for ((account, key), value) in &self.entries {
+            account.encode(out);
+            encode_bytes(key, out);
+            encode_bytes(value, out);
+        }
+        count(self.nonces.len()).encode(out);
+        for (account, nonce) in &self.nonces {
+            account.encode(out);
+            nonce.encode(out);
+        }
     }
 
     /// Decodes [`KvState::to_bytes`] and recomputes the accumulator. Only the
@@ -206,9 +233,24 @@ impl KvState {
             });
         }
         let mut reader = Reader::new(rest, DecodeLimits::new(u32::MAX, u32::MAX));
+        let state = Self::decode_contents(hasher, &mut reader)?;
+        reader.finish()?;
+        Ok(state)
+    }
+
+    /// Reads [`KvState::encode_contents`] from `reader`, which the caller
+    /// finishes.
+    ///
+    /// # Errors
+    ///
+    /// On any non-canonical or truncated contents.
+    pub fn decode_contents(
+        hasher: &impl Hasher,
+        reader: &mut Reader<'_>,
+    ) -> Result<Self, DecodeError> {
         let mut state = Self::default();
         for _ in 0..reader.seq_len()? {
-            let account = AccountId::decode(&mut reader)?;
+            let account = AccountId::decode(reader)?;
             let key = reader.bytes()?.to_vec();
             let value = reader.bytes()?.to_vec();
             if state
@@ -224,8 +266,8 @@ impl KvState {
             state.entries.insert((account, key), value);
         }
         for _ in 0..reader.seq_len()? {
-            let account = AccountId::decode(&mut reader)?;
-            let nonce = u64::decode(&mut reader)?;
+            let account = AccountId::decode(reader)?;
+            let nonce = u64::decode(reader)?;
             if nonce == 0 {
                 return Err(DecodeError::Invalid("zero nonce"));
             }
@@ -239,7 +281,6 @@ impl KvState {
             state.acc.add(hasher, &nonce_element(&account, nonce));
             state.nonces.insert(account, nonce);
         }
-        reader.finish()?;
         Ok(state)
     }
 
@@ -255,6 +296,14 @@ impl KvState {
         }
         acc
     }
+}
+
+fn root_preimage(height: Height, block_id: &BlockId, acc: &LtHash16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + 32 + LTHASH_BYTES);
+    height.encode(&mut out);
+    block_id.encode(&mut out);
+    out.extend_from_slice(&acc.to_bytes());
+    out
 }
 
 fn count(n: usize) -> u32 {

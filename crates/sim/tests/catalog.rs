@@ -39,6 +39,26 @@ fn the_scenario_matrix_passes_and_renders_the_report() {
         .expect("the clock-skew scenario ran");
     assert!(skew.outcome.clock_refusals > 0, "{:?}", skew.outcome);
 
+    // E6.4: the epoch scenarios ran epoch 1, with the set execution chose.
+    for (name, next) in [
+        ("epoch-handoff", vec![1, 1, 1, 1]),
+        ("epoch-crashes", vec![1, 1, 1, 1]),
+        ("epoch-set-change", vec![1, 2, 3, 4]),
+    ] {
+        let entry = catalog
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} ran"));
+        assert_eq!(
+            entry.outcome.epoch_powers,
+            vec![vec![1, 1, 1, 1], next],
+            "{name}"
+        );
+    }
+    // D-168: a commit above the boundary finalized only up to it.
+    let handoff = catalog.iter().find(|e| e.name == "epoch-crashes").unwrap();
+    assert!(handoff.outcome.bridged > 0, "{:?}", handoff.outcome);
+
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("regressions");
     let regressions = run_dir(&dir).unwrap();
     let report = render(&catalog, &regressions);

@@ -76,7 +76,7 @@ impl StateCertifier {
     /// Adds a verified vote. `applied` is this node's executed height.
     pub fn add<V: Verifier>(
         &mut self,
-        certs: &CertVerifier<'_, V>,
+        certs: &CertVerifier<V>,
         vote: VerifiedStateVote,
         applied: Height,
     ) -> Certified {

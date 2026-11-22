@@ -31,8 +31,9 @@ use redb::{
 };
 use sagittarius_types::{
     Block, BlockId, BlockStore, BlockValidator, CommitId, CommitProof, Decode, DecodeLimits,
-    DecodeWith, Digest, Encode, Hasher, Height, ParentRef, QuorumCertificate, Reader,
-    ValidatedBlock, VerifiedQc, Verifier, Wire, decode_exact, decode_exact_with,
+    DecodeWith, Digest, Encode, EpochNumber, EpochRecord, HashedIds, Hasher, Height, ParentRef,
+    QuorumCertificate, Reader, ValidatedBlock, ValidatorEntry, ValidatorSet, VerifiedQc, Verifier,
+    Wire, decode_exact, decode_exact_with,
 };
 
 use crate::crashpoint;
@@ -45,6 +46,9 @@ const FINALIZED: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("finaliz
 const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
 const SNAPSHOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("snapshots");
 const STATE_CERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("state_certs");
+/// Epoch records (E6.1, D-160) by epoch number, from the first handoff on
+/// (D-165): each epoch's set and, once ended, its closing block.
+const EPOCHS: TableDefinition<u64, &[u8]> = TableDefinition::new("epochs");
 /// Executor snapshots kept: the newest, and one to fall back on.
 pub const SNAPSHOTS_KEPT: usize = 2;
 /// State certificates kept besides those at snapshot heights (D-127).
@@ -76,6 +80,13 @@ pub enum DbError {
         from: Height,
         to: Height,
     },
+    /// An epoch may begin only on the finalized tip at the current epoch's
+    /// boundary, with the next epoch number (D-165).
+    NotABoundary {
+        tip: Height,
+    },
+    /// Stored data names an epoch this store has no record of.
+    UnknownEpoch(EpochNumber),
 }
 
 impl fmt::Display for DbError {
@@ -93,6 +104,10 @@ impl fmt::Display for DbError {
                 write!(f, "cannot prune to {retain_from} above finalized tip {tip}")
             }
             Self::BadProof { tip } => write!(f, "commit proof does not prove {tip}"),
+            Self::NotABoundary { tip } => {
+                write!(f, "no epoch can begin on the finalized tip at {tip}")
+            }
+            Self::UnknownEpoch(e) => write!(f, "no record of epoch {e}"),
             Self::NotRetained { from, to } => {
                 write!(f, "heights {from}..={to} are not finalized and retained")
             }
@@ -118,25 +133,34 @@ fn block_id(bytes: &[u8; 32]) -> BlockId {
     BlockId::new(Digest::new(*bytes))
 }
 
-/// `tip_qc ‖ child ‖ child_qc`.
+/// `tip_qc ‖ child ‖ child_qc`, then at an epoch's boundary `‖ u32 count ‖
+/// bridge blocks` (D-168); a proof without a bridge keeps the earlier bytes.
 fn encode_proof(proof: &CommitProof) -> Vec<u8> {
     let mut out = proof.tip_qc.qc().to_canonical_bytes();
     proof.child.to_block().encode(&mut out);
     proof.child_qc.qc().encode(&mut out);
+    if !proof.bridge.is_empty() {
+        let blocks: Vec<Block> = proof.bridge.iter().map(ValidatedBlock::to_block).collect();
+        blocks.encode(&mut out);
+    }
     out
 }
 
 /// Blocks finalized, pending, and their certificates, in a `redb` database.
-pub struct BlockDb<'a, H, V> {
+pub struct BlockDb<H, V> {
     db: Database,
-    validator: BlockValidator<'a, H, V>,
+    /// The current epoch's validator.
+    validator: BlockValidator<H, V>,
+    /// Every epoch's validator, the current one included, for reading back
+    /// its blocks and proofs (D-165).
+    epochs: BTreeMap<EpochNumber, BlockValidator<H, V>>,
     tip: ParentRef,
     /// Stored blocks above the finalized chain, validated in full.
     pending: HashMap<BlockId, ValidatedBlock>,
     failed: bool,
 }
 
-impl<H, V> fmt::Debug for BlockDb<'_, H, V> {
+impl<H, V> fmt::Debug for BlockDb<H, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockDb")
             .field("tip", &self.tip)
@@ -146,13 +170,13 @@ impl<H, V> fmt::Debug for BlockDb<'_, H, V> {
     }
 }
 
-impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
+impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     /// Opens (or creates) the store in the file at `path`.
     ///
     /// # Errors
     ///
     /// As [`Self::open_with_backend`].
-    pub fn open(path: &Path, validator: BlockValidator<'a, H, V>) -> Result<Self, DbError> {
+    pub fn open(path: &Path, validator: BlockValidator<H, V>) -> Result<Self, DbError> {
         Self::load(Database::create(path).map_err(engine)?, validator)
     }
 
@@ -165,7 +189,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
     /// verify, or stored bytes are malformed.
     pub fn open_with_backend(
         backend: impl StorageBackend,
-        validator: BlockValidator<'a, H, V>,
+        validator: BlockValidator<H, V>,
     ) -> Result<Self, DbError> {
         let database = Database::builder()
             .create_with_backend(backend)
@@ -173,7 +197,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
         Self::load(database, validator)
     }
 
-    fn load(database: Database, validator: BlockValidator<'a, H, V>) -> Result<Self, DbError> {
+    fn load(database: Database, validator: BlockValidator<H, V>) -> Result<Self, DbError> {
         let txn = database.begin_write().map_err(engine)?;
         {
             txn.open_table(META).map_err(engine)?;
@@ -184,23 +208,150 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             txn.open_table(PROOFS).map_err(engine)?;
             txn.open_table(SNAPSHOTS).map_err(engine)?;
             txn.open_table(STATE_CERTS).map_err(engine)?;
+            txn.open_table(EPOCHS).map_err(engine)?;
         }
         txn.commit().map_err(engine)?;
         let genesis = ParentRef::genesis(validator.certs().genesis_id());
+        let epochs = Self::load_epochs(&database, &validator)?;
+        let validator = epochs.values().next_back().cloned().unwrap_or(validator);
         let mut store = Self {
             db: database,
             validator,
+            epochs,
             tip: genesis,
             pending: HashMap::new(),
             failed: false,
         };
         store.tip = store.load_tip()?;
+        store.root_tip();
         store.load_pending()?;
         Ok(store)
     }
 
     fn wire(&self) -> Wire {
         self.validator.wire()
+    }
+
+    /// Every epoch's validator from the stored records; epoch 0 is
+    /// `genesis`'s.
+    fn load_epochs(
+        database: &Database,
+        genesis: &BlockValidator<H, V>,
+    ) -> Result<BTreeMap<EpochNumber, BlockValidator<H, V>>, DbError> {
+        let read = database.begin_read().map_err(engine)?;
+        let table = read.open_table(EPOCHS).map_err(engine)?;
+        let mut epochs = BTreeMap::from([(EpochNumber::ZERO, genesis.clone())]);
+        let mut root = None;
+        for entry in table.iter().map_err(engine)? {
+            let (number, bytes) = entry.map_err(engine)?;
+            let record: EpochRecord = decode_exact(bytes.value(), DecodeLimits::new(0, 0))
+                .map_err(|e| corrupt(format_args!("epoch record {}: {e}", number.value())))?;
+            if record.epoch.get() != number.value() {
+                return Err(corrupt("epoch record under another number"));
+            }
+            if record.epoch != EpochNumber::ZERO {
+                let root = root.ok_or_else(|| corrupt("an epoch without its predecessor's end"))?;
+                let set = ValidatorSet::try_new(
+                    record.epoch,
+                    record.validators.clone(),
+                    &HashedIds(genesis.hasher()),
+                )
+                .map_err(|e| corrupt(format_args!("epoch {} set: {e}", record.epoch)))?;
+                epochs.insert(record.epoch, genesis.for_epoch(&set, root));
+            }
+            root = record.closing;
+        }
+        Ok(epochs)
+    }
+
+    /// The validator of `epoch`.
+    fn validator_for(&self, epoch: EpochNumber) -> Result<&BlockValidator<H, V>, DbError> {
+        self.epochs.get(&epoch).ok_or(DbError::UnknownEpoch(epoch))
+    }
+
+    /// The validator of `epoch`, if this store has its record (epoch 0
+    /// always): for verifying that epoch's certificates (D-151 B3).
+    pub fn validator_of(&self, epoch: EpochNumber) -> Option<&BlockValidator<H, V>> {
+        self.epochs.get(&epoch)
+    }
+
+    /// The current epoch: the one the finalized chain is in, or begins next.
+    pub fn epoch(&self) -> EpochNumber {
+        self.validator.certs().set().epoch()
+    }
+
+    /// The validator of the current epoch, rooted at its first block's
+    /// parent (D-166).
+    pub fn validator(&self) -> &BlockValidator<H, V> {
+        &self.validator
+    }
+
+    /// D-165: the finalized tip closes the current epoch; record that and
+    /// begin the next one with `validators`, durably. Once begun, the tip is
+    /// the new epoch's root rather than its boundary, so a second call is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::NotABoundary`] unless the tip is the current epoch's
+    /// boundary block; an invalid set; or an engine error.
+    pub fn begin_epoch(&mut self, validators: Vec<ValidatorEntry>) -> Result<(), DbError> {
+        let current = self.epoch();
+        let length = self.wire().epoch_length.unwrap_or(0);
+        if self.validator.boundary() != Some(self.tip.height) {
+            return Err(DbError::NotABoundary {
+                tip: self.tip.height,
+            });
+        }
+        let next = EpochNumber::new(current.get() + 1);
+        let set = ValidatorSet::try_new(
+            next,
+            validators.clone(),
+            &HashedIds(self.validator.hasher()),
+        )
+        .map_err(|e| corrupt(format_args!("next set: {e}")))?;
+        let entries = |set: &ValidatorSet| -> Vec<ValidatorEntry> {
+            set.validators()
+                .iter()
+                .map(|v| ValidatorEntry {
+                    id: v.id(),
+                    public_key: *v.public_key(),
+                    voting_power: v.voting_power(),
+                })
+                .collect()
+        };
+        let closed = EpochRecord {
+            closing: Some(self.tip.id),
+            ..EpochRecord::open(current, length, entries(self.validator.certs().set()))
+        };
+        let opened = EpochRecord::open(next, length, validators);
+        let (closed_bytes, opened_bytes) =
+            (closed.to_canonical_bytes(), opened.to_canonical_bytes());
+        crashpoint::hit("store.begin_epoch.before_commit");
+        self.write(Durability::Immediate, |txn| {
+            let mut table = txn.open_table(EPOCHS).map_err(engine)?;
+            table
+                .insert(current.get(), closed_bytes.as_slice())
+                .map_err(engine)?;
+            table
+                .insert(next.get(), opened_bytes.as_slice())
+                .map_err(engine)?;
+            Ok(())
+        })?;
+        crashpoint::hit("store.begin_epoch.after_commit");
+        let validator = self.validator.for_epoch(&set, self.tip.id);
+        self.epochs.insert(next, validator.clone());
+        self.validator = validator;
+        self.root_tip();
+        Ok(())
+    }
+
+    /// The tip as the current epoch's root ranks for its children: view 0,
+    /// like genesis (D-166).
+    fn root_tip(&mut self) {
+        if self.epoch() != EpochNumber::ZERO && self.tip.id == self.validator.certs().root() {
+            self.tip.round = sagittarius_types::Round::ZERO;
+        }
     }
 
     /// The finalized tip, checked against its commit proof.
@@ -222,7 +373,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             .read_proof(height)?
             .ok_or_else(|| corrupt(format_args!("no commit proof for tip {height}")))?;
         let tip = self
-            .anchored(height, height, &proof.tip_qc)?
+            .anchored(height, height, &proof)?
             .pop()
             .ok_or_else(|| corrupt("tip block"))?;
         if tip.id() != id || !proof.proves(&id) {
@@ -313,36 +464,56 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
         let at = bytes.len() - reader.remaining();
         let mut reader = Reader::new(&bytes[at..], self.wire().decode_limits());
         let child = Block::decode_with(&mut reader, &self.wire()).map_err(corrupt)?;
-        let at = bytes.len() - reader.remaining();
-        let child_qc = decode_exact::<QuorumCertificate>(&bytes[at..], DecodeLimits::new(0, 0))
-            .map_err(corrupt)?;
-        let certs = self.validator.certs();
+        let child_qc = QuorumCertificate::decode(&mut reader).map_err(corrupt)?;
+        let mut bridge = Vec::new();
+        if reader.remaining() > 0 {
+            let count = u32::decode(&mut reader).map_err(corrupt)?;
+            if count == 0 || count > self.wire().limits.max_sync_blocks {
+                return Err(corrupt("proof bridge length"));
+            }
+            for _ in 0..count {
+                bridge.push(Block::decode_with(&mut reader, &self.wire()).map_err(corrupt)?);
+            }
+        }
+        reader.finish().map_err(corrupt)?;
+        let validator = self.validator_for(tip_qc.epoch)?;
+        let certs = validator.certs();
         let tip_qc = certs.verify_qc(&tip_qc).map_err(corrupt)?;
         let child_qc = certs.verify_qc(&child_qc).map_err(corrupt)?;
-        let child = self
-            .validator
+        let child = validator
             .validate_anchored(vec![child], &child_qc)
             .map_err(corrupt)?
             .pop()
             .ok_or_else(|| corrupt("proof child"))?;
+        let bridge = if bridge.is_empty() {
+            Vec::new()
+        } else {
+            validator
+                .validate_anchored(bridge, &tip_qc)
+                .map_err(corrupt)?
+        };
+        let tip = bridge
+            .first()
+            .map_or(tip_qc.block_id(), |b| b.header().parent_id);
         let proof = CommitProof {
             tip_qc,
             child,
             child_qc,
+            bridge,
         };
-        if !proof.proves(&proof.tip_qc.block_id()) {
+        if !proof.proves(&tip) {
             return Err(corrupt(format_args!("proof at {height} does not link")));
         }
         Ok(Some(proof))
     }
 
-    /// Finalized blocks `from..=to`, anchored by `anchor`, which certifies
-    /// the block at `to`.
+    /// Finalized blocks `from..=to`, anchored by `proof`, whose certificate
+    /// certifies the block at `to` or the last block of its bridge.
     fn anchored(
         &self,
         from: Height,
         to: Height,
-        anchor: &VerifiedQc,
+        proof: &CommitProof,
     ) -> Result<Vec<ValidatedBlock>, DbError> {
         let read = self.db.begin_read().map_err(engine)?;
         let finalized = read.open_table(FINALIZED).map_err(engine)?;
@@ -371,10 +542,15 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
             .map_err(engine)?
             .map(|e| e.map(|(_, id)| block_id(id.value())).map_err(engine))
             .collect::<Result<_, _>>()?;
-        let out = self
-            .validator
-            .validate_anchored(blocks, anchor)
+        // D-168: at an epoch's boundary the anchor certifies the last
+        // suffix block of the proof's bridge, which links to `to`.
+        let len = blocks.len();
+        blocks.extend(proof.bridge.iter().map(ValidatedBlock::to_block));
+        let mut out = self
+            .validator_for(proof.tip_qc.epoch())?
+            .validate_anchored(blocks, &proof.tip_qc)
             .map_err(corrupt)?;
+        out.truncate(len);
         if out.iter().map(ValidatedBlock::id).ne(ids) {
             return Err(corrupt("finalized index does not match the blocks"));
         }
@@ -394,7 +570,9 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
 
     /// Finalized blocks from `from` up to the end of the batch holding `to`,
     /// with that batch's commit proof: what a committed-range answer serves
-    /// (D-66). Verifies two QCs whatever the length (D-80).
+    /// (D-66). Verifies two QCs whatever the length (D-80). A range never
+    /// crosses an epoch's boundary: `to` is lowered to the boundary of
+    /// `from`'s epoch, the end of a batch (D-151 B1).
     ///
     /// # Errors
     ///
@@ -411,13 +589,20 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
         {
             return Err(DbError::NotRetained { from, to });
         }
+        let wire = self.wire();
+        let to = match wire.epoch_length.filter(|_| wire.is_v2()) {
+            Some(length) => to.min(Height::new(
+                (from.get().saturating_sub(1) / length + 1).saturating_mul(length),
+            )),
+            None => to,
+        };
         let tip = self
             .batch_tip(to)?
             .ok_or_else(|| corrupt(format_args!("no commit proof at or above {to}")))?;
         let proof = self
             .read_proof(tip)?
             .ok_or_else(|| corrupt("commit proof vanished"))?;
-        let blocks = self.anchored(from, tip, &proof.tip_qc)?;
+        let blocks = self.anchored(from, tip, &proof)?;
         Ok((blocks, proof))
     }
 
@@ -675,7 +860,7 @@ impl<'a, H: Hasher, V: Verifier> BlockDb<'a, H, V> {
     }
 }
 
-impl<H: Hasher, V: Verifier> BlockStore for BlockDb<'_, H, V> {
+impl<H: Hasher, V: Verifier> BlockStore for BlockDb<H, V> {
     type Error = DbError;
 
     fn get(&self, id: &BlockId) -> Result<Option<ValidatedBlock>, DbError> {
@@ -827,15 +1012,26 @@ impl<H: Hasher, V: Verifier> BlockStore for BlockDb<'_, H, V> {
         from: Height,
         to: Height,
     ) -> Result<Option<Vec<ValidatedBlock>>, DbError> {
-        match self.range(from, to) {
-            Ok((mut blocks, _)) => {
-                let len = usize::try_from(to.get() - from.get() + 1).unwrap_or(usize::MAX);
-                blocks.truncate(len);
-                Ok(Some(blocks))
+        // A range stops at an epoch's boundary: read on in the next epoch.
+        let mut out = Vec::new();
+        let mut next = from;
+        while next <= to {
+            match self.range(next, to) {
+                Ok((blocks, _)) => {
+                    let Some(last) = blocks.last().map(ValidatedBlock::height) else {
+                        return Ok(None);
+                    };
+                    out.extend(blocks.into_iter().filter(|b| b.height() <= to));
+                    next = last.checked_next().unwrap_or(last);
+                    if last >= to {
+                        break;
+                    }
+                }
+                Err(DbError::NotRetained { .. }) => return Ok(None),
+                Err(e) => return Err(e),
             }
-            Err(DbError::NotRetained { .. }) => Ok(None),
-            Err(e) => Err(e),
         }
+        Ok(Some(out))
     }
 
     fn prune(&mut self, retain_from: Height) -> Result<usize, DbError> {

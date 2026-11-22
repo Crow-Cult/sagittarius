@@ -484,6 +484,26 @@ def build_v2():
     emit("epoch0_record", u64(0) + u64(1) + sequence(entries) + option(block1_id))
     emit("epoch1_record", u64(1) + u64(1001) + sequence(entries) + option(None))
 
+    # E6.4 (D-166): epoch 1's first block, at height 1,001 and round 1 with
+    # an empty payload, justified by EpochStart(1), the certificate pinned to
+    # the epoch's root (block 1's ID stands in for the closing block here);
+    # and a NewView carrying it.
+    epoch_start = u8(2) + u64(1)
+    epoch1_header = (
+        block1_id
+        + u64(1001)
+        + u64(1)
+        + u64(1)
+        + u64(1_800_000_000_001)
+        + leader1["id"]
+        + h("payload", sequence([]))
+        + epoch_start
+    )
+    emit("epoch_start_cert", epoch_start)
+    emit("epoch1_first_header", epoch1_header)
+    emit("epoch1_first_id", block_id(epoch1_header))
+    emit("msg_new_view_epoch_start", u8(4) + u64(1) + epoch_start)
+
     # D-152, D-159: the state claim at boundary height 1,000 names the next
     # set's hash; at 990 it does not.
     state_root = bytes([0x33]) * 32
@@ -494,6 +514,25 @@ def build_v2():
         vote = u64(0) + claim + validators[0]["id"] + signature
         emit(f"state_statement_{height}", statement)
         emit(f"msg_state_vote_{height}", u8(8) + vote)
+
+    # E6.3 (D-161 to D-164): block 1 executed by the toy executor. The
+    # transaction's nonce 1 is ahead of 0 (gapped, no effect); the set change
+    # is valid and becomes pending (receipt 0x05 ‖ outcome 0). The state
+    # holds only the system elements: the current set of epoch 0 and the
+    # pending set for epoch 1.
+    current_element = u8(0x10) + u64(0) + sequence(entries)
+    pending_element = u8(0x11) + u64(1) + sequence(entries)
+    emit("exec_receipt_block1_tx", u8(2) + u64(0) + u64(1))
+    emit("exec_receipt_block1_set_change", u8(5) + u8(0))
+    emit("system_current_element", current_element)
+    emit("system_pending_element", pending_element)
+    root_preimage = u64(1) + block1_id + lthash16([current_element, pending_element])
+    emit("exec_state_root_block1", h("state-root", root_preimage))
+    # The version 3 snapshot: no entries, no nonces, then the system section.
+    emit(
+        "exec_snapshot_block1",
+        u8(3) + u32(0) + u32(0) + u64(0) + sequence(entries) + b"\x01" + sequence(entries),
+    )
     return out
 
 

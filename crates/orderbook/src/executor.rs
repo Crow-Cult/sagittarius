@@ -2,7 +2,8 @@
 //!
 //! Per payload entry, in block order, admission follows D-61 exactly as the
 //! toy executor does: an entry that is not a transaction or is too large is
-//! `Malformed`; a bad signature is `BadSignature`; a stale or gapped nonce
+//! `Malformed` (a set change on a version 2 chain gets `SetChange` instead,
+//! D-162); a bad signature is `BadSignature`; a stale or gapped nonce
 //! changes nothing. Otherwise the nonce advances and the body must decode
 //! (else `Malformed`). The admitted transactions then run together in the
 //! D-112 phases, and each gets `Applied` with one result per action.
@@ -13,10 +14,12 @@
 //!         | 0x02 GappedNonce ‖ expected u64 ‖ got u64
 //!         | 0x03 BadSignature
 //!         | 0x04 Malformed
+//!         | 0x05 SetChange ‖ outcome u8              (version 2, D-162)
 //! state_root = BLAKE3(StateRoot domain, height u64 ‖ block_id [32] ‖ accumulator)
 //! ```
 
 use sagittarius_execution::ExecutionError;
+use sagittarius_execution::system::{SetChangeOutcome, SystemState, set_change_body};
 use sagittarius_types::{
     AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, Encode, ExecutionResult,
     Executor, ExecutorSnapshot, Hasher, Height, ProtocolContext, ProtocolLimits, PublicKeyBytes,
@@ -47,6 +50,8 @@ pub enum ExchangeReceipt {
     /// Not a transaction, too large, or a signed and sequenced body that
     /// does not decode (the nonce still advances).
     Malformed,
+    /// A set-change entry (D-149), version 2: accepted or why not.
+    SetChange(SetChangeOutcome),
 }
 
 impl ExchangeReceipt {
@@ -58,6 +63,7 @@ impl ExchangeReceipt {
             Self::GappedNonce { .. } => "gapped",
             Self::BadSignature => "bad-signature",
             Self::Malformed => "malformed",
+            Self::SetChange(_) => "set-change",
         }
     }
 
@@ -85,6 +91,10 @@ impl Encode for ExchangeReceipt {
             }
             Self::BadSignature => out.push(3),
             Self::Malformed => out.push(4),
+            Self::SetChange(outcome) => {
+                out.push(5);
+                outcome.encode(out);
+            }
         }
     }
 }
@@ -103,6 +113,7 @@ impl Decode for ExchangeReceipt {
             }),
             3 => Ok(Self::BadSignature),
             4 => Ok(Self::Malformed),
+            5 => Ok(Self::SetChange(SetChangeOutcome::decode(reader)?)),
             tag => Err(DecodeError::InvalidTag {
                 type_name: "ExchangeReceipt",
                 tag,
@@ -121,6 +132,8 @@ pub struct ExchangeExecutor<H, V> {
     limits: ProtocolLimits,
     config: Config,
     state: Exchange,
+    /// The validator sets, on version 2 chains (D-161).
+    system: Option<SystemState>,
     last: Option<ExecutionResult>,
 }
 
@@ -148,8 +161,29 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
             context,
             limits,
             state,
+            system: None,
             last: None,
         })
+    }
+
+    /// Keeps the validator sets in state (version 2, D-161), starting from
+    /// `system` at genesis.
+    #[must_use]
+    pub fn with_system(mut self, system: SystemState) -> Self {
+        self.system = Some(system);
+        self
+    }
+
+    pub fn system(&self) -> Option<&SystemState> {
+        self.system.as_ref()
+    }
+
+    /// At a boundary height just executed, the next epoch's set hash
+    /// (D-152, D-159).
+    pub fn boundary_set_hash(&self, height: Height) -> Option<Digest> {
+        self.system
+            .as_ref()
+            .and_then(|s| s.boundary_set_hash(&self.hasher, height))
     }
 
     pub fn state(&self) -> &Exchange {
@@ -175,7 +209,11 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
         let mut preimage = Vec::with_capacity(8 + 32 + 2_048);
         height.encode(&mut preimage);
         block_id.encode(&mut preimage);
-        preimage.extend_from_slice(&self.state.accumulator().to_bytes());
+        let acc = match &self.system {
+            None => self.state.accumulator().clone(),
+            Some(system) => self.state.accumulator().combined(system.accumulator()),
+        };
+        preimage.extend_from_slice(&acc.to_bytes());
         self.hasher.digest(Domain::StateRoot, &preimage)
     }
 
@@ -216,6 +254,44 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
     }
 }
 
+impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
+    /// The book and system section of `snapshot`, in the format this
+    /// chain's version uses (D-164).
+    fn decode_snapshot(
+        &self,
+        snapshot: &ExecutorSnapshot,
+    ) -> Result<(Exchange, Option<SystemState>), ExecutionError> {
+        let bad = |_| ExecutionError::BadSnapshot("state does not decode");
+        let Some(system) = &self.system else {
+            return Exchange::from_bytes(self.config.clone(), &self.hasher, &snapshot.state)
+                .map(|s| (s, None))
+                .map_err(bad);
+        };
+        let (&version, rest) = snapshot
+            .state
+            .split_first()
+            .ok_or(ExecutionError::BadSnapshot("empty snapshot"))?;
+        if version != crate::exchange::SNAPSHOT_VERSION_SYSTEM {
+            return Err(ExecutionError::BadSnapshot(
+                "snapshot format of another version",
+            ));
+        }
+        let mut reader = Reader::new(rest, DecodeLimits::new(0, u32::MAX));
+        let state = Exchange::decode_contents(self.config.clone(), &self.hasher, &mut reader)
+            .map_err(bad)?;
+        let restored =
+            SystemState::decode_section(&self.hasher, system.epoch_length(), &mut reader)
+                .map_err(bad)?;
+        reader.finish().map_err(bad)?;
+        if restored.epoch() != restored.epoch_of(snapshot.height) {
+            return Err(ExecutionError::BadSnapshot(
+                "system epoch is not the height's",
+            ));
+        }
+        Ok((state, Some(restored)))
+    }
+}
+
 impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
     type Error = ExecutionError;
 
@@ -240,17 +316,30 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
                 found: block.height(),
             });
         }
+        if let Some(system) = &mut self.system {
+            system.enter(&self.hasher, block.height());
+        }
         let mut admitted = Vec::new();
         let mut slots = Vec::new();
+        let entries = block.payload().transactions();
         // One batch of signature checks for the whole block (D-137).
         let checked = Transaction::verify_entries(
-            block.payload().transactions(),
+            entries,
             &self.context,
             &self.limits,
             &self.hasher,
             &self.verifier,
         );
-        for (index, checked) in checked.into_iter().enumerate() {
+        for (index, (entry, checked)) in entries.iter().zip(checked).enumerate() {
+            if let (Some(body), Some(system)) =
+                (set_change_body(entry, &self.context), &mut self.system)
+            {
+                let receipt = system
+                    .apply_set_change(body, &self.context, &self.hasher, &self.verifier)
+                    .map_or(ExchangeReceipt::Malformed, ExchangeReceipt::SetChange);
+                slots.push(Slot::Done(receipt));
+                continue;
+            }
             match self.admit(checked) {
                 Ok((sender, body)) => {
                     slots.push(Slot::Admitted(admitted.len()));
@@ -300,7 +389,16 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
             height: last.height,
             block_id: last.block_id,
             state_root: last.state_root,
-            state: self.state.to_bytes(),
+            state: match &self.system {
+                None => self.state.to_bytes(),
+                // D-164: the contents, then the system section.
+                Some(system) => {
+                    let mut out = vec![crate::exchange::SNAPSHOT_VERSION_SYSTEM];
+                    self.state.encode_contents(&mut out);
+                    system.encode_section(&mut out);
+                    out
+                }
+            },
         })
     }
 
@@ -308,11 +406,12 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
         if snapshot.height == Height::ZERO {
             return Err(ExecutionError::BadSnapshot("height zero"));
         }
-        let state = Exchange::from_bytes(self.config.clone(), &self.hasher, &snapshot.state)
-            .map_err(|_| ExecutionError::BadSnapshot("state does not decode"))?;
+        let (state, system) = self.decode_snapshot(snapshot)?;
         let previous = std::mem::replace(&mut self.state, state);
+        let previous_system = std::mem::replace(&mut self.system, system);
         if self.root_at(snapshot.height, &snapshot.block_id) != snapshot.state_root {
             self.state = previous;
+            self.system = previous_system;
             return Err(ExecutionError::BadSnapshot("root does not recompute"));
         }
         self.last = Some(ExecutionResult {

@@ -26,7 +26,9 @@ pub mod types;
 pub use action::{Action, Body, MAX_ACTIONS, Phase};
 pub use book::Resting;
 pub use config::{Asset, Config, ConfigError, MAX_FEE_BPS, Market, fee};
-pub use exchange::{Admitted, Balance, Exchange, OrderView, SNAPSHOT_VERSION};
+pub use exchange::{
+    Admitted, Balance, Exchange, OrderView, SNAPSHOT_VERSION, SNAPSHOT_VERSION_SYSTEM,
+};
 pub use executor::{ExchangeExecutor, ExchangeReceipt};
 pub use genesis::{
     DEVNET_BTC, DEVNET_MARKET, DEVNET_USDC, ExchangeGenesis, GENESIS_MAX_BYTES, GenesisBalance,

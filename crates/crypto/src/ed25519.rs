@@ -80,6 +80,10 @@ impl Verifier for Ed25519Verifier {
         verify(key, domain, statement, signature).map_err(SignatureError::from)
     }
 
+    fn check_key(&self, key: &PublicKeyBytes) -> Result<(), SignatureError> {
+        validate_public_key(key).map_err(|_| SignatureError::InvalidKey)
+    }
+
     fn verify_batch(&self, checks: &[SignatureCheck<'_>]) -> Vec<Result<(), SignatureError>> {
         let items: Vec<batch::Item> = checks
             .iter()

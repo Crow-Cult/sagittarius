@@ -7,11 +7,11 @@ use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, digest};
 use sagittarius_execution::{Body, BodyLimits, KvState, Op, Receipt};
 use sagittarius_testkit::{TestNetwork, signer};
 use sagittarius_types::{
-    COMMITMENT_LTHASH, ConsensusMsg, Domain, Encode, EpochNumber, Height, JournalSequence, NewView,
-    ParentCertificate, Payload, ProposalStatement, ProtocolLimits, RequestId, Round,
-    SnapshotRequest, SnapshotResponse, StateClaim, StateStatement, StateVote, SyncKind,
-    SyncRequest, SyncResponse, TimeoutMsg, Transaction, Wire, account_id, decode_exact_with,
-    genesis_header,
+    COMMITMENT_LTHASH, ConsensusMsg, Domain, Encode, EpochNumber, Executor, Height,
+    JournalSequence, NewView, ParentCertificate, Payload, ProposalStatement, ProtocolLimits,
+    RequestId, Round, SnapshotRequest, SnapshotResponse, StateClaim, StateStatement, StateVote,
+    SyncKind, SyncRequest, SyncResponse, TimeoutMsg, Transaction, Wire, account_id,
+    decode_exact_with, genesis_header,
 };
 
 const VECTORS: &str = include_str!("vectors/v0.txt");
@@ -527,6 +527,7 @@ fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
         signers: SignerBitmap::from_indices([0, 1, 2], net.len()).unwrap(),
         signatures: Vec::new(),
     };
+    let entries_v2 = entries.clone();
     let statement: SetChangeStatement =
         unsigned.statement(*context, EpochNumber::ZERO, &Blake3Hasher);
     let change = SetChange {
@@ -556,11 +557,11 @@ fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
         payload,
         Millis::new(1_800_000_000_000),
     );
-    let block1_id = net
+    let validated1 = net
         .block_validator()
         .validate_block(block1.clone(), &parent)
-        .expect("block 1 is valid")
-        .id();
+        .expect("block 1 is valid");
+    let block1_id = validated1.id();
     emit("block1_header", &block1.header.to_canonical_bytes());
     emit("block1_id", block1_id.as_bytes());
     emit("block1", &block1.to_canonical_bytes());
@@ -581,6 +582,35 @@ fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
         "epoch1_record",
         &EpochRecord::open(EpochNumber::new(1), 1_000, entries).to_canonical_bytes(),
     );
+
+    // D-166: epoch 1's first block on its root (block 1 stands in for it).
+    let epoch_start = ParentCertificate::EpochStart(EpochNumber::new(1));
+    let header = sagittarius_types::BlockHeader {
+        parent_id: block1_id,
+        height: Height::new(1_001),
+        round: Round::new(1),
+        epoch: EpochNumber::new(1),
+        timestamp: Some(Millis::new(1_800_000_000_001)),
+        proposer: net.id(net.leader_index(Round::new(1))),
+        payload_hash: Payload::new(Vec::new()).hash(&Blake3Hasher),
+        justify: epoch_start.clone(),
+    };
+    emit("epoch_start_cert", &epoch_start.to_canonical_bytes());
+    emit("epoch1_first_header", &header.to_canonical_bytes());
+    emit(
+        "epoch1_first_id",
+        header.id(&Blake3Hasher, net.context()).as_bytes(),
+    );
+    let new_view = ConsensusMsg::NewView(sagittarius_types::NewView {
+        view: Round::new(1),
+        high_qc: epoch_start,
+    });
+    let bytes = new_view.to_canonical_bytes();
+    assert_eq!(
+        decode_exact_with::<ConsensusMsg>(&bytes, &wire),
+        Ok(new_view)
+    );
+    emit("msg_new_view_epoch_start", &bytes);
 
     let next_set = genesis.unchanged_next_set_hash(Height::new(1_000));
     assert_eq!(next_set, Some(statement.set_hash));
@@ -618,6 +648,31 @@ fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
         emit(name_statement, &statement.to_canonical_bytes());
         emit(name_vote, &bytes);
     }
+
+    // E6.3: block 1 through the toy executor (D-161 to D-164).
+    let mut exec = sagittarius_config::AppExecutor::new(genesis, Blake3Hasher, Ed25519Verifier);
+    let result = exec.apply_committed(&validated1).expect("block 1 executes");
+    emit("exec_receipt_block1_tx", &result.receipts[0]);
+    emit("exec_receipt_block1_set_change", &result.receipts[1]);
+    assert_eq!(
+        Receipt::from_bytes(&result.receipts[1]),
+        Ok(Receipt::SetChange(
+            sagittarius_execution::SetChangeOutcome::Pending
+        ))
+    );
+    let mut current = vec![0x10];
+    EpochNumber::ZERO.encode(&mut current);
+    entries_v2.encode(&mut current);
+    let mut pending = vec![0x11];
+    EpochNumber::new(1).encode(&mut pending);
+    entries_v2.encode(&mut pending);
+    emit("system_current_element", &current);
+    emit("system_pending_element", &pending);
+    emit("exec_state_root_block1", result.state_root.as_bytes());
+    emit(
+        "exec_snapshot_block1",
+        &exec.snapshot().expect("a snapshot after block 1").state,
+    );
     out
 }
 
@@ -668,16 +723,32 @@ fn every_v2_golden_encoding_is_the_only_encoding_of_its_value() {
                     .ok()
                     .map(|c| c.to_canonical_bytes())
             }),
+            "epoch_start_cert" => Box::new(|b: &[u8]| {
+                decode_exact::<ParentCertificate>(b, limits)
+                    .ok()
+                    .map(|c| c.to_canonical_bytes())
+            }),
+            "epoch1_first_header" => Box::new(|b: &[u8]| {
+                decode_exact_with::<sagittarius_types::BlockHeader>(b, &wire)
+                    .ok()
+                    .map(|h| h.to_canonical_bytes())
+            }),
+            "epoch1_first_id" => continue,
             n if n.starts_with("epoch") => Box::new(|b: &[u8]| {
                 decode_exact::<EpochRecord>(b, limits)
                     .ok()
                     .map(|r| r.to_canonical_bytes())
             }),
+            n if n.starts_with("exec_receipt_") => {
+                Box::new(|b: &[u8]| Receipt::from_bytes(b).ok().map(Receipt::to_bytes))
+            }
             _ => continue,
         };
         assert_one_encoding(name, &bytes, decode);
         checked += 1;
     }
-    // A proposal, two state votes, genesis, a set change, two epoch records.
-    assert_eq!(checked, 7);
+    // A proposal, two state votes, genesis, a set change, two epoch records,
+    // two receipts, and since E6.4 an epoch start certificate, epoch 1's
+    // first header and a `NewView` carrying the certificate.
+    assert_eq!(checked, 12);
 }

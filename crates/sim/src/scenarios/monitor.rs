@@ -51,7 +51,9 @@ pub struct Monitor {
     /// with the node that applied it.
     canon: Vec<(BlockId, Digest, usize)>,
     votes: HonestVotes,
-    slots: BTreeMap<(usize, &'static str, u64), BlockId>,
+    /// Signed slots by validator, kind, and (epoch, view): views restart
+    /// in each epoch (D-151 B3).
+    slots: BTreeMap<(usize, &'static str, (u64, u64)), BlockId>,
     seen: BTreeMap<usize, Seen>,
     reported: BTreeSet<String>,
     gst: Option<u64>,
@@ -101,9 +103,11 @@ impl Monitor {
             self.votes.entry(node.validator).or_default();
             let start = self.seen.entry(node.index).or_default().signed;
             for a in &node.signed[start..] {
-                let (kind, view, block) = match a {
-                    Authorization::Vote(s) => ("vote", s.view.get(), s.block_id),
-                    Authorization::Proposal(s) => ("proposal", s.round.get(), s.block_id),
+                let (kind, epoch, view, block) = match a {
+                    Authorization::Vote(s) => ("vote", s.epoch.get(), s.view.get(), s.block_id),
+                    Authorization::Proposal(s) => {
+                        ("proposal", s.epoch.get(), s.round.get(), s.block_id)
+                    }
                     _ => continue,
                 };
                 if kind == "vote"
@@ -111,7 +115,9 @@ impl Monitor {
                 {
                     set.insert((view, block));
                 }
-                if let Some(previous) = self.slots.insert((node.validator, kind, view), block)
+                if let Some(previous) = self
+                    .slots
+                    .insert((node.validator, kind, (epoch, view)), block)
                     && previous != block
                 {
                     let v = Violation::DoubleSign {

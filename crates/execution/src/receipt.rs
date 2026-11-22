@@ -1,10 +1,13 @@
 //! Receipts (D-52): one per payload entry, in payload order.
 //!
 //! Encoding: a tag byte, `0` applied, `1` stale nonce, `2` gapped nonce,
-//! `3` bad signature, `4` malformed; stale and gapped carry the expected
-//! and received nonces as `u64`.
+//! `3` bad signature, `4` malformed, `5` set change; stale and gapped carry
+//! the expected and received nonces as `u64`, a set change its
+//! [`SetChangeOutcome`] (D-162).
 
 use sagittarius_types::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact};
+
+use crate::system::SetChangeOutcome;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Receipt {
@@ -24,6 +27,8 @@ pub enum Receipt {
     /// The entry is not a transaction, is too large, or its correctly signed
     /// and sequenced body is not a valid body (the nonce still advances).
     Malformed,
+    /// A set-change entry (D-149), version 2: accepted or why not.
+    SetChange(SetChangeOutcome),
 }
 
 impl Receipt {
@@ -35,6 +40,7 @@ impl Receipt {
             Self::GappedNonce { .. } => "gapped",
             Self::BadSignature => "bad-signature",
             Self::Malformed => "malformed",
+            Self::SetChange(_) => "set-change",
         }
     }
 
@@ -63,6 +69,10 @@ impl Encode for Receipt {
             }
             Self::BadSignature => out.push(3),
             Self::Malformed => out.push(4),
+            Self::SetChange(outcome) => {
+                out.push(5);
+                outcome.encode(out);
+            }
         }
     }
 }
@@ -81,6 +91,7 @@ impl Decode for Receipt {
             },
             3 => Self::BadSignature,
             4 => Self::Malformed,
+            5 => Self::SetChange(SetChangeOutcome::decode(reader)?),
             tag => {
                 return Err(DecodeError::InvalidTag {
                     type_name: "Receipt",
@@ -109,6 +120,8 @@ mod tests {
             },
             Receipt::BadSignature,
             Receipt::Malformed,
+            Receipt::SetChange(SetChangeOutcome::Pending),
+            Receipt::SetChange(SetChangeOutcome::BadSignature),
         ] {
             assert_eq!(Receipt::from_bytes(&r.to_bytes()), Ok(r));
         }
@@ -120,7 +133,13 @@ mod tests {
             .to_bytes(),
             [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1]
         );
+        assert_eq!(
+            Receipt::SetChange(SetChangeOutcome::NoQuorum).to_bytes(),
+            [5, 4]
+        );
         assert!(Receipt::from_bytes(&[5]).is_err());
+        assert!(Receipt::from_bytes(&[5, 6]).is_err());
+        assert!(Receipt::from_bytes(&[6]).is_err());
         assert!(Receipt::from_bytes(&[0, 0]).is_err());
         assert!(Receipt::from_bytes(&[1, 0]).is_err());
     }

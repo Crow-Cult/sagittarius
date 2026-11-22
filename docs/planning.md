@@ -125,7 +125,10 @@ In order, the work that unblocks the most:
 30. W1.1 web-track decisions, then W1.2 the TypeScript SDK; in parallel with item 29, owned
     by the frontend side.
 31. ~~E6.2 header version 2 with block timestamps.~~ Done (2026-11-13): D-154 to D-160.
-    Next E6.3 and E6.4, then E6.5 and the M6 exit gate.
+    ~~E6.3 set changes in execution.~~ Done (2026-11-13): D-161 to D-164. E6.4 part 1, the
+    handoff in consensus and storage, done (2026-11-14): D-165 to D-169. Next E6.4 part 2
+    (sync across epochs, followers), then E6.5 and the M6 exit gate; E6.5's devnet join needs
+    a way to submit set changes.
 32. M7 after the M6 exit gate: ADRs and team workflow (E7.1 to E7.5 below). Its CI work
     absorbs item 1, CI as a required check.
 
@@ -841,19 +844,40 @@ check that no vote is signed for a block beyond its node's clock bound; D-154 to
 
 ### E6.3 Validator-set changes in execution
 
-- [ ] The set-change transaction executes in a system section of state covered by the state
-      root, for both applications, and queues the new set for the next boundary.
-- [ ] Refusals: not authorized, invalid set, or a change already pending (the second
-      required case above).
+- [x] The set-change transaction executes in a system section of state covered by the state
+      root, for both applications, and queues the new set for the next boundary (D-161;
+      snapshots D-164).
+- [x] Refusals: not authorized, invalid set, or a change already pending (the second
+      required case above), each with its own receipt (D-162), keys under D-142 (D-163).
+
+Done (2026-11-13): `testkit/tests/epochs.rs` (both applications, weighted quorum, every
+refusal, the boundary claim and the takeover at the next epoch, snapshots), and the
+independent Python generator agrees on the receipts, the system elements, the state root
+and the snapshot after a set change. Submitting set changes to a node (an endpoint, gossip,
+the block builder, and a tool to collect signatures) is not in any epic yet; see Next up 31.
 
 ### E6.4 Consensus, sync and storage across epochs
 
-- [ ] Each epoch's certificates, votes, timeouts, proposals and state votes verify only under
-      that epoch's set (the first required case above).
-- [ ] The reducer ends an epoch at the boundary commit and starts the next at view 0; the
-      pacemaker, reputation and vote buffers reset; the safety journal records the epoch.
-- [ ] Range sync and certified checkpoint sync across one or more epoch changes.
-- [ ] Crash points through the handoff: a node killed at each one restarts in the right epoch.
+- [x] Each epoch's certificates, votes, timeouts, proposals and state votes verify only under
+      that epoch's set (the first required case above; D-165, D-166).
+- [x] The reducer ends an epoch at the boundary commit and starts the next at view 0; the
+      pacemaker, reputation and vote buffers reset; the safety journal records the epoch
+      (D-165 to D-169).
+- [ ] Range sync and certified checkpoint sync across one or more epoch changes. Range sync
+      to a boundary and on into the next epoch works for a validator of both epochs (the
+      `epoch-crashes` scenario); part 2 adds the epoch-proof chain, checkpoint sync, and
+      followers (D-153) for nodes outside the set.
+- [x] Crash points through the handoff: a node killed at each one restarts in the right epoch.
+
+Part 1 done (2026-11-14): `testkit/tests/handoff.rs` (the `EpochStart` codec and pinning,
+certificates that do not cross epochs, empty suffix blocks, bridged commit proofs),
+`safety/tests/epochs.rs`, `storage/tests/epochs.rs` (begin an epoch only on its boundary,
+reopen, and a kill at each crash point of the handoff), `sim/tests/epochs.rs`,
+`node/tests/epochs.rs` (four processes cross height 1,000 and one restarts in epoch 1),
+the `epoch-handoff`, `epoch-set-change` and `epoch-crashes` scenarios in the M3 report,
+and four golden vectors (`EpochStart`, epoch 1's first header and ID, a `NewView`). A
+validator removed by a set change refuses to start after the handoff until followers
+exist (part 2).
 
 ### E6.5 Simulator, devnet and exit gate
 

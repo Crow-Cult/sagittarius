@@ -18,9 +18,10 @@ use sagittarius_types::{
     SyncKind, SyncRequest, TimerId, ValidatedBlock, ValidatorId,
 };
 
-pub type Validator<'a> = BlockValidator<'a, Blake3Hasher, Ed25519Verifier>;
+pub type Validator<'a> = BlockValidator<Blake3Hasher, Ed25519Verifier>;
 
 /// The genesis stake-weighted schedule (D-13), as the runtime supplies it.
+#[derive(Clone, Copy)]
 pub struct Leaders<'a>(pub &'a TestNetwork);
 
 impl LeaderSchedule for Leaders<'_> {
@@ -103,7 +104,7 @@ pub struct Node {
 
 pub struct Cluster<'a> {
     pub net: &'a TestNetwork,
-    pub engine: Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>,
+    pub engine: Engine<Blake3Hasher, Ed25519Verifier, Leaders<'a>>,
     pub validator: &'a Validator<'a>,
     pub nodes: Vec<Node>,
     pub config: NetConfig,
@@ -123,7 +124,7 @@ impl<'a> Cluster<'a> {
         let rng = config.jitter.map_or(0, |(seed, _)| seed);
         let mut cluster = Self {
             net,
-            engine: Engine::new(validator, leaders),
+            engine: Engine::new(validator, *leaders),
             validator,
             nodes: Vec::new(),
             config,
@@ -405,9 +406,12 @@ impl<'a> Cluster<'a> {
                 }
             }
             Effect::Halted(_) => self.nodes[i].halted = true,
-            // Committed-range sync needs a block store; `sagittarius-sim`
-            // exercises it (D-60).
-            Effect::FetchCommitted { .. } | Effect::ServeCommitted { .. } => {}
+            // Committed-range sync needs a block store, and version 0
+            // networks have no epochs; `sagittarius-sim` exercises both
+            // (D-60, D-165).
+            Effect::FetchCommitted { .. }
+            | Effect::ServeCommitted { .. }
+            | Effect::EpochClosed { .. } => {}
         }
     }
 

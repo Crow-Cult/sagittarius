@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::num::NonZeroU128;
+use std::sync::Arc;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::primitives::{EpochNumber, PublicKeyBytes, ValidatorId, VotingPower};
@@ -116,12 +117,14 @@ impl std::error::Error for PowerError {}
 ///
 /// A validator's index in this order is its position in certificate signer
 /// bitmaps.
+/// Cheap to clone: the validators are shared, so every epoch's verifiers can
+/// own their set (D-165).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatorSet {
     epoch: EpochNumber,
-    validators: Vec<Validator>,
+    validators: Arc<[Validator]>,
     /// `cumulative_power[i]` is the summed power of validators `0..=i`.
-    cumulative_power: Vec<u128>,
+    cumulative_power: Arc<[u128]>,
     total_power: NonZeroU128,
 }
 
@@ -177,8 +180,8 @@ impl ValidatorSet {
         let total_power = NonZeroU128::new(total).ok_or(ValidatorSetError::Empty)?;
         Ok(Self {
             epoch,
-            validators,
-            cumulative_power,
+            validators: validators.into(),
+            cumulative_power: cumulative_power.into(),
             total_power,
         })
     }
@@ -259,6 +262,20 @@ impl Encode for ValidatorSet {
             })
             .collect();
         entries.encode(out);
+    }
+}
+
+/// Validator IDs derived with a [`Hasher`](crate::scheme::Hasher), as
+/// genesis derives them: `BLAKE3(ValidatorId domain, key)` (D-163). For
+/// code that builds sets at run time without the crypto crate.
+pub struct HashedIds<'a, H>(pub &'a H);
+
+impl<H: crate::scheme::Hasher> ValidatorIdScheme for HashedIds<'_, H> {
+    fn validator_id(&self, key: &PublicKeyBytes) -> ValidatorId {
+        ValidatorId::new(
+            self.0
+                .digest(crate::domain::Domain::ValidatorId, key.as_bytes()),
+        )
     }
 }
 

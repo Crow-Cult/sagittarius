@@ -191,6 +191,12 @@ impl BlockTree {
     /// A tree whose root and committed tip is `root`, a finalized block known
     /// from the finality record (restart). Blocks below it are never stored.
     pub fn rooted_at(genesis_id: BlockId, root: ParentRef, limits: TreeLimits) -> Self {
+        Self::rooted_at_epoch(VerifiedParent::Genesis { genesis_id }, root, limits)
+    }
+
+    /// A tree for an epoch whose first block is justified by `root_cert`
+    /// (genesis, or the epoch start, D-166), with finalized tip `root`.
+    pub fn rooted_at_epoch(root_cert: VerifiedParent, root: ParentRef, limits: TreeLimits) -> Self {
         Self {
             limits,
             root,
@@ -202,7 +208,7 @@ impl BlockTree {
             blocks: BTreeMap::new(),
             root_children: BTreeSet::new(),
             qcs: BTreeMap::new(),
-            high_qc: VerifiedParent::Genesis { genesis_id },
+            high_qc: root_cert,
             proposed: BTreeSet::new(),
             orphans: OrphanPool::default(),
             wanted: BTreeMap::new(),
@@ -396,7 +402,7 @@ impl BlockTree {
         &mut self,
         proposal: Proposal,
         rule: &dyn ProposerRule,
-        validator: &BlockValidator<'_, H, V>,
+        validator: &BlockValidator<H, V>,
     ) -> TreeEvents {
         let mut events = TreeEvents::default();
         let claimed = validator.block_id(&proposal.block.header);
@@ -487,7 +493,7 @@ impl BlockTree {
         &mut self,
         blocks: Vec<Block>,
         rule: &dyn ProposerRule,
-        validator: &BlockValidator<'_, H, V>,
+        validator: &BlockValidator<H, V>,
     ) -> TreeEvents {
         let mut events = TreeEvents::default();
         let mut blocks: Vec<(BlockId, Block)> = blocks
@@ -534,7 +540,7 @@ impl BlockTree {
         &mut self,
         mut blocks: Vec<Block>,
         rule: &dyn ProposerRule,
-        validator: &BlockValidator<'_, H, V>,
+        validator: &BlockValidator<H, V>,
     ) -> TreeEvents {
         let mut events = TreeEvents::default();
         blocks.sort_by_key(|b| b.header.height);
@@ -703,7 +709,7 @@ impl BlockTree {
         &mut self,
         id: BlockId,
         orphan: Orphan,
-        validator: &BlockValidator<'_, H, V>,
+        validator: &BlockValidator<H, V>,
         events: &mut TreeEvents,
     ) {
         if self.orphans.len() >= self.limits.max_orphans
@@ -718,8 +724,9 @@ impl BlockTree {
         };
         let qc = match validator.certs().verify_parent(justify, &orphan.parent) {
             Ok(VerifiedParent::Quorum(qc)) => qc,
-            // A genesis justify means the parent is genesis, which is known.
-            Ok(VerifiedParent::Genesis { .. }) => {
+            // A root justify means the parent is the epoch's root, which is
+            // known.
+            Ok(VerifiedParent::Genesis { .. } | VerifiedParent::EpochStart { .. }) => {
                 events.rejected.push((
                     id,
                     Rejection::NotAboveRoot {
@@ -752,7 +759,7 @@ impl BlockTree {
         proposal: Option<ValidatedProposal>,
         unrequested: bool,
         rule: &dyn ProposerRule,
-        validator: &BlockValidator<'_, H, V>,
+        validator: &BlockValidator<H, V>,
         events: &mut TreeEvents,
     ) {
         let mut queue = vec![(block, proposal, unrequested)];

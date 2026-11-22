@@ -337,6 +337,7 @@ CertificateProof   = 0x00 ‖ signature [64] × popcount(signers)   (individual 
 QuorumCertificate  = epoch u64 ‖ view u64 ‖ block_id [32] ‖ signers SignerBitmap ‖ proof
 TimeoutCertificate = epoch u64 ‖ view u64 ‖ signers SignerBitmap ‖ proof
 ParentCertificate  = 0x00 (genesis) | 0x01 ‖ QuorumCertificate
+                     | 0x02 ‖ epoch u64   (EpochStart, epoch > 0; version 2, D-166)
 
 BlockHeader = parent_id [32] ‖ height u64 ‖ round u64 ‖ epoch u64 ‖ proposer [32]
               ‖ payload_hash [32] ‖ justify ParentCertificate
@@ -431,10 +432,32 @@ its clock reading with each message and each batch (D-156).
 
 A transaction's payload entry is `0x00 ‖ Transaction`, so a submitted transaction may
 be at most `max_tx_bytes − 1` bytes; mempools and gossip carry bare transactions and
-the block builder adds the kind. Until E6.3 every entry that is not a transaction gets
-the `Malformed` receipt (D-157). Fills in `/trades` and `/account/{id}/trades` and
-committed transactions in `/tx/{id}` carry their block's `time` (`null` before
+the block builder adds the kind (D-157). Fills in `/trades` and `/account/{id}/trades`
+and committed transactions in `/tx/{id}` carry their block's `time` (`null` before
 version 2).
+
+Set changes execute in both applications (D-161 to D-164). Executed state holds a system
+section, two elements in the root's multiset hash beside the application's:
+
+```text
+0x10 ‖ epoch u64 ‖ validators Vec<ValidatorEntry>        the current epoch's set
+0x11 ‖ next_epoch u64 ‖ validators Vec<ValidatorEntry>   the pending set, if any
+Receipt (both applications) = … | 0x05 ‖ outcome u8
+outcome = 0 pending | 1 wrong epoch | 2 already pending | 3 invalid set
+        | 4 no quorum | 5 bad signature
+Snapshot = 0x03 ‖ toy contents ‖ System | 0x04 ‖ exchange contents ‖ System
+System   = epoch u64 ‖ current Vec<ValidatorEntry> ‖ pending Option<Vec<ValidatorEntry>>
+```
+
+The block at height h belongs to epoch `(h − 1) / L`. Executing the first block of an
+epoch moves the pending set, or with none the same validators, into the current one.
+A set-change entry is checked in the order of its outcomes: it must name the next
+epoch, nothing may be pending, the set must be valid as genesis requires (keys under
+D-142 included), its signers must be members of the current set holding quorum power,
+and every signature must verify over `SetChangeStatement` for the current epoch; then
+it becomes pending. A body that does not decode is `Malformed`, and any other kind of
+entry too. The boundary claim's `next_set_hash` is the hash of the pending set, or of
+the same validators, for the next epoch.
 
 ### Toy transactions (decision D-17)
 
@@ -652,9 +675,10 @@ Model-checked in `spec/tla/Epochs.tla` (rules B1 to B3):
 - **B2 Closing.** The closing block T_e is epoch e's finalized block at height
   H_e. Its closing proof is a C1 commit of an epoch-e block X at height ≥ H_e
   that descends from T_e: QC(X), the QC of X's child in the next view, and the
-  headers from T_e to X. The first block of epoch e + 1 has parent T_e, height
-  H_e + 1, and as justify the closing proof (a new `ParentCertificate` kind,
-  `EpochStart`), which ranks as view 0 for the vote rule, as genesis does.
+  headers from T_e to X (the commit proof's `bridge`, D-168). Every node stores
+  it with T_e. The first block of epoch e + 1 has parent T_e, height H_e + 1,
+  and as justify `EpochStart(e + 1)`, a certificate without signatures pinned
+  to T_e (D-166), which ranks as view 0 for the vote rule, as genesis does.
 - **B3 Separation.** Every vote, timeout, proposal, state vote and certificate
   names its epoch and verifies only under that epoch's set. Each epoch has its
   own safety state (last voted view, lock) in the safety journal; the pacemaker,
@@ -662,9 +686,19 @@ Model-checked in `spec/tla/Epochs.tla` (rules B1 to B3):
   leader schedule uses S_{e+1} and its set hash (D-13 already hashes the set).
 
 A validator of epoch e stops proposing, voting and sending timeouts in epoch e
-once it holds a closing proof; it keeps answering sync for epoch e. A validator
-of epoch e + 1 acts in it once it has executed T_e, which tells it S_{e+1} (the
-runtime hands the reducer an `EpochStart(e + 1, set)` input).
+once it holds a closing proof; it keeps answering sync for epoch e. A validator of epoch e + 1 acts in it
+once it has executed T_e, which tells it S_{e+1}: the runtime records the handoff
+in its store and starts a new reducer for epoch e + 1 rooted at T_e (D-165).
+Messages name their epoch; a node drops earlier epochs' messages, buffers the
+next epoch's until its handoff, and range-syncs up to its boundary when it sees
+them (D-169). The safety journal's records carry their epoch, and each epoch
+recovers only its own (D-167):
+
+```text
+SafetyRecord = 0x01 ‖ epoch u64 ‖ last_voted_view u64 ‖ last_proposed_view u64
+               ‖ locked_qc ParentCertificate ‖ halt Option<HaltEvidence> ‖ authorization
+               (format 0, before epochs: 0x00 ‖ the same without the epoch, read as epoch 0)
+```
 
 ### Proving an epoch change (D-152)
 

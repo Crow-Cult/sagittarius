@@ -184,49 +184,80 @@ impl TestNetwork {
         ParentRef::genesis(self.genesis.genesis_id())
     }
 
-    pub fn cert_verifier(&self) -> CertVerifier<'_, Ed25519Verifier> {
+    pub fn cert_verifier(&self) -> CertVerifier<Ed25519Verifier> {
         self.genesis.cert_verifier(&Ed25519Verifier)
     }
 
-    pub fn block_validator(&self) -> BlockValidator<'_, Blake3Hasher, Ed25519Verifier> {
+    pub fn block_validator(&self) -> BlockValidator<Blake3Hasher, Ed25519Verifier> {
         self.genesis.block_validator(&Ed25519Verifier)
     }
 
     pub fn vote_statement(&self, view: Round, block_id: BlockId) -> VoteStatement {
+        self.vote_statement_in(EpochNumber::ZERO, view, block_id)
+    }
+
+    /// Epoch `epoch`'s vote statement; the same validators sign every epoch
+    /// of a test network (D-165).
+    pub fn vote_statement_in(
+        &self,
+        epoch: EpochNumber,
+        view: Round,
+        block_id: BlockId,
+    ) -> VoteStatement {
         VoteStatement {
             context: *self.context(),
-            epoch: EpochNumber::ZERO,
+            epoch,
             view,
             block_id,
         }
     }
 
     pub fn timeout_statement(&self, view: Round) -> TimeoutStatement {
+        self.timeout_statement_in(EpochNumber::ZERO, view)
+    }
+
+    pub fn timeout_statement_in(&self, epoch: EpochNumber, view: Round) -> TimeoutStatement {
         TimeoutStatement {
             context: *self.context(),
-            epoch: EpochNumber::ZERO,
+            epoch,
             view,
         }
     }
 
     pub fn vote(&self, index: usize, view: Round, block_id: BlockId) -> Vote {
+        self.vote_in(EpochNumber::ZERO, index, view, block_id)
+    }
+
+    pub fn vote_in(
+        &self,
+        epoch: EpochNumber,
+        index: usize,
+        view: Round,
+        block_id: BlockId,
+    ) -> Vote {
         Vote {
-            epoch: EpochNumber::ZERO,
+            epoch,
             view,
             block_id,
             voter: self.id(index),
             signature: self
-                .vote_statement(view, block_id)
+                .vote_statement_in(epoch, view, block_id)
                 .sign_with(self.signer(index)),
         }
     }
 
     pub fn timeout(&self, index: usize, view: Round) -> Timeout {
+        self.timeout_in(EpochNumber::ZERO, index, view)
+    }
+
+    pub fn timeout_in(&self, epoch: EpochNumber, index: usize, view: Round) -> Timeout {
         Timeout {
-            epoch: EpochNumber::ZERO,
+            epoch,
             view,
             sender: self.id(index),
-            signature: self.timeout_statement(view).sign_with(self.signer(index)),
+            signature: self
+                .timeout_statement_in(epoch, view)
+                .sign_with(self.signer(index)),
         }
     }
 
@@ -241,9 +272,25 @@ impl TestNetwork {
         block_id: BlockId,
         signers: impl IntoIterator<Item = usize>,
     ) -> QuorumCertificate {
-        let (signers, proof) = self.sign_all(&self.vote_statement(view, block_id), signers);
+        self.qc_in(EpochNumber::ZERO, view, block_id, signers)
+    }
+
+    /// [`TestNetwork::qc`] in epoch `epoch`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an index outside the set or a repeated index.
+    pub fn qc_in(
+        &self,
+        epoch: EpochNumber,
+        view: Round,
+        block_id: BlockId,
+        signers: impl IntoIterator<Item = usize>,
+    ) -> QuorumCertificate {
+        let (signers, proof) =
+            self.sign_all(&self.vote_statement_in(epoch, view, block_id), signers);
         QuorumCertificate {
-            epoch: EpochNumber::ZERO,
+            epoch,
             view,
             block_id,
             signers,
@@ -261,9 +308,23 @@ impl TestNetwork {
     ///
     /// Panics on an index outside the set or a repeated index.
     pub fn tc(&self, view: Round, signers: impl IntoIterator<Item = usize>) -> TimeoutCertificate {
-        let (signers, proof) = self.sign_all(&self.timeout_statement(view), signers);
+        self.tc_in(EpochNumber::ZERO, view, signers)
+    }
+
+    /// [`TestNetwork::tc`] in epoch `epoch`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an index outside the set or a repeated index.
+    pub fn tc_in(
+        &self,
+        epoch: EpochNumber,
+        view: Round,
+        signers: impl IntoIterator<Item = usize>,
+    ) -> TimeoutCertificate {
+        let (signers, proof) = self.sign_all(&self.timeout_statement_in(epoch, view), signers);
         TimeoutCertificate {
-            epoch: EpochNumber::ZERO,
+            epoch,
             view,
             signers,
             proof,
@@ -378,7 +439,80 @@ impl TestNetwork {
             tip_qc: qc(&chain[tip]),
             child: chain[tip + 1].clone(),
             child_qc: qc(&chain[tip + 1]),
+            bridge: Vec::new(),
         }
+    }
+
+    /// The genesis validators as epoch `epoch`'s set (no set change).
+    ///
+    /// # Panics
+    ///
+    /// Never: the genesis set is valid.
+    pub fn set_in(&self, epoch: EpochNumber) -> ValidatorSet {
+        let entries = self
+            .set()
+            .validators()
+            .iter()
+            .map(|v| sagittarius_types::ValidatorEntry {
+                id: v.id(),
+                public_key: *v.public_key(),
+                voting_power: v.voting_power(),
+            })
+            .collect();
+        ValidatorSet::try_new(epoch, entries, &sagittarius_crypto::Blake3IdScheme)
+            .expect("the genesis set is valid in any epoch")
+    }
+
+    /// The block validator of epoch `epoch`, rooted at `root` (D-165,
+    /// D-166), with the genesis validators.
+    pub fn validator_in(
+        &self,
+        epoch: EpochNumber,
+        root: BlockId,
+    ) -> BlockValidator<Blake3Hasher, Ed25519Verifier> {
+        self.block_validator().for_epoch(&self.set_in(epoch), root)
+    }
+
+    /// A happy-path version 2 chain of `len` blocks across epochs with no set
+    /// change: each epoch's blocks at rounds 1, 2, ..., the first justified
+    /// by `EpochStart` on the closing block of the epoch before (D-166).
+    ///
+    /// # Panics
+    ///
+    /// On a network without epochs.
+    pub fn epoch_chain(&self, len: u64) -> Vec<ValidatedBlock> {
+        let length = self.genesis.epoch_length().expect("a version 2 network");
+        let mut parent = self.genesis_parent();
+        let mut justify = ParentCertificate::Genesis;
+        let mut validator = self.block_validator();
+        let mut blocks: Vec<ValidatedBlock> = Vec::new();
+        let mut round = 0;
+        for height in 1..=len {
+            let epoch = EpochNumber::new((height - 1) / length);
+            if epoch != validator.certs().set().epoch() {
+                validator = self.validator_in(epoch, parent.id);
+                justify = ParentCertificate::EpochStart(epoch);
+                // The root ranks as view 0 in the epoch it begins.
+                parent.round = Round::ZERO;
+                round = 0;
+            }
+            round += 1;
+            let payload = Payload::new(vec![height.to_be_bytes().to_vec()]);
+            let mut block = self.block(&parent, justify, Round::new(round), payload);
+            block.header.epoch = epoch;
+            let block = validator
+                .validate_block(block, &parent)
+                .expect("fixture chain is valid");
+            parent = block.as_parent();
+            justify = ParentCertificate::Quorum(self.qc_in(
+                epoch,
+                block.round(),
+                block.id(),
+                0..self.len(),
+            ));
+            blocks.push(block);
+        }
+        blocks
     }
 
     /// Like [`TestNetwork::chain`], with the given payload entries per block.

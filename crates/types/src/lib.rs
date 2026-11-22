@@ -68,6 +68,6 @@ pub use transaction::{
     account_id,
 };
 pub use validator::{
-    MAX_VALIDATORS, PowerError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet,
-    ValidatorSetError,
+    HashedIds, MAX_VALIDATORS, PowerError, Validator, ValidatorEntry, ValidatorIdScheme,
+    ValidatorSet, ValidatorSetError,
 };

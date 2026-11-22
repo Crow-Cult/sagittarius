@@ -151,6 +151,10 @@ impl CachedVerifier {
 }
 
 impl Verifier for CachedVerifier {
+    fn check_key(&self, key: &PublicKeyBytes) -> Result<(), SignatureError> {
+        crate::ed25519::validate_public_key(key).map_err(|_| SignatureError::InvalidKey)
+    }
+
     fn verify(
         &self,
         key: &PublicKeyBytes,

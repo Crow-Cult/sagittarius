@@ -14,8 +14,12 @@ pub mod body;
 mod executor;
 pub mod receipt;
 mod state;
+pub mod system;
 
 pub use body::{Body, BodyLimits, Op};
 pub use executor::{ExecutionError, KvExecutor};
 pub use receipt::Receipt;
-pub use state::{KvState, LANES, LTHASH_BYTES, LtHash16, SNAPSHOT_VERSION};
+pub use state::{
+    KvState, LANES, LTHASH_BYTES, LtHash16, SNAPSHOT_VERSION, SNAPSHOT_VERSION_SYSTEM,
+};
+pub use system::{SetChangeOutcome, SystemState};

@@ -20,7 +20,7 @@ use crate::harness::{Leaders, Validator};
 pub struct Solo<'a> {
     pub net: &'a TestNetwork,
     pub me: usize,
-    pub engine: Engine<'a, Blake3Hasher, Ed25519Verifier, Leaders<'a>>,
+    pub engine: Engine<Blake3Hasher, Ed25519Verifier, Leaders<'a>>,
     pub state: ConsensusState,
     pub journal: MemoryJournal<Vec<u8>>,
     /// Every statement signed, with its signature, in order.
@@ -51,7 +51,7 @@ impl<'a> Solo<'a> {
         let mut solo = Self {
             net,
             me,
-            engine: Engine::new(validator, leaders),
+            engine: Engine::new(validator, *leaders),
             state,
             journal: MemoryJournal::new(),
             signed: Vec::new(),

@@ -1,7 +1,7 @@
 //! The executor a genesis names (D-123): one type for the node and the
 //! simulator, whichever application the chain runs.
 
-use sagittarius_execution::{BodyLimits, ExecutionError, KvExecutor};
+use sagittarius_execution::{BodyLimits, ExecutionError, KvExecutor, SystemState};
 use sagittarius_orderbook::ExchangeExecutor;
 use sagittarius_types::{
     AccountId, ExecutionResult, Executor, ExecutorSnapshot, Hasher, Height, ValidatedBlock,
@@ -25,18 +25,44 @@ impl<H: Hasher, V: Verifier> AppExecutor<H, V> {
     pub fn new(genesis: &ValidatedGenesis, hasher: H, verifier: V) -> Self {
         let context = *genesis.context();
         let limits = *genesis.limits();
+        // D-161: from version 2 the validator sets are part of the state.
+        let system = genesis.epoch_length().map(|length| {
+            SystemState::genesis(&hasher, length, genesis.config().validators.clone())
+        });
         match genesis.application() {
-            Application::KeyValue => Self::KeyValue(Box::new(KvExecutor::new(
-                hasher,
-                verifier,
-                context,
-                limits,
-                BodyLimits::DEFAULT,
-            ))),
-            Application::Exchange(exchange) => Self::Exchange(Box::new(
-                ExchangeExecutor::new(hasher, verifier, context, limits, exchange)
-                    .expect("a validated genesis builds its exchange"),
-            )),
+            Application::KeyValue => {
+                let executor =
+                    KvExecutor::new(hasher, verifier, context, limits, BodyLimits::DEFAULT);
+                Self::KeyValue(Box::new(match system {
+                    Some(system) => executor.with_system(system),
+                    None => executor,
+                }))
+            }
+            Application::Exchange(exchange) => {
+                let executor = ExchangeExecutor::new(hasher, verifier, context, limits, exchange)
+                    .expect("a validated genesis builds its exchange");
+                Self::Exchange(Box::new(match system {
+                    Some(system) => executor.with_system(system),
+                    None => executor,
+                }))
+            }
+        }
+    }
+
+    /// The validator sets, on a version 2 chain (D-161).
+    pub fn system(&self) -> Option<&SystemState> {
+        match self {
+            Self::KeyValue(e) => e.system(),
+            Self::Exchange(e) => e.system(),
+        }
+    }
+
+    /// Right after executing the boundary height `height`, the hash of the
+    /// set that runs the next epoch (D-152, D-159); `None` elsewhere.
+    pub fn boundary_set_hash(&self, height: Height) -> Option<sagittarius_types::Digest> {
+        match self {
+            Self::KeyValue(e) => e.boundary_set_hash(height),
+            Self::Exchange(e) => e.boundary_set_hash(height),
         }
     }
 
@@ -72,7 +98,8 @@ impl<H: Hasher, V: Verifier> AppExecutor<H, V> {
     }
 
     /// The short kind of a receipt this executor wrote (`applied`,
-    /// `stale`, `gapped`, `bad-signature`, `malformed`), or `undecodable`.
+    /// `stale`, `gapped`, `bad-signature`, `malformed`, `set-change`), or
+    /// `undecodable`.
     pub fn receipt_kind(&self, receipt: &[u8]) -> &'static str {
         match self {
             Self::KeyValue(_) => sagittarius_execution::Receipt::from_bytes(receipt)

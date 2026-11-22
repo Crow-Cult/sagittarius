@@ -10,7 +10,8 @@ use sagittarius_types::{
 
 use crate::body::{Body, BodyLimits};
 use crate::receipt::Receipt;
-use crate::state::KvState;
+use crate::state::{KvState, SNAPSHOT_VERSION_SYSTEM};
+use crate::system::{SystemState, set_change_body};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionError {
@@ -59,6 +60,8 @@ pub struct KvExecutor<H, V> {
     limits: ProtocolLimits,
     body_limits: BodyLimits,
     state: KvState,
+    /// The validator sets, on version 2 chains (D-161).
+    system: Option<SystemState>,
     last: Option<ExecutionResult>,
 }
 
@@ -77,8 +80,38 @@ impl<H: Hasher, V: Verifier> KvExecutor<H, V> {
             limits,
             body_limits,
             state: KvState::default(),
+            system: None,
             last: None,
         }
+    }
+
+    /// Keeps the validator sets in state (version 2, D-161), starting from
+    /// `system` at genesis.
+    #[must_use]
+    pub fn with_system(mut self, system: SystemState) -> Self {
+        self.system = Some(system);
+        self
+    }
+
+    pub fn system(&self) -> Option<&SystemState> {
+        self.system.as_ref()
+    }
+
+    /// At a boundary height just executed, the next epoch's set hash
+    /// (D-152, D-159).
+    pub fn boundary_set_hash(&self, height: Height) -> Option<Digest> {
+        self.system
+            .as_ref()
+            .and_then(|s| s.boundary_set_hash(&self.hasher, height))
+    }
+
+    fn root(&self, height: Height, block_id: &sagittarius_types::BlockId) -> Digest {
+        self.state.root_with(
+            &self.hasher,
+            height,
+            block_id,
+            self.system.as_ref().map(SystemState::accumulator),
+        )
     }
 
     pub fn state(&self) -> &KvState {
@@ -102,6 +135,44 @@ impl<H: Hasher, V: Verifier> KvExecutor<H, V> {
     /// The current state root (genesis state at height 0 has none yet).
     pub fn state_root(&self) -> Option<Digest> {
         self.last.as_ref().map(|r| r.state_root)
+    }
+
+    /// The state and system section of `snapshot`, in the format this
+    /// chain's version uses (D-164).
+    fn decode_snapshot(
+        &self,
+        snapshot: &ExecutorSnapshot,
+    ) -> Result<(KvState, Option<SystemState>), ExecutionError> {
+        let bad = |_| ExecutionError::BadSnapshot("state does not decode");
+        let Some(system) = &self.system else {
+            return KvState::from_bytes(&self.hasher, &snapshot.state)
+                .map(|s| (s, None))
+                .map_err(bad);
+        };
+        let (&version, rest) = snapshot
+            .state
+            .split_first()
+            .ok_or(ExecutionError::BadSnapshot("empty snapshot"))?;
+        if version != SNAPSHOT_VERSION_SYSTEM {
+            return Err(ExecutionError::BadSnapshot(
+                "snapshot format of another version",
+            ));
+        }
+        let mut reader = sagittarius_types::Reader::new(
+            rest,
+            sagittarius_types::DecodeLimits::new(u32::MAX, u32::MAX),
+        );
+        let state = KvState::decode_contents(&self.hasher, &mut reader).map_err(bad)?;
+        let restored =
+            SystemState::decode_section(&self.hasher, system.epoch_length(), &mut reader)
+                .map_err(bad)?;
+        reader.finish().map_err(bad)?;
+        if restored.epoch() != restored.epoch_of(snapshot.height) {
+            return Err(ExecutionError::BadSnapshot(
+                "system epoch is not the height's",
+            ));
+        }
+        Ok((state, Some(restored)))
     }
 
     /// Executes one payload entry, decoded and signature-checked with the
@@ -165,21 +236,32 @@ impl<H: Hasher, V: Verifier> Executor for KvExecutor<H, V> {
                 found: block.height(),
             });
         }
+        if let Some(system) = &mut self.system {
+            system.enter(&self.hasher, block.height());
+        }
+        let entries = block.payload().transactions();
         // One batch of signature checks for the whole block (D-137).
-        let receipts = Transaction::verify_entries(
-            block.payload().transactions(),
+        let checked = Transaction::verify_entries(
+            entries,
             &self.context,
             &self.limits,
             &self.hasher,
             &self.verifier,
-        )
-        .into_iter()
-        .map(|checked| self.execute(checked).to_bytes())
-        .collect();
+        );
+        let mut receipts = Vec::with_capacity(entries.len());
+        for (entry, checked) in entries.iter().zip(checked) {
+            let receipt = match (set_change_body(entry, &self.context), &mut self.system) {
+                (Some(body), Some(system)) => system
+                    .apply_set_change(body, &self.context, &self.hasher, &self.verifier)
+                    .map_or(Receipt::Malformed, Receipt::SetChange),
+                _ => self.execute(checked),
+            };
+            receipts.push(receipt.to_bytes());
+        }
         let result = ExecutionResult {
             block_id: block.id(),
             height: block.height(),
-            state_root: self.state.root(&self.hasher, block.height(), &block.id()),
+            state_root: self.root(block.height(), &block.id()),
             receipts,
         };
         self.last = Some(result.clone());
@@ -195,7 +277,16 @@ impl<H: Hasher, V: Verifier> Executor for KvExecutor<H, V> {
             height: last.height,
             block_id: last.block_id,
             state_root: last.state_root,
-            state: self.state.to_bytes(),
+            state: match &self.system {
+                None => self.state.to_bytes(),
+                // D-164: the contents, then the system section.
+                Some(system) => {
+                    let mut out = vec![SNAPSHOT_VERSION_SYSTEM];
+                    self.state.encode_contents(&mut out);
+                    system.encode_section(&mut out);
+                    out
+                }
+            },
         })
     }
 
@@ -203,12 +294,18 @@ impl<H: Hasher, V: Verifier> Executor for KvExecutor<H, V> {
         if snapshot.height == Height::ZERO {
             return Err(ExecutionError::BadSnapshot("height zero"));
         }
-        let state = KvState::from_bytes(&self.hasher, &snapshot.state)
-            .map_err(|_| ExecutionError::BadSnapshot("state does not decode"))?;
-        if state.root(&self.hasher, snapshot.height, &snapshot.block_id) != snapshot.state_root {
+        let (state, system) = self.decode_snapshot(snapshot)?;
+        let root = state.root_with(
+            &self.hasher,
+            snapshot.height,
+            &snapshot.block_id,
+            system.as_ref().map(SystemState::accumulator),
+        );
+        if root != snapshot.state_root {
             return Err(ExecutionError::BadSnapshot("root does not recompute"));
         }
         self.state = state;
+        self.system = system;
         self.last = Some(ExecutionResult {
             block_id: snapshot.block_id,
             height: snapshot.height,

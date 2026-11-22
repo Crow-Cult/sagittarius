@@ -19,6 +19,9 @@ use crate::types::{AssetId, MarketId, OrderId, Side, Tif};
 
 /// Snapshot format version (D-100; version 1 is the toy executor's).
 pub const SNAPSHOT_VERSION: u8 = 2;
+/// The same contents followed by the system section, on protocol version 2
+/// chains (D-164; version 3 is the toy executor's).
+pub const SNAPSHOT_VERSION_SYSTEM: u8 = 4;
 
 const SUPPLY_BOUND: &str = "supply bounds every balance";
 
@@ -721,6 +724,16 @@ impl Exchange {
     /// If a count exceeds `u32::MAX`; the D-118 caps keep them far below.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![SNAPSHOT_VERSION];
+        self.encode_contents(&mut out);
+        out
+    }
+
+    /// The snapshot without its version byte.
+    ///
+    /// # Panics
+    ///
+    /// As [`Exchange::to_bytes`].
+    pub fn encode_contents(&self, out: &mut Vec<u8>) {
         let entries = |out: &mut Vec<u8>, items: Vec<Vec<u8>>| {
             u32::try_from(items.len())
                 .expect("state counts fit u32")
@@ -730,34 +743,33 @@ impl Exchange {
             }
         };
         entries(
-            &mut out,
+            out,
             self.nonces
                 .iter()
                 .map(|(a, &n)| element::nonce(a, n))
                 .collect(),
         );
         entries(
-            &mut out,
+            out,
             self.balances
                 .iter()
                 .map(|(&(a, asset), b)| element::balance(&a, asset, b.available, b.locked))
                 .collect(),
         );
         entries(
-            &mut out,
+            out,
             self.supply
                 .iter()
                 .map(|(&a, &s)| element::supply(a, s))
                 .collect(),
         );
         entries(
-            &mut out,
+            out,
             self.index
                 .keys()
                 .filter_map(|&id| self.element(Key::Order(id)))
                 .collect(),
         );
-        out
     }
 
     /// Decodes [`Exchange::to_bytes`] for `config`, recomputes the
@@ -778,10 +790,26 @@ impl Exchange {
             });
         }
         let mut r = Reader::new(rest, DecodeLimits::new(0, u32::MAX));
+        let s = Self::decode_contents(config, hasher, &mut r)?;
+        r.finish()?;
+        Ok(s)
+    }
+
+    /// Reads [`Exchange::encode_contents`] from `r`, which the caller
+    /// finishes, recomputes the accumulator and audits the result.
+    ///
+    /// # Errors
+    ///
+    /// As [`Exchange::from_bytes`].
+    pub fn decode_contents(
+        config: Config,
+        hasher: &impl Hasher,
+        r: &mut Reader<'_>,
+    ) -> Result<Self, DecodeError> {
         let mut s = Self::new(config);
         for _ in 0..r.seq_len()? {
-            let account = AccountId::decode(&mut r)?;
-            let nonce = u64::decode(&mut r)?;
+            let account = AccountId::decode(r)?;
+            let nonce = u64::decode(r)?;
             if nonce == 0
                 || s.nonces
                     .last_key_value()
@@ -792,11 +820,11 @@ impl Exchange {
             s.nonces.insert(account, nonce);
         }
         for _ in 0..r.seq_len()? {
-            let account = AccountId::decode(&mut r)?;
-            let asset = AssetId::decode(&mut r)?;
+            let account = AccountId::decode(r)?;
+            let asset = AssetId::decode(r)?;
             let b = Balance {
-                available: u64::decode(&mut r)?,
-                locked: u64::decode(&mut r)?,
+                available: u64::decode(r)?,
+                locked: u64::decode(r)?,
             };
             if b.is_zero()
                 || s.config.asset(asset).is_none()
@@ -809,8 +837,8 @@ impl Exchange {
             s.balances.insert((account, asset), b);
         }
         for _ in 0..r.seq_len()? {
-            let asset = AssetId::decode(&mut r)?;
-            let total = u64::decode(&mut r)?;
+            let asset = AssetId::decode(r)?;
+            let total = u64::decode(r)?;
             if total == 0
                 || s.config.asset(asset).is_none()
                 || s.supply.last_key_value().is_some_and(|(l, _)| *l >= asset)
@@ -820,12 +848,12 @@ impl Exchange {
             s.supply.insert(asset, total);
         }
         for _ in 0..r.seq_len()? {
-            let market = MarketId::decode(&mut r)?;
-            let id = OrderId::decode(&mut r)?;
-            let owner = AccountId::decode(&mut r)?;
-            let side = Side::decode(&mut r)?;
-            let price = u64::decode(&mut r)?;
-            let remaining = u64::decode(&mut r)?;
+            let market = MarketId::decode(r)?;
+            let id = OrderId::decode(r)?;
+            let owner = AccountId::decode(r)?;
+            let side = Side::decode(r)?;
+            let price = u64::decode(r)?;
+            let remaining = u64::decode(r)?;
             let Some(m) = s.config.market(market).copied() else {
                 return Err(DecodeError::Invalid("order in an unknown market"));
             };
@@ -839,7 +867,6 @@ impl Exchange {
             }
             s.rest(market, side, id, owner, price, remaining);
         }
-        r.finish()?;
         s.dirty.clear();
         s.acc = s.recompute(hasher);
         s.audit().map_err(DecodeError::Invalid)?;

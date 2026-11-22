@@ -239,11 +239,13 @@ pub struct SafetyState {
 
 impl SafetyState {
     /// The state before any vote: locked on the genesis certificate.
-    pub(crate) fn genesis(genesis_id: BlockId) -> Self {
+    /// The state at an epoch's start: nothing signed, locked on the epoch's
+    /// root certificate (genesis, or the epoch start, D-166).
+    pub(crate) fn at_root(root: VerifiedParent) -> Self {
         Self {
             last_voted_view: Round::ZERO,
             last_proposed_view: Round::ZERO,
-            locked_qc: VerifiedParent::Genesis { genesis_id },
+            locked_qc: root,
             halt: None,
         }
     }
@@ -267,8 +269,13 @@ impl SafetyState {
         self.halt.as_ref()
     }
 
-    pub(crate) fn to_record(&self, authorization: Authorization) -> SafetyRecord {
+    pub(crate) fn to_record(
+        &self,
+        epoch: EpochNumber,
+        authorization: Authorization,
+    ) -> SafetyRecord {
         SafetyRecord {
+            epoch,
             last_voted_view: self.last_voted_view,
             last_proposed_view: self.last_proposed_view,
             locked_qc: self.locked_qc.to_raw(),
@@ -286,6 +293,9 @@ impl SafetyState {
 /// round trip through storage; recovery verifies the certificates again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyRecord {
+    /// The epoch whose safety state this is (D-167); each epoch starts
+    /// fresh.
+    pub epoch: EpochNumber,
     pub last_voted_view: Round,
     pub last_proposed_view: Round,
     pub locked_qc: ParentCertificate,
@@ -294,7 +304,9 @@ pub struct SafetyRecord {
 }
 
 /// Format version of [`SafetyRecord`], the first byte of its encoding.
-pub const RECORD_VERSION: u8 = 0;
+/// Version 1 adds the epoch after it (D-167); version 0 records, written
+/// before epochs, are epoch 0.
+pub const RECORD_VERSION: u8 = 1;
 
 impl SafetyRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -312,6 +324,7 @@ impl SafetyRecord {
 impl Encode for SafetyRecord {
     fn encode(&self, out: &mut Vec<u8>) {
         out.push(RECORD_VERSION);
+        self.epoch.encode(out);
         self.last_voted_view.encode(out);
         self.last_proposed_view.encode(out);
         self.locked_qc.encode(out);
@@ -322,14 +335,18 @@ impl Encode for SafetyRecord {
 
 impl Decode for SafetyRecord {
     fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let version = u8::decode(reader)?;
-        if version != RECORD_VERSION {
-            return Err(DecodeError::InvalidTag {
-                type_name: "SafetyRecord version",
-                tag: version,
-            });
-        }
+        let epoch = match u8::decode(reader)? {
+            0 => EpochNumber::ZERO,
+            RECORD_VERSION => EpochNumber::decode(reader)?,
+            version => {
+                return Err(DecodeError::InvalidTag {
+                    type_name: "SafetyRecord version",
+                    tag: version,
+                });
+            }
+        };
         Ok(Self {
+            epoch,
             last_voted_view: Round::decode(reader)?,
             last_proposed_view: Round::decode(reader)?,
             locked_qc: ParentCertificate::decode(reader)?,

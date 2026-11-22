@@ -363,6 +363,12 @@ pub enum RecoveryError {
     Inconsistent(JournalSequence),
     /// A certificate in the record does not verify.
     Certificate(JournalSequence, CertError),
+    /// A record from a later epoch than the one recovered: the journal is
+    /// ahead of the executed chain (D-167).
+    FutureEpoch(JournalSequence),
+    /// The node halted in an earlier epoch and was never cleared: a halt
+    /// carries over epochs until an operator acts (D-23, D-167).
+    HaltedInEarlierEpoch(EpochNumber),
 }
 
 impl fmt::Display for RecoveryError {
@@ -376,6 +382,8 @@ impl fmt::Display for RecoveryError {
             Self::ForeignStatement(s) => write!(f, "record {s} holds a foreign statement"),
             Self::Inconsistent(s) => write!(f, "record {s} authorizes beyond its own state"),
             Self::Certificate(s, e) => write!(f, "record {s}: {e}"),
+            Self::FutureEpoch(s) => write!(f, "record {s} is from a later epoch"),
+            Self::HaltedInEarlierEpoch(e) => write!(f, "halted in epoch {e}"),
         }
     }
 }
@@ -432,23 +440,38 @@ impl SafetyRules {
     /// covered by its own record's state, and verifies every certificate again.
     pub fn recover<V: Verifier>(
         config: SafetyConfig,
-        certs: &CertVerifier<'_, V>,
+        certs: &CertVerifier<V>,
         records: &[(JournalSequence, SafetyRecord)],
     ) -> Result<Recovered, RecoveryError> {
         if *certs.context() != config.context || certs.set().epoch() != config.epoch {
             return Err(RecoveryError::VerifierMismatch);
         }
-        let mut state = SafetyState::genesis(certs.genesis_id());
+        let mut state = SafetyState::at_root(certs.root_certificate());
         let mut last: Option<(JournalSequence, Authorization)> = None;
+        // D-167: records of earlier epochs only order the journal; the
+        // latest of them may hold a halt, which carries over.
+        let mut latest: Option<JournalSequence> = None;
+        let mut earlier_halt = None;
         for (sequence, record) in records {
             let sequence = *sequence;
-            if let Some((previous, _)) = last
+            if let Some(previous) = latest
                 && sequence <= previous
             {
                 return Err(RecoveryError::SequenceNotIncreasing {
                     previous,
                     found: sequence,
                 });
+            }
+            latest = Some(sequence);
+            if record.epoch < config.epoch {
+                earlier_halt = record.halt.is_some().then_some(record.epoch);
+                continue;
+            }
+            if record.epoch > config.epoch {
+                return Err(RecoveryError::FutureEpoch(sequence));
+            }
+            if let Some(epoch) = earlier_halt.filter(|_| last.is_none()) {
+                return Err(RecoveryError::HaltedInEarlierEpoch(epoch));
             }
             let next = Self::verify_record(&config, certs, sequence, record)?;
             if next.last_voted_view < state.last_voted_view
@@ -461,11 +484,16 @@ impl SafetyRules {
             state = next;
             last = Some((sequence, record.authorization));
         }
-        let next_intent = IntentId::new(last.map_or(0, |(s, _)| s.get())).checked_next();
+        if last.is_none()
+            && let Some(epoch) = earlier_halt
+        {
+            return Err(RecoveryError::HaltedInEarlierEpoch(epoch));
+        }
+        let next_intent = IntentId::new(latest.map_or(0, JournalSequence::get)).checked_next();
         let mut rules = Self {
             config,
             durable: state.clone(),
-            last_sequence: last.map(|(s, _)| s),
+            last_sequence: latest,
             reserved: state,
             pending: BTreeMap::new(),
             next_intent,
@@ -482,7 +510,7 @@ impl SafetyRules {
 
     fn verify_record<V: Verifier>(
         config: &SafetyConfig,
-        certs: &CertVerifier<'_, V>,
+        certs: &CertVerifier<V>,
         sequence: JournalSequence,
         record: &SafetyRecord,
     ) -> Result<SafetyState, RecoveryError> {
@@ -842,7 +870,7 @@ impl SafetyRules {
             self.fail();
             return Err(Refusal::Failed);
         };
-        let record = next.to_record(authorization);
+        let record = next.to_record(self.config.epoch, authorization);
         self.reserved = next.clone();
         self.pending.insert(
             id,

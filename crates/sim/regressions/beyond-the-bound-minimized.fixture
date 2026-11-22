@@ -15,6 +15,6 @@ liveness = off
 name = beyond-the-bound
 phase.0 = 0..375 partition=0,1,2|4,5,3
 timing = 20,100,2000
-trace = fbd5113ff3f55a7a45fc8bae81cfc91ff7d50328888c669d770e5cb6b14122c6
+trace = 4a64028c5e53b02d123450aa0a514ad04256dd00b9131ae61f40d3849b1d615b
 twins = 0,1
 validators = 1,1,1,1

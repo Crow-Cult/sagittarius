@@ -231,6 +231,28 @@ pub fn catalog() -> Vec<Fixture> {
                 ("skew.2", "300"),
             ],
         ),
+        // E6.4: version 2 chains across the first epoch boundary (height
+        // 1,000): the handoff to the next epoch's reducer at view 0 (D-165,
+        // D-166), a set change with new powers taking over there (D-161),
+        // and crashes on both sides of the boundary (D-167).
+        with(
+            scenario("epoch-handoff", 28, &four, 1_100),
+            &[("version", "2")],
+        ),
+        with(
+            scenario("epoch-set-change", 29, &four, 1_100),
+            &[("version", "2"), ("set_change.0", "1,2,3,4")],
+        ),
+        with(
+            scenario("epoch-crashes", 30, &four, 1_100),
+            &[
+                ("version", "2"),
+                ("crash.0", "0@25040..25290"),
+                ("crash.1", "1@25047..25049"),
+                ("crash.2", "2@25350..26500"),
+                ("crash.3", "3@25150..25152"),
+            ],
+        ),
         with(
             scenario("beyond-the-bound", 18, &four, 30),
             &[
@@ -305,6 +327,15 @@ pub fn about(name: &str) -> &'static str {
         }
         "exchange-byzantine-leader" => {
             "The exchange with a Byzantine leader that shows proposals to one node and withholds votes."
+        }
+        "epoch-handoff" => {
+            "Protocol version 2 across the first epoch boundary (height 1,000): each node closes epoch 0 and starts epoch 1 at view 0."
+        }
+        "epoch-set-change" => {
+            "A set change signed by all four validators in epoch 0 sets the powers to 1, 2, 3, 4, and epoch 1 runs with them."
+        }
+        "epoch-crashes" => {
+            "Four nodes crash around the epoch boundary and resume from their journals in the epoch their store is in; a failed view after height 1,000 makes the closing commit bridge a suffix block."
         }
         "beyond-the-bound" => {
             "Experiment: two Byzantine validators of four (3B >= W). Expected to fork."

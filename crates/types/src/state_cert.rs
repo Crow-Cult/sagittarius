@@ -241,7 +241,7 @@ impl VerifiedStateCert {
     }
 }
 
-impl<V: Verifier> CertVerifier<'_, V> {
+impl<V: Verifier> CertVerifier<V> {
     fn check_state_slot(&self, epoch: EpochNumber, claim: &StateClaim) -> Result<(), CertError> {
         if epoch != self.set().epoch() {
             return Err(CertError::WrongEpoch {
@@ -456,7 +456,7 @@ mod tests {
         }
     }
 
-    fn certs(set: &ValidatorSet) -> CertVerifier<'_, FakeScheme> {
+    fn certs(set: &ValidatorSet) -> CertVerifier<FakeScheme> {
         CertVerifier::new(
             context(1),
             set,

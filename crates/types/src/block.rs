@@ -168,6 +168,12 @@ pub enum BlockError {
         round: Round,
         justify_view: Round,
     },
+    /// A block of the epoch above its boundary height with transactions
+    /// (D-151 B1: suffix blocks are empty).
+    SuffixPayload {
+        height: Height,
+        boundary: Height,
+    },
     /// A timestamp before version 2, or none from it (D-154).
     TimestampPresence {
         protocol_version: u16,
@@ -209,6 +215,10 @@ impl fmt::Display for BlockError {
                 round,
                 justify_view,
             } => write!(f, "round {round} is not above justify view {justify_view}"),
+            Self::SuffixPayload { height, boundary } => write!(
+                f,
+                "block at {height} above the epoch boundary {boundary} has a payload"
+            ),
             Self::TimestampPresence { protocol_version } => write!(
                 f,
                 "timestamp presence does not match protocol version {protocol_version}"
@@ -316,29 +326,49 @@ impl ValidatedBlock {
     }
 }
 
-pub struct BlockValidator<'a, H, V> {
-    certs: CertVerifier<'a, V>,
-    hasher: &'a H,
+/// Owns its certificate verifier and hasher (D-165).
+#[derive(Clone, Debug)]
+pub struct BlockValidator<H, V> {
+    certs: CertVerifier<V>,
+    hasher: H,
     wire: Wire,
 }
 
-impl<'a, H: Hasher, V: Verifier> BlockValidator<'a, H, V> {
+impl<H: Hasher, V: Verifier> BlockValidator<H, V> {
     /// `wire.protocol_version` must be the context's.
-    pub fn new(certs: CertVerifier<'a, V>, hasher: &'a H, wire: Wire) -> Self {
+    pub fn new(certs: CertVerifier<V>, hasher: &H, wire: Wire) -> Self {
         debug_assert_eq!(wire.protocol_version, certs.context().protocol_version());
         Self {
             certs,
-            hasher,
+            hasher: hasher.clone(),
             wire,
         }
     }
 
-    pub fn certs(&self) -> &CertVerifier<'a, V> {
+    pub fn certs(&self) -> &CertVerifier<V> {
         &self.certs
     }
 
-    pub fn hasher(&self) -> &'a H {
-        self.hasher
+    /// The validator of the epoch `set` runs, rooted at `root` (D-165).
+    #[must_use]
+    pub fn for_epoch(&self, set: &crate::validator::ValidatorSet, root: BlockId) -> Self {
+        Self {
+            certs: self.certs.for_epoch(set, root),
+            hasher: self.hasher.clone(),
+            wire: self.wire,
+        }
+    }
+
+    /// The last height of this validator's epoch, `H_e = (e + 1) · L`, on a
+    /// version 2 chain (D-150).
+    pub fn boundary(&self) -> Option<Height> {
+        let length = self.wire.epoch_length.filter(|_| self.wire.is_v2())?;
+        let next = self.certs.set().epoch().get().checked_add(1)?;
+        next.checked_mul(length).map(Height::new)
+    }
+
+    pub fn hasher(&self) -> &H {
+        &self.hasher
     }
 
     pub fn limits(&self) -> &ProtocolLimits {
@@ -351,13 +381,14 @@ impl<'a, H: Hasher, V: Verifier> BlockValidator<'a, H, V> {
     }
 
     pub fn block_id(&self, header: &BlockHeader) -> BlockId {
-        header.id(self.hasher, self.certs.context())
+        header.id(&self.hasher, self.certs.context())
     }
 
     /// Checks, in order: epoch, proposer membership, parent link, height, the
     /// justify certificate, `justify.view == parent.round`,
     /// `round > justify.view`, the timestamp (present exactly from version 2,
-    /// and above the parent's), payload limits, and payload hash.
+    /// and above the parent's), an empty payload above the epoch's boundary
+    /// (D-151 B1), payload limits, and payload hash.
     pub fn validate_block(
         &self,
         block: Block,
@@ -481,10 +512,19 @@ impl<'a, H: Hasher, V: Verifier> BlockValidator<'a, H, V> {
                 });
             }
         }
+        if let Some(boundary) = self.boundary()
+            && header.height > boundary
+            && !payload.transactions.is_empty()
+        {
+            return Err(BlockError::SuffixPayload {
+                height: header.height,
+                boundary,
+            });
+        }
         let payload = payload
             .validate(&self.wire.limits)
             .map_err(BlockError::Payload)?;
-        let computed = payload.payload().hash(self.hasher);
+        let computed = payload.payload().hash(&self.hasher);
         if computed != header.payload_hash {
             return Err(BlockError::PayloadHashMismatch {
                 header: header.payload_hash,
@@ -573,7 +613,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn validator(&self) -> BlockValidator<'_, FakeHasher, FakeScheme> {
+        fn validator(&self) -> BlockValidator<FakeHasher, FakeScheme> {
             BlockValidator::new(
                 CertVerifier::new(context(1), &self.set, self.genesis.id, &FakeScheme),
                 &FakeHasher,

@@ -389,14 +389,14 @@ impl ValidatedGenesis {
         sagittarius_crypto::leader_among(&self.validator_set, &self.set_hash, view, eligible)
     }
 
-    pub fn cert_verifier<'a, V: Verifier>(&'a self, verifier: &'a V) -> CertVerifier<'a, V> {
+    pub fn cert_verifier<'a, V: Verifier>(&'a self, verifier: &'a V) -> CertVerifier<V> {
         CertVerifier::new(self.context, &self.validator_set, self.genesis_id, verifier)
     }
 
     pub fn block_validator<'a, V: Verifier>(
         &'a self,
         verifier: &'a V,
-    ) -> BlockValidator<'a, Blake3Hasher, V> {
+    ) -> BlockValidator<Blake3Hasher, V> {
         BlockValidator::new(self.cert_verifier(verifier), &Blake3Hasher, self.wire())
     }
 }

@@ -24,7 +24,7 @@ pub fn block(byte: u8) -> BlockId {
 /// Verified evidence signed by `net`'s keys.
 pub struct Evidence<'a> {
     pub net: &'a TestNetwork,
-    pub certs: CertVerifier<'a, Ed25519Verifier>,
+    pub certs: CertVerifier<Ed25519Verifier>,
 }
 
 impl<'a> Evidence<'a> {

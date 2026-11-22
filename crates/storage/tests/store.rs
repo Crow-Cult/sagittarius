@@ -167,7 +167,7 @@ fn a_directory_is_locked_and_bound_to_its_chain() {
 fn drive(
     net: &TestNetwork,
     chain: &[ValidatedBlock],
-    store: &mut BlockDb<'_, impl sagittarius_types::Hasher, impl sagittarius_types::Verifier>,
+    store: &mut BlockDb<impl sagittarius_types::Hasher, impl sagittarius_types::Verifier>,
     batches: &[usize],
 ) -> Height {
     let mut acked = store.finalized_tip().map_or(Height::ZERO, |(h, _)| h);

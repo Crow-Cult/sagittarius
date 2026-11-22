@@ -46,11 +46,19 @@ fn answer<S: BlockStore>(
     let last = (from..=hi)
         .rev()
         .find(|&h| matches!(store.commit_proof(Height::new(h)), Ok(Some(_))))?;
+    // One epoch per answer (D-151 B3): the requester validates the blocks
+    // under the set of the epoch it is in. An epoch's last batch ends at its
+    // boundary.
     let blocks: Vec<Block> = store
         .finalized_range(from_height, Height::new(last))
         .ok()??
         .iter()
         .map(sagittarius_types::ValidatedBlock::to_block)
+        .collect();
+    let epoch = blocks.first()?.header.epoch;
+    let blocks: Vec<Block> = blocks
+        .into_iter()
+        .take_while(|b| b.header.epoch == epoch)
         .collect();
     // Prefix sizes, then the highest batch tip whose prefix, child, and QC
     // fit under the cap.
@@ -65,14 +73,26 @@ fn answer<S: BlockStore>(
         if let Ok(Some(proof)) = store.commit_proof(height) {
             let child = proof.child.to_block();
             let qc = proof.child_qc.qc().clone();
+            // D-168: at a boundary, the suffix blocks up to the committed
+            // one go between the tip and the child.
+            let bridge: Vec<Block> = proof
+                .bridge
+                .iter()
+                .map(sagittarius_types::ValidatedBlock::to_block)
+                .collect();
             let size = 8
                 + 4
                 + 1
                 + prefix
+                + bridge
+                    .iter()
+                    .map(|b| b.to_canonical_bytes().len() as u64)
+                    .sum::<u64>()
                 + child.to_canonical_bytes().len() as u64
                 + qc.to_canonical_bytes().len() as u64;
             if size <= cap {
                 let mut out: Vec<Block> = blocks[..count].to_vec();
+                out.extend(bridge);
                 out.push(child);
                 return Some(SyncResponse {
                     request_id: request.request_id,

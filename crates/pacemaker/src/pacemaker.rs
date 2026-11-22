@@ -58,7 +58,7 @@ pub struct Env<'a, L, V> {
     pub leaders: &'a L,
     /// The epoch's certificate verifier; its context and validator set decide
     /// which evidence is accepted and how much power a timeout carries.
-    pub certs: &'a CertVerifier<'a, V>,
+    pub certs: &'a CertVerifier<V>,
 }
 
 /// Fixed per-node settings.

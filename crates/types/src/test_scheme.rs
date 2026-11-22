@@ -30,6 +30,7 @@ fn fake_digest(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FakeHasher;
 
 impl Hasher for FakeHasher {
@@ -56,6 +57,7 @@ impl ValidatorIdScheme for FakeHasher {
 }
 
 /// Signature = key ‖ first half of a keyed digest of the domain digest.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FakeScheme;
 
 pub(crate) struct FakeSigner {
@@ -89,6 +91,10 @@ impl Signer for FakeSigner {
 }
 
 impl Verifier for FakeScheme {
+    fn check_key(&self, _key: &PublicKeyBytes) -> Result<(), SignatureError> {
+        Ok(())
+    }
+
     fn verify(
         &self,
         key: &PublicKeyBytes,

@@ -108,24 +108,39 @@ pub trait SafetyJournal {
 /// batch's last block in view `v`; `child` extends it in round `v + 1` with
 /// `tip_qc` as its justify, and `child_qc` certifies `child`. Served with
 /// committed ranges so a lagging node can verify them (D-60, D-65).
+///
+/// At an epoch's boundary (D-151 B1, D-168) the commit may be of a suffix
+/// block X above the batch's last block: `bridge` then holds the suffix
+/// blocks from the last block's child up to X, ascending, and the
+/// certificates are X's. Empty otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitProof {
     pub tip_qc: VerifiedQc,
     pub child: ValidatedBlock,
     pub child_qc: VerifiedQc,
+    pub bridge: Vec<ValidatedBlock>,
 }
 
 impl CommitProof {
     /// Whether this proof finalizes `tip`: the certificates are already
     /// verified (they are `VerifiedQc`s), so only their links are checked.
     pub fn proves(&self, tip: &BlockId) -> bool {
+        let mut linked = *tip;
+        for block in &self.bridge {
+            if block.header().parent_id != linked {
+                return false;
+            }
+            linked = block.id();
+        }
+        let committed = linked;
         let child = &self.child;
         let justified = matches!(
             child.justify(),
-            VerifiedParent::Quorum(qc) if qc.block_id() == *tip && qc.view() == self.tip_qc.view()
+            VerifiedParent::Quorum(qc)
+                if qc.block_id() == committed && qc.view() == self.tip_qc.view()
         );
-        self.tip_qc.block_id() == *tip
-            && child.header().parent_id == *tip
+        self.tip_qc.block_id() == committed
+            && child.header().parent_id == committed
             && justified
             && self.tip_qc.view().checked_next() == Some(child.round())
             && self.child_qc.block_id() == child.id()

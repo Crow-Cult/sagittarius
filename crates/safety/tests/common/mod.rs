@@ -104,7 +104,7 @@ pub const BOUNDARIES: [Boundary; 7] = [
 pub struct Node<'a> {
     pub net: &'a TestNetwork,
     pub me: usize,
-    pub certs: CertVerifier<'a, Ed25519Verifier>,
+    pub certs: CertVerifier<Ed25519Verifier>,
     pub rules: SafetyRules,
     /// Records are stored encoded, as a disk would hold them.
     pub journal: MemoryJournal<Vec<u8>>,
@@ -260,7 +260,7 @@ pub fn decoded(
 pub fn recover(
     net: &TestNetwork,
     me: usize,
-    certs: &CertVerifier<'_, Ed25519Verifier>,
+    certs: &CertVerifier<Ed25519Verifier>,
     journal: &MemoryJournal<Vec<u8>>,
 ) -> sagittarius_safety::Recovered {
     SafetyRules::recover(config(net, me), certs, &decoded(journal)).expect("journal recovers")
