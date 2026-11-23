@@ -29,6 +29,8 @@ jobs:
       - name: SDK against the golden vectors
         run: bun run --cwd sdk test
       - run: bun run --cwd sdk typecheck
+      - name: The app's proxy to the node (D-180)
+        run: bun run --cwd app test
       - run: bun run --cwd app typecheck
       - run: bun run --cwd app lint
       - run: bun run --cwd app build

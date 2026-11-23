@@ -11,6 +11,7 @@ supersedes: []
 superseded_by: []
 enforced_by:
   - web/sdk/test/vectors.test.ts
+  - web/sdk/test/client.test.ts
 ---
 
 # D-192: The TypeScript SDK is a hand-written codec over @noble/hashes and @noble/curves, held to the golden vectors

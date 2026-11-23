@@ -78,7 +78,9 @@ python3 scripts/devnet.py                          # four validator processes on
 python3 scripts/devnet.py --keep                   # the same, left running (endpoints are printed)
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
 (cd web && bun install && bun run --cwd sdk test)  # the web track (D-191): the TypeScript SDK against the golden vectors
-(cd web && bun run --cwd app dev)                  # the trading web app (W1), on localhost:3000
+(cd web && bun run --cwd app dev)                  # the trading web app (W1), on localhost:3000; it reaches the node
+                                                   # at SAGITTARIUS_NODE_API (default http://127.0.0.1:26700) through /api/node (D-180)
+(cd web/app && bun scripts/devnet-smoke.ts --node HOST:PORT --dir DEVNET_DIR)   # sign, submit, cancel through the proxy
 ```
 
 Running a validator by hand:

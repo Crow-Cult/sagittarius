@@ -33,7 +33,7 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
-| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 decided; W1.2 SDK encodings and signing done | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 decided; W1.2 SDK and W1.3 proxy and client done | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -138,8 +138,8 @@ In order, the work that unblocks the most:
     out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
     more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
     tested). See [verification](verification.md#hardening-2026-11-23).
-34. W1, the trading web app. W1.1 decided and W1.2's encodings done (2026-11-23); next
-    W1.3, the app's proxy to the node (D-180).
+34. W1, the trading web app. W1.1 decided, W1.2's encodings and W1.3's proxy and client
+    done (2026-11-23); next W1.4, the market screens (D-182).
 
 ---
 
@@ -976,9 +976,21 @@ why a client does not need them, so a new vector fails until decided; 19 mutants
 
 ### W1.3 Node API for the browser (backend sub-task)
 
-- [ ] The access path chosen in W1.1, with request limits.
+- [x] The access path chosen in W1.1, with request limits.
 - [ ] If chosen: a server-sent events stream of book changes by height, fills by cursor and an
-      account's receipts, with a bounded buffer per client (refines D-134).
+      account's receipts, with a bounded buffer per client (refines D-134). Not chosen for
+      now (D-182): the screens poll first.
+
+Done (2026-11-23): [D-180](adr/D-180-how-the-web-app-reaches-the-node-its-server-proxies-the.md)
+accepted: `web/app/app/api/node/[...path]` over `web/app/lib/node-proxy.ts`, an allowlist of
+methods, anchored paths and checked query parameters; the upstream URL built only from checked
+parts and `SAGITTARIUS_NODE_API`; no request header forwarded; token buckets per client and in
+total, 256 KiB bodies, 4 MiB answers, 5 s for the node. [D-193](adr/D-193-the-sdk-reads-the-node-api-exactly.md):
+`NodeClient` in the SDK, typed and stamped reads over a JSON reader with exact integers,
+receipts decoded from their canonical bytes, and `contextOfGenesis`. A devnet smoke test
+(`web/app/scripts/devnet-smoke.ts`) signed, submitted, found resting and cancelled an ask
+through the proxy, in process and through `next start`. The app's TypeScript target is
+ES2022 (`bigint` literals) and it transpiles the SDK.
 
 ### W1.4 Market screens
 

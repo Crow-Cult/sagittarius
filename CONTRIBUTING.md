@@ -94,8 +94,11 @@ skip there is caught; the benchmark, TLC and mutants are yours.
    (D-192): an encoding changes in the Rust code, `gen.py` and the SDK
    together.
 5. **The web track** (`web/`): `bun run --cwd sdk test`, `bun run --cwd sdk
-   typecheck`, and `bun run --cwd app typecheck`, `lint` and `build`, all
-   from `web/`, as CI's `web` job does.
+   typecheck`, and `bun run --cwd app test`, `typecheck`, `lint` and
+   `build`, all from `web/`, as CI's `web` job does. A change to the proxy
+   or the SDK's client also runs the devnet smoke test:
+   `python3 scripts/devnet.py --keep --dir /tmp/devnet`, then from
+   `web/app`, `bun scripts/devnet-smoke.ts --node HOST:PORT --dir /tmp/devnet`.
 6. **Consensus, sync or the node's runtime** (not its command line alone):
    `python3 scripts/devnet.py` (four validators with a killed and restarted
    node, a few minutes), and `python3 scripts/bench.py` when performance

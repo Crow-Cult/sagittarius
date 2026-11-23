@@ -827,6 +827,24 @@ orders, a transfer tagged as a mint, two reasons swapped, the fees and the order
 reordered, more than 16 actions encoded, a stale receipt read as gapped, and any signature
 accepted.
 
+### The app's proxy and the SDK's client (W1.3)
+
+| Requirement | Evidence |
+| --- | --- |
+| The browser reaches only the allowlist, and nothing can point the proxy elsewhere (D-180) | `web/app/lib/node-proxy.test.ts`: every allowed read and the submission forwarded with their checked query; 13 other paths (the node's `/txs`, `/set-change`, `/validators`, `/samples`, `/metrics`, malformed IDs and numbers, an encoded `../`) and 6 bad queries refused before the node; another method 405; no request header forwarded. |
+| Its limits hold | The same file: per client and in total, reads and submissions counted apart, `Retry-After`, bodies over the limit whole or streamed, non-JSON bodies, an answer over the limit, a slow node, no node. |
+| The client reads exactly (D-193) | `web/sdk/test/client.test.ts`: integers beyond 2^53 exact, malformed JSON refused, contexts from the version 0, 1 and 2 genesis vectors, every call against answers shaped as the node writes them, receipts from their bytes, errors and wrong shapes refused. |
+| It works against a node | `web/app/scripts/devnet-smoke.ts` on a devnet (2026-11-23), in process and through `next start`: status, markets, book and account read; an ask signed, submitted, committed, found resting and cancelled; `/metrics` refused. |
+
+Mutants of the proxy and client, each caught: a path outside the table admitted, a
+repeated or unchecked query parameter, the first route regardless of method, the total
+or per-client bucket dropped, no wait computed, the body or answer cap off, request
+headers forwarded, a timeout reported as unreachable, an unanchored account pattern,
+unbounded numbers, integers parsed through doubles, trailing JSON accepted, a receipt
+not read from its bytes, a 400 treated as absent, u32 fields unbounded, and a fixed
+genesis version. A declared-length check before reading the body survived as
+equivalent to the streamed cap and was removed.
+
 ## Simulator contract
 
 ```text
