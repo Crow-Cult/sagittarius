@@ -85,7 +85,12 @@ export function PriceChart({
         tickMarkFormatter: (time: unknown) => localTick.format(asDate(time)),
       },
       localization: {
-        priceFormatter: (p: number) => p.toFixed(units.priceDecimals),
+        // Same grouping as the book and trades (marketUnits): commas, a dot.
+        priceFormatter: (p: number) =>
+          p.toLocaleString("en-US", {
+            minimumFractionDigits: units.priceDecimals,
+            maximumFractionDigits: units.priceDecimals,
+          }),
         timeFormatter: (time: unknown) => localTime.format(asDate(time)),
       },
     })

@@ -7,6 +7,8 @@ import "./globals.css"
 import { ThemeProvider } from "@/components/theme-provider"
 import { cn } from "@/lib/utils"
 
+import { AccountBadge } from "@/components/wallet/account-badge"
+
 import { Providers } from "./providers"
 
 export const metadata: Metadata = {
@@ -57,9 +59,18 @@ export default function RootLayout({
                 >
                   Markets
                 </Link>
-                <span className="ml-auto hidden text-xs text-muted-foreground sm:inline">
-                  devnet · press <kbd>d</kbd> for dark mode
-                </span>
+                <Link
+                  href="/account"
+                  className="text-sm text-muted-foreground hover:text-foreground"
+                >
+                  Account
+                </Link>
+                <div className="ml-auto flex items-center gap-3">
+                  <span className="hidden text-xs text-muted-foreground sm:inline">
+                    devnet · press <kbd>d</kbd> for dark mode
+                  </span>
+                  <AccountBadge />
+                </div>
               </nav>
             </header>
             <main className="mx-auto max-w-7xl px-4 py-6">{children}</main>

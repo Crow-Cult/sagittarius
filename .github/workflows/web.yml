@@ -29,8 +29,10 @@ jobs:
       - name: SDK against the golden vectors
         run: bun run --cwd sdk test
       - run: bun run --cwd sdk typecheck
-      - name: The app's proxy to the node (D-180)
+      - name: The app's proxy, faucet and screens (D-180, D-181, D-194)
         run: bun run --cwd app test
       - run: bun run --cwd app typecheck
       - run: bun run --cwd app lint
       - run: bun run --cwd app build
+      - name: The faucet stays on the server (D-181)
+        run: bun run --cwd app check-bundle

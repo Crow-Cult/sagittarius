@@ -6,6 +6,8 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { topOfBook } from "@/lib/market-data"
 import { useBook, useMarket, useTape } from "@/lib/queries"
 
+import { MyOrders } from "../trade/my-orders"
+import { OrderForm } from "../trade/order-form"
 import { DepthLadder } from "./depth-ladder"
 import { NodeError } from "./node-error"
 import { Price } from "./price"
@@ -77,6 +79,15 @@ export function MarketView({ id }: { id: number }) {
         <PriceChart market={id} units={units} />
         <DepthLadder market={id} units={units} />
         <TradeTape market={id} units={units} />
+      </div>
+      <div className="grid gap-4 lg:grid-cols-[22rem_1fr]">
+        <OrderForm
+          market={id}
+          units={units}
+          minLots={market.market.minLots}
+          takerFeeBps={market.market.takerFeeBps}
+        />
+        <MyOrders market={id} units={units} />
       </div>
     </div>
   )

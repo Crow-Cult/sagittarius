@@ -854,6 +854,26 @@ equivalent to the streamed cap and was removed.
 | Prices and sizes shown exactly (D-194) | `web/sdk/test/units.test.ts`: the vector market's prices (65,000.00 USDC per BTC) and sizes (0.0002 BTC), amounts up to 2^64 - 1, half-up rounding past a tick's precision, an unknown asset refused. |
 | The screens work against a node | Screenshots of `/` and `/markets/0`, light, dark and 390 px wide, and of an unknown market, against a devnet with `web/app/scripts/devnet-activity.ts` trading (2026-11-23), with no console errors; the chart and the tape show the same local times. |
 
+### Keys, faucet and order entry (W1.5)
+
+| Requirement | Evidence |
+| --- | --- |
+| An exported key opens with its passphrase and nothing else (D-181) | `web/sdk/test/keyfile.test.ts`: round trip; 600,000 iterations by default; a wrong passphrase, a relabelled public key, an edited ciphertext, too few iterations and another format refused; a file built by hand that opens but holds another key than it names refused; passphrases under 8 characters refused. |
+| The faucet mints within its limits and its key stays on the server | `web/app/lib/faucet.test.ts`, against a stand-in node: the amounts in whole units, the faucet's signature and nonce, three concurrent requests served with one nonce read and consecutive nonces, a refusal retried once after re-reading the nonce, a failed mint freeing the account, the limits per account, per address and in total with `Retry-After`, malformed accounts refused. `web/app/scripts/check-bundle.ts` in CI: no faucet marker under `.next/static`, both present in the server build; a client component made to import the faucet builds, and this check fails it. |
+| Transactions are pipelined, and only those that did not run are resent (D-195) | `web/sdk/test/sequencer.test.ts`: nothing before the nonce is known; consecutive nonces; `gapped`, `stale` and refusals wait until nothing is in flight, then are re-signed first and in order, with their old nonce and transaction cleared; at most three attempts; `bad-signature` and `malformed` final. |
+| Prices and sizes are typed exactly | `web/sdk/test/units.test.ts`: commas allowed, a value off the tick or lot refused with its step, anything else refused as not a number. `web/app/lib/reasons.test.ts`: results and reasons in words. |
+| It works in a browser against a node | A Playwright run against a four-validator devnet with `devnet-activity.ts` trading, through `next start` (2026-11-23): create a key, fund it (1 BTC shown), export (600,000 iterations), forget, import with a wrong then the right passphrase (the same account), a resting bid shown in the open orders, three orders pipelined, a post-only order refused with its reason, an IOC buy filled, a cancel; no console errors. |
+
+Mutants of the sequencer, the key file, parsing and the faucet, each caught (29): the
+resync condition or its guard loosened, the attempt limit off by one, sending while
+resyncing, resends out of order, attempts not counted, a failure not pausing new nonces,
+`bad-signature` or `malformed` resent, a re-queued entry keeping its old nonce; the public
+key not bound, the iteration floor or passphrase length dropped, the named key not checked,
+fewer default iterations; commas, off-tick prices, off-lot sizes and unanchored numbers
+accepted; the faucet's nonce not counted, no retry, a stale nonce retried, each limit
+dropped or off by one, a failed mint keeping the account's slot, short accounts accepted,
+mints not serialized, too many decimals accepted.
+
 ## Simulator contract
 
 ```text

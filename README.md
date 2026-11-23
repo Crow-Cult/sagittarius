@@ -79,7 +79,9 @@ python3 scripts/devnet.py --keep                   # the same, left running (end
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
 (cd web && bun install && bun run --cwd sdk test)  # the web track (D-191): the TypeScript SDK against the golden vectors
 (cd web && bun run --cwd app dev)                  # the trading web app (W1), on localhost:3000; it reaches the node
-                                                   # at SAGITTARIUS_NODE_API (default http://127.0.0.1:26700) through /api/node (D-180)
+                                                   # at SAGITTARIUS_NODE_API (default http://127.0.0.1:26700) through /api/node (D-180);
+                                                   # SAGITTARIUS_GENESIS (genesis.hex) lets it sign orders and
+                                                   # SAGITTARIUS_FAUCET_KEY_FILE (the devnet's client/consensus.key) funds keys (D-181)
 (cd web/app && bun scripts/devnet-smoke.ts --node HOST:PORT --dir DEVNET_DIR)   # sign, submit, cancel through the proxy
 (cd web/app && bun scripts/devnet-activity.ts --node HOST:PORT --dir DEVNET_DIR) # two accounts trading, for the screens
 ```

@@ -40,9 +40,24 @@ export function formatAmount(units: bigint, asset: Pick<Asset, "decimals">): str
   return formatRatio(units, pow10(asset.decimals), asset.decimals)
 }
 
+export class UnitError extends Error {
+  override name = "UnitError"
+}
+
+/** A plain decimal (`1,234.5`, commas allowed) as `digits / 10^scale`. */
+function decimal(text: string): { digits: bigint; scale: number } {
+  const clean = text.trim().replaceAll(",", "")
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(clean)
+  if (!m) throw new UnitError(`not a number: ${text}`)
+  const fraction = m[2] ?? ""
+  return { digits: BigInt((m[1] as string) + fraction), scale: fraction.length }
+}
+
 export interface MarketUnits {
   readonly base: Asset
   readonly quote: Asset
+  /** Quote units per lot per tick (D-112). */
+  readonly tickValue: bigint
   /** A price in ticks as quote per whole base, to a tick's precision. */
   price(ticks: bigint): string
   /** The same, as a number for charts (not exact). */
@@ -52,6 +67,10 @@ export interface MarketUnits {
   /** Decimals a tick and a lot need. */
   readonly priceDecimals: number
   readonly sizeDecimals: number
+  /** A whole-unit price as ticks; refused unless it is a whole number of ticks. */
+  parsePrice(text: string): bigint
+  /** A whole-unit size as lots; refused unless it is a whole number of lots. */
+  parseSize(text: string): bigint
 }
 
 export function marketUnits(market: Market, assets: readonly Asset[]): MarketUnits {
@@ -66,10 +85,34 @@ export function marketUnits(market: Market, assets: readonly Asset[]): MarketUni
   return {
     base,
     quote,
+    tickValue: market.tickValue,
     priceDecimals,
     sizeDecimals,
     price: (ticks) => formatRatio(ticks * priceNum, priceDen, priceDecimals),
     priceNumber: (ticks) => Number(ticks * priceNum) / Number(priceDen),
     size: (lots) => formatRatio(lots * market.lotSize, sizeDen, sizeDecimals),
+    parsePrice: (text) => {
+      // ticks = value · priceDen / priceNum
+      const { digits, scale } = decimal(text)
+      const num = digits * priceDen
+      const den = pow10(scale) * priceNum
+      if (num % den !== 0n) {
+        throw new UnitError(
+          `a price is a multiple of ${formatRatio(priceNum, priceDen, priceDecimals)}`
+        )
+      }
+      return num / den
+    },
+    parseSize: (text) => {
+      const { digits, scale } = decimal(text)
+      const num = digits * sizeDen
+      const den = pow10(scale) * market.lotSize
+      if (num % den !== 0n) {
+        throw new UnitError(
+          `a size is a multiple of ${formatRatio(market.lotSize, sizeDen, sizeDecimals)}`
+        )
+      }
+      return num / den
+    },
   }
 }

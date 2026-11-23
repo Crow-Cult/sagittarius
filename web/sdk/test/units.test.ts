@@ -44,6 +44,20 @@ describe("units", () => {
     expect(exactDecimals(1n, 100n)).toBe(2)
   })
 
+  test("whole-unit prices and sizes parse back exactly, or are refused", () => {
+    const u = marketUnits(market, [btc, usdc])
+    expect(u.parsePrice("65,000.01")).toBe(6_500_001n)
+    expect(u.parsePrice("65000")).toBe(6_500_000n)
+    expect(u.parseSize("0.0002")).toBe(2n)
+    expect(u.parseSize("1")).toBe(10_000n)
+    expect(() => u.parsePrice("65000.001")).toThrow("multiple of 0.01")
+    expect(() => u.parseSize("0.00015")).toThrow("multiple of 0.0001")
+    for (const bad of ["", "-1", "1e3", "1.", "abc", " "]) {
+      expect(() => u.parsePrice(bad)).toThrow("not a number")
+    }
+    expect(u.parsePrice(u.price(6_512_345n))).toBe(6_512_345n)
+  })
+
   test("a market naming an unknown asset is refused", () => {
     expect(() => marketUnits({ ...market, quote: 9 }, [btc, usdc])).toThrow("unknown asset")
   })

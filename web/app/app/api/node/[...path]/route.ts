@@ -1,10 +1,11 @@
 // D-180: the browser reaches the node only through this allowlist; see
 // lib/node-proxy.ts. The node's address is server configuration.
 import { DEFAULTS, createNodeProxy } from "@/lib/node-proxy"
+import { NODE_API } from "@/lib/server-config"
 
 const proxy = createNodeProxy({
   ...DEFAULTS,
-  upstream: process.env.SAGITTARIUS_NODE_API ?? "http://127.0.0.1:26700",
+  upstream: NODE_API,
 })
 
 type Context = { params: Promise<{ path: string[] }> }

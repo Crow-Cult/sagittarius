@@ -33,7 +33,7 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
-| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 to W1.4 done; next order entry (W1.5) | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 to W1.5 done; next verification (W1.6) | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -138,9 +138,10 @@ In order, the work that unblocks the most:
     out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
     more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
     tested). See [verification](verification.md#hardening-2026-11-23).
-34. W1, the trading web app. W1.1 decided; W1.2's encodings, W1.3's proxy and client and
-    W1.4's market screens done (2026-11-23); next W1.5, keys, funding and order entry
-    (D-181).
+34. W1, the trading web app. W1.1 decided; W1.2's encodings, W1.3's proxy and client,
+    W1.4's market screens and W1.5's keys, faucet and order entry done (2026-11-23); next
+    W1.6, end-to-end tests against the devnet, an accessibility check, and the smoke test
+    in CI.
 
 ---
 
@@ -1008,9 +1009,23 @@ SDK). `web/app/scripts/devnet-activity.ts` trades on a devnet for working on the
 
 ### W1.5 Account and order entry
 
-- [ ] Create or import a key, fund it, see balances and open orders (paged), place GTC, IOC and
+- [x] Create or import a key, fund it, see balances and open orders (paged), place GTC, IOC and
       post-only orders, cancel; each action's result and reason code from its receipt.
-- [ ] Nonce tracking and resend, following the `/tx` answers (D-145, D-148).
+- [x] Nonce tracking and resend, following the `/tx` answers (D-145, D-148).
+
+Done (2026-11-23): [D-181](adr/D-181-key-custody-and-funding-on-the-devnet-keys-stay-in-the.md)
+accepted: a key made in the browser and kept in IndexedDB, exported and imported as a file
+sealed with PBKDF2-SHA256 (600,000 iterations) and AES-256-GCM, the public key bound as
+additional data (`web/sdk/src/keyfile.ts`); `POST /api/faucet` mints 1 BTC, 100,000 USDC and
+1,000 of every other asset from `SAGITTARIUS_FAUCET_KEY_FILE`, once per account a day, 5 per
+address an hour, 30 a minute in all, and CI checks after the build that no faucet code reaches
+the browser (`web/app/scripts/check-bundle.ts`).
+[D-195](adr/D-195-chain-context-route-and-pipelined-sequencer.md): `/api/chain` serves the
+signing context from `SAGITTARIUS_GENESIS`; a pure `Sequencer` in the SDK pipelines
+transactions with consecutive nonces and resends only those whose receipt says they did not
+run, after a resync, at most three times; a transaction the node forgets is shown `lost`, never
+resent. `/account` (key, funds, balances) and an order form and the account's orders on
+`/markets/[id]`, with exact price and size parsing and each refusal's reason in words.
 
 ### W1.6 Verification
 

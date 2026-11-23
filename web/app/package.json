@@ -10,7 +10,8 @@
     "lint": "eslint",
     "format": "prettier --write \"**/*.{ts,tsx}\"",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "check-bundle": "bun scripts/check-bundle.ts"
   },
   "dependencies": {
     "@sagittarius/sdk": "workspace:*",

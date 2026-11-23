@@ -100,7 +100,11 @@ skip there is caught; the benchmark, TLC and mutants are yours.
    `python3 scripts/devnet.py --keep --dir /tmp/devnet`, then from
    `web/app`, `bun scripts/devnet-smoke.ts --node HOST:PORT --dir /tmp/devnet`.
    For the screens, `bun scripts/devnet-activity.ts --node HOST:PORT --dir
-   /tmp/devnet` trades on the devnet while `bun run dev` shows it.
+   /tmp/devnet` trades on the devnet while `bun run dev` shows it; for keys,
+   the faucet and orders, start the app with `SAGITTARIUS_GENESIS=/tmp/devnet/genesis.hex`
+   and `SAGITTARIUS_FAUCET_KEY_FILE=/tmp/devnet/client/consensus.key`. After
+   `bun run build`, `bun run --cwd app check-bundle` checks that no faucet
+   code reached the browser (D-181).
 6. **Consensus, sync or the node's runtime** (not its command line alone):
    `python3 scripts/devnet.py` (four validators with a killed and restarted
    node, a few minutes), and `python3 scripts/bench.py` when performance
@@ -177,7 +181,7 @@ rediscovered argument.
   request rejects it, and it never reaches `main`.
 - A decision that is **left open** on purpose (waiting for evidence, or not
   built yet) merges as `proposed`, and a later pull request accepts it:
-  D-186 waits on its calibration, D-180 to D-182 on the web work.
+  D-186 waits on its calibration.
 - A rejection worth remembering merges as `rejected`, so nobody proposes it
   again without new arguments.
 

@@ -61,8 +61,9 @@ CONFIG_FILES = re.compile(
     r"|\.github/workflows/[\w.-]+\.ya?ml)$")
 SCRIPT = re.compile(r"^(scripts|tools)/[\w./-]+\.(py|sh)$")
 TLC = re.compile(r"^spec/tla/[\w-]+\.cfg$")
-# D-191: a web test file counts in `enforced_by` by its path.
-WEB_TEST = re.compile(r"^web/(app|sdk)/[\w./-]+\.test\.tsx?$")
+# D-191: a web test file counts in `enforced_by` by its path, and so does a
+# web check script that CI runs (D-181's bundle check).
+WEB_TEST = re.compile(r"^web/(app|sdk)/([\w./-]+\.test\.tsx?|scripts/[\w.-]+\.ts)$")
 SKIPPED_DIRS = {"target", "node_modules", ".next"}
 SCANNED = ("crates/**/*.rs", "scripts/**/*.py", "tools/**/*.py", "docs/**/*.md", "spec/**/*.tla",
            "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml",
@@ -188,7 +189,7 @@ def check_enforcement(root, r, tests, out):
         elif not (SCRIPT.match(entry) or TLC.match(entry) or CONFIG_FILES.match(entry)
                   or WEB_TEST.match(entry)):
             out.error(rel, f"`enforced_by` {entry} is not a test, script, TLC configuration, "
-                           "web test file (D-191) or allowed configuration file (D-183)")
+                           "web test file or script (D-191) or allowed configuration file (D-183)")
         elif not (root / entry).is_file():
             out.error(rel, f"`enforced_by` {entry} does not exist")
     if (r.meta["status"] == "accepted" and r.meta["kind"] == "code" and entries == ["review"]):
@@ -555,6 +556,12 @@ def self_test():
         ("missing web test", lambda t: replace_enforced(t / "docs/adr" / first("D-192-*.md").name,
                                                         ["web/sdk/test/nothing.test.ts"]),
          "`enforced_by` web/sdk/test/nothing.test.ts does not exist"),
+        ("missing web script", lambda t: replace_enforced(t / "docs/adr" / first("D-181-*.md").name,
+                                                          ["web/app/scripts/nothing.ts"]),
+         "`enforced_by` web/app/scripts/nothing.ts does not exist"),
+        ("web file that is not a test", lambda t: replace_enforced(t / "docs/adr" / first("D-192-*.md").name,
+                                                                   ["web/sdk/src/index.ts"]),
+         "is not a test, script"),
         ("dangling reference in the web app", lambda t: append(t / "web/sdk/src/index.ts",
                                                                f"\n// {GHOST}: nothing\n"),
          f"web/sdk/src/index.ts:"),
