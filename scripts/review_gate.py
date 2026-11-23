@@ -3,7 +3,12 @@
 
     scripts/review_gate.py form --event EVENT.json --files FILES.jsonl
     scripts/review_gate.py approvals --event EVENT.json --files FILES.jsonl --reviews REVIEWS.jsonl
+    scripts/review_gate.py local --title TITLE --body-file FILE [--base main]
     scripts/review_gate.py --self-test
+
+`local` runs the form check before you open the pull request: the title and
+description you will paste, and the files your branch changes since it left
+`--base` (`git diff --name-status -M BASE...HEAD`; commit first).
 
 `form` is required on main for everyone (ruleset "main: checks"):
 
@@ -167,6 +172,32 @@ def approvals(pr, files, reviews):
             f"{author}, has {len(approved)}{' (' + ', '.join(approved) + ')' if approved else ''}{note}"]
 
 
+def name_status(text):
+    """Files from `git diff --name-status -M`, in the pull request API's shape."""
+    files = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and parts[0].startswith(("R", "C")):
+            files.append({"filename": parts[2], "previous_filename": parts[1], "status": "renamed"})
+        elif len(parts) == 2:
+            files.append({"filename": parts[1], "previous_filename": None, "status": parts[0]})
+    return files
+
+
+def local(args):
+    import subprocess
+    base = args.get("--base", "main")
+    diff = subprocess.run(["git", "diff", "--name-status", "-M", f"{base}...HEAD"],
+                          cwd=ROOT, capture_output=True, text=True)
+    if diff.returncode != 0:
+        print(diff.stderr.strip())
+        return 2
+    files = name_status(diff.stdout)
+    pr = {"title": args["--title"], "body": Path(args["--body-file"]).read_text()}
+    print(f"{len(files)} files changed since {base}")
+    return report("form (local)", form(pr, files))
+
+
 def read_lines(path):
     text = Path(path).read_text()
     return [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -272,7 +303,14 @@ def self_test():
         if not ok:
             failed += 1
             print(f"NOT AS EXPECTED: approvals, {name} (wanted {expected or 'no errors'}; got {errors})")
-    total = len(form_cases) + 3 + len(approval_cases)
+    parsed = name_status("M\tcrates/types/src/codec.rs\nR087\tcrates/safety/src/a.rs\tcrates/safety/src/b.rs\n"
+                         "A\tdocs/adr/D-187-team-workflow.md\n")
+    if [f["filename"] for f in parsed] != ["crates/types/src/codec.rs", "crates/safety/src/b.rs",
+                                           "docs/adr/D-187-team-workflow.md"] \
+            or parsed[1]["previous_filename"] != "crates/safety/src/a.rs":
+        failed += 1
+        print(f"NOT AS EXPECTED: git name-status parsing: {parsed}")
+    total = len(form_cases) + 4 + len(approval_cases)
     if failed:
         print(f"self-test failed: {failed} of {total} cases")
         return 1
@@ -283,6 +321,13 @@ def self_test():
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    if argv[:1] == ["local"]:
+        args = dict(zip(argv[1::2], argv[2::2]))
+        if len(argv[1:]) != 2 * len(args) or not {"--title", "--body-file"} <= set(args) \
+                or not set(args) <= {"--title", "--body-file", "--base"}:
+            print(__doc__)
+            return 2
+        return local(args)
     if not argv or argv[0] not in ("form", "approvals"):
         print(__doc__)
         return 2

@@ -1,0 +1,6 @@
+# D-189: the exact toolchain CI builds with, so local builds and lints match CI.
+# Must equal RUST_TOOLCHAIN in .github/workflows/ci.yml (scripts/check_adr.py).
+[toolchain]
+channel = "1.89.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
