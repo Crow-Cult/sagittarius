@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `POST /tx` | `{"tx": "<hex of the canonical transaction>"}` | `200 {"id", "status": "admitted" \| "known"}`, or `400 {"error", "id"?}` |
 //! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "time"?, "receipt"?}`, or `404 {"status": "unknown"}`; `time` is the block's timestamp in milliseconds, `null` before protocol version 2 (D-138); an exchange receipt also lists its `actions` (D-124) |
-//! | `GET /status` | | `200 {...}`: the node's [`Status`], with its `epoch`, whether it is a `follower`, and `proposals_sent` (E6.5) |
+//! | `GET /status` | | `200 {...}`: the node's [`Status`], with its `epoch`, whether it is a `follower`, `proposals_sent` (E6.5), and `next_leader`, the on-track proposer of the next view, or `null` (D-190) |
 //! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
 //! | `GET /markets` | | `200 {"assets", "markets"}` (D-132) |
 //! | `GET /book/{market}?depth=N` | | `200 {"market", "bids", "asks"}`: `[price, lots]` levels, best first, at most 1,000 |
@@ -362,6 +362,7 @@ async fn status(State(api): State<Api>) -> Response {
     Json(json!({
         "started": s.started,
         "view": s.view.get(),
+        "next_leader": s.next_leader.map(|id| hex(id.as_bytes())),
         "committed": s.committed.get(),
         "committed_id": s.committed_id.map(|id| hex(id.as_bytes())),
         "applied": s.applied.get(),

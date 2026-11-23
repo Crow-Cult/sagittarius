@@ -184,6 +184,10 @@ pub struct Status {
     pub committed: Height,
     pub committed_id: Option<BlockId>,
     pub view: Round,
+    /// D-190: the on-track proposer of the view after `view`, from a block
+    /// this node holds for `view` (D-102); `None` without one, and on a
+    /// follower. For operators and the benchmark; no rule reads it.
+    pub next_leader: Option<ValidatorId>,
     pub last_voted: Round,
     pub locked_view: Round,
     pub applied: Height,
@@ -383,6 +387,23 @@ type Eng = Engine<Blake3Hasher, Ed25519Verifier, EpochLeaders>;
 struct Consensus {
     engine: Eng,
     state: ConsensusState,
+}
+
+/// D-190: the on-track proposer (D-102) of the view after the current one,
+/// with a block proposed in the current view as its parent.
+fn next_on_track(c: &Consensus) -> Option<ValidatorId> {
+    let view = c.state.current_view();
+    let tree = c.state.tree();
+    let parent = tree
+        .block_ids()
+        .find(|id| tree.get(id).is_some_and(|b| b.round() == view))?;
+    let meta = tree.chain_meta(&parent)?;
+    Some(sagittarius_consensus::reputation::on_track_leader(
+        c.engine.leaders(),
+        c.engine.validator().certs().set(),
+        Round::new(view.get() + 1),
+        &meta,
+    ))
 }
 
 /// A follower's committed-range fetches (D-153): fetch IDs above this bit,
@@ -883,6 +904,11 @@ async fn run(
         return Ok(());
     }
     let result = rt.serve(&mut inbox, &mut api_rx, &mut stop, &status).await;
+    if result.is_err() {
+        // The last status says why the node stopped (`halted` on a root
+        // that differs from its certificate, D-127), not the one before.
+        rt.publish(&status);
+    }
     if let Some((_, task)) = api {
         task.abort();
     }
@@ -1001,6 +1027,15 @@ impl Runtime<'_> {
 
     fn publish(&mut self, status: &watch::Sender<Status>) {
         let s = &mut self.status;
+        // Found once per view: recomputed only until the view's block is
+        // held, and when the view changes (`s.view` is still the last one).
+        match &self.consensus {
+            None => s.next_leader = None,
+            Some(c) if s.next_leader.is_none() || s.view != c.state.current_view() => {
+                s.next_leader = next_on_track(c);
+            }
+            Some(_) => {}
+        }
         match &self.consensus {
             Some(c) => {
                 let committed = c.state.committed();
