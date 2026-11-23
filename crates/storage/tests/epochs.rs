@@ -249,6 +249,103 @@ fn an_invalid_next_set_is_refused_and_changes_nothing() {
     world.check(&db);
 }
 
+/// D-171: a boundary's certificate is kept as its epoch's proof, which the
+/// store hands out with the next set; a checkpoint install that carries a
+/// different proof for an epoch already held is refused whole.
+#[test]
+fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
+    let world = World::new();
+    let tmp = TempDir::new("epochs-proofs");
+    std::fs::create_dir_all(tmp.path()).unwrap();
+    let path = tmp.path().join("blocks.redb");
+    let mut db = world.open(&path);
+    world.prepare(&mut db);
+    world.close(&mut db);
+    assert_eq!(db.epoch_link(E0).unwrap(), None, "no certificate yet");
+    // Certificates at other heights are not epoch proofs.
+    db.put_state_cert(Height::new(990), b"not a boundary")
+        .unwrap();
+    assert_eq!(db.epoch_link(E0).unwrap(), None);
+    db.put_state_cert(Height::new(1_000), b"boundary").unwrap();
+    assert_eq!(
+        db.epoch_link(E0).unwrap(),
+        None,
+        "the next set is not known yet"
+    );
+    db.begin_epoch(world.entries()).unwrap();
+    let (cert, next) = db.epoch_link(E0).unwrap().unwrap();
+    assert_eq!(cert, b"boundary");
+    assert_eq!(next, world.entries());
+    assert_eq!(db.epoch_link(E1).unwrap(), None);
+
+    // A checkpoint range above the tip, with a link naming another closing
+    // block for epoch 0: refused, and nothing changes.
+    world.insert_epoch_1(&mut db);
+    let range = [world.chain[1_000].clone()];
+    let forged = (E0, world.chain[998].id(), world.entries(), b"x".to_vec());
+    assert_eq!(
+        db.install_base(
+            &[forged],
+            &range,
+            &world.epoch_1_proof(),
+            Height::new(1_001),
+            b"s",
+            b"c"
+        )
+        .unwrap_err(),
+        DbError::ConflictingEpoch(E0)
+    );
+    let mut other = world.entries();
+    other[0].voting_power = sagittarius_types::VotingPower::new(9);
+    let reset = (E0, world.chain[999].id(), other, b"x".to_vec());
+    assert_eq!(
+        db.install_base(
+            &[reset],
+            &range,
+            &world.epoch_1_proof(),
+            Height::new(1_001),
+            b"s",
+            b"c"
+        )
+        .unwrap_err(),
+        DbError::ConflictingEpoch(E0)
+    );
+    // A link for an epoch past the current one leaves a gap.
+    let e2 = EpochNumber::new(2);
+    let ahead = (e2, world.chain[1_000].id(), world.entries(), b"x".to_vec());
+    assert_eq!(
+        db.install_base(
+            &[ahead],
+            &range,
+            &world.epoch_1_proof(),
+            Height::new(1_001),
+            b"s",
+            b"c"
+        )
+        .unwrap_err(),
+        DbError::UnknownEpoch(e2)
+    );
+    assert_eq!(db.finalized_tip().unwrap().0, Height::new(1_000));
+    // The same proof again is accepted with the range.
+    let same = (
+        E0,
+        world.chain[999].id(),
+        world.entries(),
+        b"boundary".to_vec(),
+    );
+    db.install_base(
+        &[same],
+        &range,
+        &world.epoch_1_proof(),
+        Height::new(1_001),
+        b"s",
+        b"c",
+    )
+    .unwrap();
+    assert_eq!(db.finalized_tip().unwrap().0, Height::new(1_001));
+    assert_eq!(db.epoch(), E1);
+}
+
 fn line(text: &str) {
     println!("@{text}");
 }

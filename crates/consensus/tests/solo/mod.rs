@@ -144,6 +144,7 @@ impl<'a> Solo<'a> {
             request_id: RequestId::new(u64::MAX),
             blocks: Vec::new(),
             tip_qc: Some(qc),
+            certificates: Vec::new(),
         }))
     }
 

@@ -15,7 +15,7 @@ use crate::validator::{
 
 /// The validator entries of a set, at most [`MAX_VALIDATORS`], as genesis
 /// encodes them: `count u32 ‖ (id ‖ key ‖ power)*`.
-fn decode_entries(reader: &mut Reader<'_>) -> Result<Vec<ValidatorEntry>, DecodeError> {
+pub(crate) fn decode_entries(reader: &mut Reader<'_>) -> Result<Vec<ValidatorEntry>, DecodeError> {
     let count = u32::decode(reader)?;
     let max = u32::try_from(MAX_VALIDATORS).unwrap_or(u32::MAX);
     if count > max {

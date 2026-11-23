@@ -22,4 +22,4 @@ pub use receipt::Receipt;
 pub use state::{
     KvState, LANES, LTHASH_BYTES, LtHash16, SNAPSHOT_VERSION, SNAPSHOT_VERSION_SYSTEM,
 };
-pub use system::{SetChangeOutcome, SystemState};
+pub use system::{SetChangeOutcome, SystemState, set_change_body};

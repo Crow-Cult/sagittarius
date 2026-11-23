@@ -105,6 +105,9 @@ impl SimEpoch {
 /// Messages for the next epoch kept until a node starts it.
 const NEXT_EPOCH_BUFFER: usize = 1_024;
 
+/// A follower's fetch IDs (D-172), apart from the reducer's.
+const FOLLOW_FETCH: u64 = 1 << 62;
+
 /// The executor genesis names (D-123): the toy key-value one (E3.4) unless
 /// the scenario runs the exchange (D-126).
 pub type Exec = sagittarius_config::AppExecutor<Blake3Hasher, Ed25519Verifier>;
@@ -181,6 +184,15 @@ impl Setup {
         }
     }
 
+    /// The same setup with `count` keys outside the genesis set (D-153).
+    #[must_use]
+    pub fn with_extra(self, count: usize) -> Self {
+        Self {
+            net: self.net.with_extra(count),
+            tx_queue: self.tx_queue,
+        }
+    }
+
     /// Whether this setup runs the exchange.
     pub fn is_exchange(&self) -> bool {
         matches!(
@@ -189,9 +201,9 @@ impl Setup {
         )
     }
 
-    /// One honest node per validator.
+    /// One honest node per key: the validators', then the extra ones.
     pub fn parts(&self) -> Parts<'_> {
-        self.parts_with(Roles::honest(self.net.len()))
+        self.parts_with(Roles::honest(self.net.members()))
     }
 
     /// Nodes laid out by `roles`: twins and Byzantine validators (D-49).
@@ -201,8 +213,8 @@ impl Setup {
     /// If a node runs a validator outside the set.
     pub fn parts_with(&self, roles: Roles) -> Parts<'_> {
         assert!(
-            roles.layout.iter().all(|&v| v < self.net.len()),
-            "unknown validator in layout"
+            roles.layout.iter().all(|&v| v < self.net.members()),
+            "unknown key in layout"
         );
         Parts {
             net: &self.net,
@@ -331,6 +343,8 @@ pub enum Local {
     },
     /// No response to this fetch in time: report `FetchFailed` (D-68).
     FetchTimeout(FetchId),
+    /// D-172: a follower asks for the committed range above its tip.
+    Poll,
     /// A message a Byzantine behavior delayed; sent without filtering again.
     Release {
         to: NodeIndex,
@@ -367,9 +381,15 @@ pub struct ConsensusNode<'a> {
     epochs: Vec<SimEpoch>,
     /// Messages for the next epoch, until this node starts it; volatile.
     next_epoch: Vec<(NodeIndex, ConsensusMsg)>,
-    /// Not in the current epoch's set: consensus stopped (E6.4 part 2
-    /// brings followers).
-    pub retired: bool,
+    /// Not in the current epoch's set: the node follows by committed
+    /// ranges and signs nothing (D-172).
+    pub following: bool,
+    /// The follower's fetch in flight, and the next fetch number.
+    follow_fetch: Option<FetchId>,
+    follow_next: u64,
+    /// Messages of its own epoch a follower received: none, since only
+    /// members are broadcast to (D-170).
+    pub heard_following: u64,
     /// The set of each epoch after 0 that has begun, durably (as the node's
     /// store records epochs, D-165).
     epoch_sets: Vec<Vec<sagittarius_types::ValidatorEntry>>,
@@ -427,7 +447,10 @@ impl<'a> ConsensusNode<'a> {
             state: None,
             epochs: vec![parts.genesis.clone()],
             next_epoch: Vec::new(),
-            retired: false,
+            following: false,
+            follow_fetch: None,
+            follow_next: 0,
+            heard_following: 0,
             epoch_sets: Vec::new(),
             journal: MemoryJournal::new(),
             store: MemoryBlockStore::new(parts.net.genesis().genesis_id()),
@@ -499,6 +522,53 @@ impl<'a> ConsensusNode<'a> {
                     .map(|v| v.voting_power().get())
                     .collect()
             })
+            .collect()
+    }
+
+    /// The members (genesis keys in set order, then the extra ones) of
+    /// each epoch's set this node has run, in set order (D-153).
+    ///
+    /// # Panics
+    ///
+    /// If a set holds a key the test network does not know.
+    pub fn epoch_members(&self) -> Vec<Vec<usize>> {
+        self.epochs
+            .iter()
+            .map(|e| {
+                e.validator
+                    .certs()
+                    .set()
+                    .validators()
+                    .iter()
+                    .map(|v| self.parts.net.member_of(&v.id()).expect("a known key"))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The members that proposed a block of each epoch in this node's
+    /// ledger, ascending.
+    ///
+    /// # Panics
+    ///
+    /// If a block names a proposer the test network does not know.
+    pub fn epoch_proposers(&self) -> Vec<Vec<usize>> {
+        let mut proposers: Vec<std::collections::BTreeSet<usize>> = Vec::new();
+        for block in &self.ledger {
+            let epoch = usize::try_from(block.header().epoch.get()).expect("small epochs");
+            if proposers.len() <= epoch {
+                proposers.resize_with(epoch + 1, Default::default);
+            }
+            proposers[epoch].insert(
+                self.parts
+                    .net
+                    .member_of(&block.header().proposer)
+                    .expect("a known key"),
+            );
+        }
+        proposers
+            .into_iter()
+            .map(|p| p.into_iter().collect())
             .collect()
     }
 
@@ -597,8 +667,7 @@ impl<'a> ConsensusNode<'a> {
     fn nodes_of(&self, id: &ValidatorId) -> Vec<NodeIndex> {
         self.parts
             .net
-            .set()
-            .index_of(id)
+            .member_of(id)
             .map(|v| {
                 self.parts
                     .roles
@@ -609,7 +678,20 @@ impl<'a> ConsensusNode<'a> {
             .unwrap_or_default()
     }
 
-    /// Nodes of every other validator.
+    /// D-170: the nodes of the current epoch's other validators, whom
+    /// broadcasts reach.
+    fn audience(&self) -> Vec<NodeIndex> {
+        let roles = &self.parts.roles;
+        let set = self.current_epoch().validator.certs().set();
+        (0..roles.layout.len())
+            .filter(|&j| {
+                roles.layout[j] != self.validator
+                    && set.index_of(&self.parts.net.id(roles.layout[j])).is_some()
+            })
+            .collect()
+    }
+
+    /// Nodes of every other key.
     fn peers(&self) -> Vec<NodeIndex> {
         let roles = &self.parts.roles;
         (0..roles.layout.len())
@@ -677,7 +759,7 @@ impl<'a> ConsensusNode<'a> {
                 }
             }
             Effect::Broadcast(msg) => {
-                let to = self.peers();
+                let to = self.audience();
                 ctx.schedule(
                     1,
                     Local::Outbox {
@@ -809,9 +891,11 @@ impl<'a> ConsensusNode<'a> {
             ..closing
         };
         self.state = self.epoch_state(root, &[]);
-        if self.state.is_none() {
-            self.retired = true;
+        self.follow_fetch = None;
+        self.following = self.state.is_none();
+        if self.following {
             self.next_epoch.clear();
+            ctx.schedule(1, Local::Poll);
             return;
         }
         self.step(ctx, Input::Start);
@@ -888,6 +972,188 @@ impl<'a> ConsensusNode<'a> {
             ));
         }
         epochs
+    }
+
+    /// A follower answers committed ranges from its store (D-172) and
+    /// nothing else.
+    fn serve_as_follower(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        from: NodeIndex,
+        msg: &ConsensusMsg,
+    ) {
+        if let ConsensusMsg::SyncRequest(request) = msg
+            && let SyncKind::Committed { .. } = request.kind
+        {
+            let response = self.serve_range(request);
+            if !response.blocks.is_empty() {
+                self.ranges_served += 1;
+            }
+            ctx.schedule(
+                1,
+                Local::Outbox {
+                    to: vec![from],
+                    msg: Box::new(ConsensusMsg::SyncResponse(response)),
+                },
+            );
+        }
+    }
+
+    /// Routes a message of an epoch (D-151 B3): an earlier epoch's wakes
+    /// its sender (D-172), a follower keeps only the next epoch's, and a
+    /// later epoch's tells the reducer its epoch closed and waits for the
+    /// start. Returns the message if it belongs to the current epoch, or
+    /// has none.
+    fn route_epoch(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        from: NodeIndex,
+        msg: ConsensusMsg,
+    ) -> Option<ConsensusMsg> {
+        let net = self.parts.net;
+        let Some(epoch) = msg.epoch() else {
+            return Some(msg);
+        };
+        let current = self.current_epoch().epoch();
+        let sender = net.id(self.parts.roles.layout[from]);
+        if epoch < current {
+            self.wake(ctx, from, epoch, &sender);
+            return None;
+        }
+        if self.following {
+            // A joiner keeps the next epoch's messages for its
+            // start (D-172); a follower ignores the rest, which
+            // members do not send it (D-170).
+            if epoch == current {
+                self.heard_following += 1;
+            }
+            if epoch.get() == current.get() + 1 && self.next_epoch.len() < NEXT_EPOCH_BUFFER {
+                self.next_epoch.push((from, msg));
+            }
+            return None;
+        }
+        if epoch > current {
+            // A later epoch's message also tells the current
+            // reducer that its epoch closed: it syncs up to its
+            // boundary.
+            let input = Input::Message {
+                from: net.id(self.parts.roles.layout[from]),
+                msg: msg.clone(),
+                now: self.clock(ctx),
+            };
+            self.step(ctx, input);
+            if epoch.get() == current.get() + 1 && self.next_epoch.len() < NEXT_EPOCH_BUFFER {
+                self.next_epoch.push((from, msg));
+            }
+            return None;
+        }
+        Some(msg)
+    }
+
+    /// D-172: a message of an earlier epoch from a member of that epoch: the
+    /// sender has not seen the epoch close; a message of this epoch tells
+    /// it to sync up to the boundary.
+    fn wake(
+        &mut self,
+        ctx: &mut Ctx<'_, ConsensusMsg, Local>,
+        from: NodeIndex,
+        epoch: sagittarius_types::EpochNumber,
+        sender: &ValidatorId,
+    ) {
+        let current = self.current_epoch().epoch();
+        if self
+            .epoch_validator(epoch)
+            .is_none_or(|v| v.certs().set().index_of(sender).is_none())
+        {
+            return;
+        }
+        let hint = ConsensusMsg::NewView(sagittarius_types::NewView {
+            view: Round::new(1),
+            high_qc: sagittarius_types::ParentCertificate::EpochStart(current),
+        });
+        ctx.schedule(
+            1,
+            Local::Outbox {
+                to: vec![from],
+                msg: Box::new(hint),
+            },
+        );
+    }
+
+    /// D-172: a follower asks a peer for the committed range above its
+    /// finalized tip, one request at a time.
+    fn poll(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>) {
+        if !self.following || self.follow_fetch.is_some() {
+            return;
+        }
+        let Ok((tip, _)) = self.store.finalized_tip() else {
+            return;
+        };
+        let Some(from_height) = tip.checked_next() else {
+            return;
+        };
+        self.follow_next += 1;
+        let fetch = FetchId::new(FOLLOW_FETCH | self.follow_next);
+        self.follow_fetch = Some(fetch);
+        self.range_fetches += 1;
+        let max = self.parts.net.genesis().limits().max_sync_blocks;
+        self.fetch(ctx, fetch, SyncKind::Committed { from_height, max });
+    }
+
+    /// D-172: a follower's committed range, checked as the node checks it
+    /// (`verify_committed`), made final, executed, and the next epoch begun
+    /// at its boundary; then the next poll, at once after progress, else
+    /// after 4Δ.
+    fn on_followed(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>, response: &SyncResponse) {
+        let delta = self.parts.net.genesis().timing().delta_ms;
+        let Ok((height, id)) = self.store.finalized_tip() else {
+            return;
+        };
+        let tip = ParentRef {
+            id,
+            height,
+            round: Round::ZERO,
+            timestamp: Millis::ZERO,
+        };
+        let validator = self.current_epoch().validator.clone();
+        let Ok(committed) = sagittarius_consensus::verify_committed(&validator, &tip, response)
+        else {
+            ctx.schedule(4 * delta, Local::Poll);
+            return;
+        };
+        let ids: Vec<BlockId> = committed.blocks.iter().map(ValidatedBlock::id).collect();
+        self.follow_next += 1;
+        let result = committed
+            .blocks
+            .iter()
+            .try_for_each(|b| self.store.insert_validated(b.clone()))
+            .and_then(|()| {
+                if committed.proof.bridge.is_empty() {
+                    self.store.index_qc(committed.proof.tip_qc.clone())
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| {
+                self.store.finalize(
+                    CommitId::new(self.follow_next),
+                    &ids,
+                    committed.proof.clone(),
+                )
+            });
+        if let Err(e) = result {
+            self.bad_finality(format!("follower finalize: {e}"));
+            return;
+        }
+        let last = committed.blocks.last().map(ValidatedBlock::as_parent);
+        self.apply_blocks(committed.blocks);
+        self.flush_votes(ctx);
+        match last {
+            Some(last) if validator.boundary() == Some(last.height) => self.next_epoch(ctx, last),
+            _ => {
+                ctx.schedule(1, Local::Poll);
+            }
+        }
     }
 
     /// Sends a sync request to a peer chosen by the fetch ID (so a retry, which
@@ -1096,7 +1362,7 @@ impl<'a> ConsensusNode<'a> {
     /// Sends the state votes this node queued.
     fn flush_votes(&mut self, ctx: &mut Ctx<'_, ConsensusMsg, Local>) {
         for vote in std::mem::take(&mut self.outgoing_votes) {
-            let to = self.peers();
+            let to = self.audience();
             ctx.schedule(
                 1,
                 Local::Outbox {
@@ -1160,29 +1426,9 @@ impl SimNode for ConsensusNode<'_> {
                 }
                 // D-151 B3: consensus messages count only in their own
                 // epoch; the next epoch's wait until this node starts it.
-                if let Some(epoch) = msg.epoch() {
-                    let current = self.current_epoch().epoch();
-                    if self.retired || epoch < current {
-                        return;
-                    }
-                    if epoch > current {
-                        // A later epoch's message also tells the current
-                        // reducer that its epoch closed: it syncs up to its
-                        // boundary.
-                        let input = Input::Message {
-                            from: net.id(self.parts.roles.layout[from]),
-                            msg: msg.clone(),
-                            now: self.clock(ctx),
-                        };
-                        self.step(ctx, input);
-                        if epoch.get() == current.get() + 1
-                            && self.next_epoch.len() < NEXT_EPOCH_BUFFER
-                        {
-                            self.next_epoch.push((from, msg));
-                        }
-                        return;
-                    }
-                }
+                let Some(msg) = self.route_epoch(ctx, from, msg) else {
+                    return;
+                };
                 if let ConsensusMsg::StateVote(vote) = &msg {
                     if self.state.is_some() {
                         self.on_state_vote(vote);
@@ -1195,6 +1441,15 @@ impl SimNode for ConsensusNode<'_> {
                         .remove(&FetchId::new(response.request_id.get()))
                 {
                     ctx.cancel(handle);
+                    if self.follow_fetch == Some(FetchId::new(response.request_id.get())) {
+                        self.follow_fetch = None;
+                        self.on_followed(ctx, response);
+                        return;
+                    }
+                }
+                if self.following {
+                    self.serve_as_follower(ctx, from, &msg);
+                    return;
                 }
                 let input = Input::Message {
                     from: net.id(self.parts.roles.layout[from]),
@@ -1233,9 +1488,15 @@ impl SimNode for ConsensusNode<'_> {
             NodeEvent::Local(Local::Release { to, msg }) => ctx.send(to, *msg),
             NodeEvent::Local(Local::FetchTimeout(fetch)) => {
                 if self.fetch_timers.remove(&fetch).is_some() {
-                    self.step(ctx, Input::FetchFailed(fetch));
+                    if self.follow_fetch == Some(fetch) {
+                        self.follow_fetch = None;
+                        ctx.schedule(1, Local::Poll);
+                    } else {
+                        self.step(ctx, Input::FetchFailed(fetch));
+                    }
                 }
             }
+            NodeEvent::Local(Local::Poll) => self.poll(ctx),
             NodeEvent::Local(Local::FinalityWrite { commit, record }) => {
                 if self.write_finality(commit, &record) {
                     ctx.schedule(1, Local::Input(Input::FinalityPersisted(commit)));
@@ -1251,6 +1512,7 @@ impl SimNode for ConsensusNode<'_> {
 
     fn crash(&mut self) {
         self.state = None;
+        self.follow_fetch = None;
         self.certifier = sagittarius_consensus::StateCertifier::new();
         self.outgoing_votes.clear();
         self.journal = self.journal.restart();
@@ -1279,7 +1541,11 @@ impl SimNode for ConsensusNode<'_> {
             .cloned()
             .collect();
         self.state = self.epoch_state(committed, &recent);
-        self.retired = self.state.is_none() && epoch != sagittarius_types::EpochNumber::ZERO;
+        self.following = self.state.is_none();
+        self.follow_fetch = None;
+        if self.following {
+            ctx.schedule(1, Local::Poll);
+        }
         self.timers.clear();
         self.flush_votes(ctx);
         self.step(ctx, Input::Start);
@@ -1426,15 +1692,18 @@ pub(crate) type HonestVotes = BTreeMap<usize, BTreeSet<(u64, BlockId)>>;
 /// Honest signers of `block`'s justify QC whose vote is not genuine: either
 /// that validator never signed the statement, or the certificate's signature
 /// is not its Ed25519 signature over it. Checked independently of the
-/// reducer's verifier (D-63).
+/// reducer's verifier (D-63). Signers are members (genesis keys by index,
+/// then the extra ones), read from the set of the QC's epoch as `node`
+/// knows it; a QC of an epoch `node` has not run is skipped.
 pub(crate) fn forged_signers(
-    net: &TestNetwork,
+    node: &ConsensusNode<'_>,
     block: &ValidatedBlock,
     votes: &HonestVotes,
 ) -> Vec<(usize, u64)> {
     use sagittarius_types::{
         CertificateProof, Domain, Encode, VerifiedParent, Verifier, VoteStatement,
     };
+    let net = node.parts.net;
     let VerifiedParent::Quorum(qc) = block.justify() else {
         return Vec::new();
     };
@@ -1446,19 +1715,25 @@ pub(crate) fn forged_signers(
         block_id: cert.block_id,
     }
     .to_canonical_bytes();
+    let Some(epoch) = node.epochs.iter().find(|e| e.epoch() == cert.epoch) else {
+        return Vec::new();
+    };
+    let set = epoch.validator.certs().set();
     let CertificateProof::Individual(signatures) = &cert.proof;
     let mut out = Vec::new();
     for (signer, signature) in cert.signers.iter().zip(signatures) {
-        let Some(signed) = votes.get(&signer) else {
+        let entry = &set.validators()[signer];
+        let member = net.member_of(&entry.id()).expect("a known key");
+        let Some(signed) = votes.get(&member) else {
             continue; // Byzantine: may sign anything.
         };
-        let key = net.set().validators()[signer].public_key();
+        let key = entry.public_key();
         let genuine = signed.contains(&(cert.view.get(), cert.block_id))
             && Ed25519Verifier
                 .verify(key, Domain::VoteSignature, &statement, signature)
                 .is_ok();
         if !genuine {
-            out.push((signer, cert.view.get()));
+            out.push((member, cert.view.get()));
         }
     }
     out
@@ -1480,7 +1755,7 @@ pub(crate) fn attribution_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violat
     let mut reported = BTreeSet::new();
     for node in nodes {
         for block in &node.ledger {
-            for (validator, view) in forged_signers(node.parts.net, block, &votes) {
+            for (validator, view) in forged_signers(node, block, &votes) {
                 if reported.insert((validator, view)) {
                     out.push(Violation::ForgedAttribution {
                         node: node.index,

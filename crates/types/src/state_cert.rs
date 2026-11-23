@@ -5,9 +5,11 @@
 //! signature        = Ed25519(BLAKE3(StateSignature domain, StateStatement))
 //! StateVote        = epoch ‖ height ‖ block_id ‖ commitment ‖ state_root ‖ voter [32] ‖ signature [64]
 //! StateCertificate = epoch ‖ height ‖ block_id ‖ commitment ‖ state_root ‖ signers ‖ proof
-//! SnapshotRequest  = request_id u64 ‖ above u64
+//! SnapshotRequest  = request_id u64 ‖ above u64 ‖ epoch u64 (version 2)
 //! SnapshotResponse = request_id u64 ‖ Option<SnapshotOffer>
 //! SnapshotOffer    = StateCertificate ‖ snapshot Bytes ‖ Vec<Block> ‖ tip_qc QuorumCertificate
+//!                    ‖ epochs Vec<EpochLink> (version 2)
+//! EpochLink        = StateCertificate (at a boundary) ‖ next validators Vec<ValidatorEntry>
 //! ```
 //!
 //! Heights divisible by [`CERTIFY_EVERY`] are certified. A certificate is
@@ -35,6 +37,10 @@ pub const CERTIFY_EVERY: u64 = 10;
 pub const COMMITMENT_LTHASH: u8 = 1;
 /// The largest executor snapshot one offer carries (D-130).
 pub const MAX_SNAPSHOT_BYTES: u64 = 128 << 20;
+
+/// Epoch links one checkpoint offer may carry (D-171): an asker more epochs
+/// behind syncs from genesis or a trusted checkpoint.
+pub const MAX_EPOCH_LINKS: usize = 1_024;
 
 /// Whether `height` is certified (D-128).
 pub const fn is_certified_height(height: Height) -> bool {
@@ -342,20 +348,56 @@ pub struct SnapshotRequest {
     pub request_id: RequestId,
     /// Only a checkpoint strictly above this height is wanted.
     pub above: Height,
+    /// From version 2: the epoch whose set the asker holds; the offer
+    /// proves every later epoch's set from it (D-152, D-171). Absent before.
+    pub epoch: Option<EpochNumber>,
 }
 
 impl Encode for SnapshotRequest {
     fn encode(&self, out: &mut Vec<u8>) {
         self.request_id.encode(out);
         self.above.encode(out);
+        if let Some(epoch) = self.epoch {
+            epoch.encode(out);
+        }
     }
 }
 
-impl Decode for SnapshotRequest {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl DecodeWith for SnapshotRequest {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         Ok(Self {
             request_id: RequestId::decode(reader)?,
             above: Height::decode(reader)?,
+            epoch: if wire.is_v2() {
+                Some(EpochNumber::decode(reader)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+/// D-152: the proof that epoch `e` ended and which set runs `e + 1`: the
+/// state certificate at `e`'s boundary, signed by `e`'s set and naming the
+/// next set's hash, and that set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochLink {
+    pub certificate: StateCertificate,
+    pub validators: Vec<crate::validator::ValidatorEntry>,
+}
+
+impl Encode for EpochLink {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.certificate.encode(out);
+        self.validators.encode(out);
+    }
+}
+
+impl DecodeWith for EpochLink {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
+        Ok(Self {
+            certificate: StateCertificate::decode_with(reader, wire)?,
+            validators: crate::epoch::decode_entries(reader)?,
         })
     }
 }
@@ -370,6 +412,9 @@ pub struct SnapshotOffer {
     pub snapshot: Vec<u8>,
     pub blocks: Vec<Block>,
     pub tip_qc: QuorumCertificate,
+    /// From version 2: one link per epoch from the asker's to the
+    /// checkpoint's, in order (D-171). Absent before.
+    pub epochs: Option<Vec<EpochLink>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,6 +434,9 @@ impl Encode for SnapshotResponse {
                 crate::codec::encode_bytes(&offer.snapshot, out);
                 offer.blocks.encode(out);
                 offer.tip_qc.encode(out);
+                if let Some(epochs) = &offer.epochs {
+                    epochs.encode(out);
+                }
             }
         }
     }
@@ -418,11 +466,23 @@ impl DecodeWith for SnapshotResponse {
                     blocks.push(Block::decode_with(reader, wire)?);
                 }
                 let tip_qc = QuorumCertificate::decode(reader)?;
+                let epochs = if wire.is_v2() {
+                    let count =
+                        bounded_len(reader, u32::try_from(MAX_EPOCH_LINKS).unwrap_or(u32::MAX))?;
+                    let mut epochs = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        epochs.push(EpochLink::decode_with(reader, wire)?);
+                    }
+                    Some(epochs)
+                } else {
+                    None
+                };
                 Some(Box::new(SnapshotOffer {
                     certificate,
                     snapshot,
                     blocks,
                     tip_qc,
+                    epochs,
                 }))
             }
             tag => {
@@ -439,7 +499,7 @@ impl DecodeWith for SnapshotResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{DecodeLimits, decode_exact};
+
     use crate::params::decode_exact_with;
     use crate::primitives::Round;
     use crate::statement::VoteStatement;
@@ -589,9 +649,24 @@ mod tests {
         let request = SnapshotRequest {
             request_id: RequestId::new(3),
             above: Height::new(1_000),
+            epoch: None,
         };
         let bytes = request.to_canonical_bytes();
-        assert_eq!(decode_exact(&bytes, DecodeLimits::new(0, 0)), Ok(request));
+        assert_eq!(
+            decode_exact_with::<SnapshotRequest>(&bytes, &limits),
+            Ok(request)
+        );
+        // D-171: version 2 adds the asker's epoch, and only version 2.
+        let v2 = Wire::with_epochs(2, crate::ProtocolLimits::DEFAULT, 1_000);
+        let asked = SnapshotRequest {
+            epoch: Some(EpochNumber::new(3)),
+            ..request
+        };
+        let long = asked.to_canonical_bytes();
+        assert_eq!(long.len(), bytes.len() + 8);
+        assert_eq!(decode_exact_with::<SnapshotRequest>(&long, &v2), Ok(asked));
+        assert!(decode_exact_with::<SnapshotRequest>(&bytes, &v2).is_err());
+        assert!(decode_exact_with::<SnapshotRequest>(&long, &limits).is_err());
         let none = SnapshotResponse {
             request_id: RequestId::new(3),
             offer: None,

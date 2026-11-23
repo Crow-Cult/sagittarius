@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `POST /tx` | `{"tx": "<hex of the canonical transaction>"}` | `200 {"id", "status": "admitted" \| "known"}`, or `400 {"error", "id"?}` |
 //! | `GET /tx/{id}` | | `200 {"id", "status": "pending" \| "in_flight" \| "committed", "height"?, "time"?, "receipt"?}`, or `404 {"status": "unknown"}`; `time` is the block's timestamp in milliseconds, `null` before protocol version 2 (D-138); an exchange receipt also lists its `actions` (D-124) |
-//! | `GET /status` | | `200 {...}`: the node's [`Status`] |
+//! | `GET /status` | | `200 {...}`: the node's [`Status`], with its `epoch`, whether it is a `follower`, and `proposals_sent` (E6.5) |
 //! | `GET /block/{height}` | | `200 {"height", "id"}` of the finalized block, or `404` |
 //! | `GET /markets` | | `200 {"assets", "markets"}` (D-132) |
 //! | `GET /book/{market}?depth=N` | | `200 {"market", "bids", "asks"}`: `[price, lots]` levels, best first, at most 1,000 |
@@ -17,6 +17,8 @@
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
+//! | `GET /validators` | | `200 {"epoch", "height", "validators", "pending"}`: the executed epoch, its set in set order (`id`, `public_key`, `power`) and the pending set or `null` (D-173); `404` before version 2 |
+//! | `POST /set-change` | `{"entry": "<hex of 0x01 ‖ SetChange>"}` | `200 {"status": "accepted" \| "known" \| "pending", "next_epoch"}` (`pending`: a block carried this set, D-176), or `400 {"error"}` with the refusal (D-162, D-173) |
 //!
 //! `GET /tx/{id}` answers from a bounded index of recent commits; after a
 //! restart from an executor checkpoint it holds only the blocks replayed or
@@ -106,6 +108,16 @@ pub(crate) enum ApiRequest {
     Read {
         read: crate::reads::Read,
         reply: oneshot::Sender<(u16, Value)>,
+    },
+    /// D-173: a set-change entry; what the node did with it, and its next
+    /// epoch, or why it was refused.
+    SetChange {
+        entry: Vec<u8>,
+        reply: oneshot::Sender<Result<(crate::set_change::Admission, u64), String>>,
+    },
+    /// D-173: the executed epoch and its sets; `None` without epochs.
+    Validators {
+        reply: oneshot::Sender<Option<Value>>,
     },
     /// D-127: the stored state certificate at a height (canonical bytes).
     Certificate {
@@ -259,6 +271,47 @@ async fn submit(State(api): State<Api>, Json(body): Json<Value>) -> Response {
     }
 }
 
+async fn set_change(State(api): State<Api>, Json(body): Json<Value>) -> Response {
+    let Some(entry) = body.get("entry").and_then(Value::as_str).and_then(unhex) else {
+        return error(StatusCode::BAD_REQUEST, "expected {\"entry\": \"<hex>\"}");
+    };
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::SetChange { entry, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok(Ok((admission, next_epoch))) => Json(json!({
+            "status": admission.name(),
+            "next_epoch": next_epoch,
+        }))
+        .into_response(),
+        Ok(Err(reason)) => error(StatusCode::BAD_REQUEST, &reason),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+async fn validators(State(api): State<Api>) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Validators { reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "this chain has no epochs"),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
 async fn lookup(State(api): State<Api>, Path(id): Path<String>) -> Response {
     let Some(raw) = unhex(&id).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
         return error(
@@ -325,6 +378,9 @@ async fn status(State(api): State<Api>) -> Response {
         "certified": s.certified,
         "state_certs": s.state_certs,
         "synced_from": s.synced_from,
+        "epoch": s.epoch,
+        "follower": s.follower,
+        "proposals_sent": s.proposals_sent,
     }))
     .into_response()
 }
@@ -654,7 +710,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 30] = [
+    let rows: [(&str, &str, &str, u64); 32] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -777,6 +833,18 @@ pub fn render_metrics(s: &Status) -> String {
             s.timeouts_sent,
         ),
         (
+            "set_changes_admitted_total",
+            "counter",
+            "Set-change entries held for proposing, from operators or gossip (D-173).",
+            s.set_changes_admitted,
+        ),
+        (
+            "set_changes_refused_total",
+            "counter",
+            "Set-change entries refused by execution's checks (D-173).",
+            s.set_changes_refused,
+        ),
+        (
             "range_fetches_total",
             "counter",
             "Committed-range fetches sent.",
@@ -879,6 +947,8 @@ pub(crate) async fn serve(
         .route("/txs", post(submit_many))
         .route("/samples", get(get_samples))
         .route("/samples/drain", post(drain_samples))
+        .route("/validators", get(validators))
+        .route("/set-change", post(set_change))
         .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
         .with_state(Api {
             requests,
@@ -911,7 +981,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 30);
+        assert_eq!(text.lines().count(), 3 * 32);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

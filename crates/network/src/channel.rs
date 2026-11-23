@@ -13,7 +13,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sagittarius_types::{ConsensusMsg, ProtocolContext, ValidatorId, ValidatorSet};
+use sagittarius_types::{ConsensusMsg, ProtocolContext, ValidatorId};
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -111,7 +111,6 @@ fn params() -> snow::params::NoiseParams {
 #[derive(Clone)]
 pub struct Local {
     pub context: ProtocolContext,
-    pub set: ValidatorSet,
     pub keys: NoiseKeys,
     /// This node's identity, signed once at start-up.
     pub identity: Identity,
@@ -154,7 +153,7 @@ fn remote_identity(
         .and_then(|k| k.try_into().ok())
         .ok_or(ChannelError::MissingIdentity)?;
     identity
-        .verify(&local.context, &key, &local.set)
+        .verify(&local.context, &key)
         .map_err(ChannelError::Identity)
 }
 

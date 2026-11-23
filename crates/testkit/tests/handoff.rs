@@ -7,7 +7,7 @@ use sagittarius_testkit::TestNetwork;
 use sagittarius_types::{
     BlockError, CertError, CommitProof, ConsensusMsg, Encode, EpochNumber, NewView,
     ParentCertificate, Payload, ProtocolLimits, Round, TimeoutMsg, ValidatedBlock, VerifiedParent,
-    decode_exact, decode_exact_with,
+    Vote, decode_exact, decode_exact_with,
 };
 
 const E0: EpochNumber = EpochNumber::ZERO;
@@ -58,6 +58,42 @@ fn epoch_start_has_one_encoding_and_never_names_epoch_0() {
         Ok(msg.clone())
     );
     assert_eq!(msg.epoch(), Some(E1));
+    // Version 0 and 1 have no epochs: their decoders refuse the tag in a
+    // `NewView`, a `TimeoutMsg`, and a block's justify.
+    let net = net();
+    let timeout = ConsensusMsg::Timeout(TimeoutMsg {
+        timeout: net.timeout_in(E1, 0, Round::new(1)),
+        high_qc: ParentCertificate::EpochStart(E1),
+    });
+    let chain = net.epoch_chain(1_001);
+    let header = chain[1_000].header().to_canonical_bytes();
+    assert!(decode_exact_with::<sagittarius_types::BlockHeader>(&header, &wire).is_ok());
+    let header_v1 = {
+        // The same header without its timestamp, as version 1 lays it out.
+        let mut h = chain[1_000].header().clone();
+        h.timestamp = None;
+        h.to_canonical_bytes()
+    };
+    for version in [0, 1] {
+        let old = sagittarius_types::Wire::new(version, ProtocolLimits::DEFAULT);
+        for bytes in [&encoded, &timeout.to_canonical_bytes()] {
+            assert!(
+                matches!(
+                    decode_exact_with::<ConsensusMsg>(bytes, &old),
+                    Err(sagittarius_types::DecodeError::InvalidTag {
+                        type_name: "ParentCertificate",
+                        tag: 2
+                    })
+                ),
+                "version {version}"
+            );
+        }
+        assert!(
+            decode_exact_with::<sagittarius_types::BlockHeader>(&header_v1, &old).is_err(),
+            "version {version}"
+        );
+    }
+    assert!(decode_exact_with::<ConsensusMsg>(&timeout.to_canonical_bytes(), &wire).is_ok());
 }
 
 #[test]
@@ -308,4 +344,208 @@ fn a_commit_proof_bridges_the_suffix() {
         ..proof
     };
     assert!(!broken.proves(&closing.id()));
+}
+
+/// Signs `statement` by `members` of `net` as a certificate of `set`.
+fn signed_by(
+    net: &TestNetwork,
+    set: &sagittarius_types::ValidatorSet,
+    statement: &impl sagittarius_types::Statement,
+    members: &[usize],
+) -> (
+    sagittarius_types::SignerBitmap,
+    sagittarius_types::CertificateProof,
+) {
+    let mut indexed: Vec<(usize, usize)> = members
+        .iter()
+        .map(|&m| (set.index_of(&net.id(m)).expect("a member"), m))
+        .collect();
+    indexed.sort_unstable();
+    let bitmap =
+        sagittarius_types::SignerBitmap::from_indices(indexed.iter().map(|(i, _)| *i), set.len())
+            .unwrap();
+    let signatures = indexed
+        .iter()
+        .map(|(_, m)| statement.sign_with(net.signer(*m)))
+        .collect();
+    (
+        bitmap,
+        sagittarius_types::CertificateProof::Individual(signatures),
+    )
+}
+
+/// The first required case under a different set (M6 exit gate): epoch 1
+/// drops validator 0, reweights the others and adds a new key. A vote,
+/// timeout, proposal, state vote or certificate signed in either epoch is
+/// refused in the other, labelled or relabelled, even when every signer
+/// sits in both sets.
+#[test]
+#[allow(clippy::too_many_lines)] // one case per kind of signed data
+fn nothing_signed_in_one_epoch_verifies_under_another_set() {
+    use sagittarius_types::{
+        Proposal, QuorumCertificate, StateCertificate, StateClaim, StateStatement, StateVote,
+        TimeoutCertificate, ValidatorSet,
+    };
+    let net = TestNetwork::v2(&[1, 1, 1, 1]).with_extra(1);
+    let chain = net.epoch_chain(1_001);
+    let root = chain[999].id();
+    let mut entries = [(1, 2), (2, 1), (3, 1), (4, 1)]
+        .map(|(i, p)| net.entry(i, p))
+        .to_vec();
+    entries.sort_by_key(|e| e.id);
+    let set1 = ValidatorSet::try_new(E1, entries, &sagittarius_crypto::Blake3IdScheme).unwrap();
+    let set0 = net.set_in(E0);
+    let v0 = net.block_validator();
+    let v1 = v0.for_epoch(&set1, root);
+    let (e0, e1) = (v0.certs(), v1.certs());
+    let view = Round::new(7);
+    let block = chain[1_000].id();
+    let both = [1, 2, 3];
+    let claim = StateClaim {
+        height: sagittarius_types::Height::new(1_010),
+        block_id: block,
+        commitment: 1,
+        state_root: sagittarius_types::Digest::new([7; 32]),
+        next_set_hash: None,
+    };
+
+    for (epoch, set, own, other) in [(E0, &set0, e0, e1), (E1, &set1, e1, e0)] {
+        let target = other.set().epoch();
+        let wrong =
+            |e: CertError| matches!(e, CertError::WrongEpoch { found, .. } if found == epoch);
+        // Certificates by the members of both sets: quorum in either.
+        let (signers, proof) =
+            signed_by(&net, set, &net.vote_statement_in(epoch, view, block), &both);
+        let qc = QuorumCertificate {
+            epoch,
+            view,
+            block_id: block,
+            signers,
+            proof,
+        };
+        assert!(own.verify_qc(&qc).is_ok(), "{epoch:?}");
+        assert!(wrong(other.verify_qc(&qc).unwrap_err()));
+        assert!(
+            other
+                .verify_qc(&QuorumCertificate {
+                    epoch: target,
+                    ..qc
+                })
+                .is_err()
+        );
+        let (signers, proof) = signed_by(&net, set, &net.timeout_statement_in(epoch, view), &both);
+        let tc = TimeoutCertificate {
+            epoch,
+            view,
+            signers,
+            proof,
+        };
+        assert!(own.verify_tc(&tc).is_ok());
+        assert!(wrong(other.verify_tc(&tc).unwrap_err()));
+        assert!(
+            other
+                .verify_tc(&TimeoutCertificate {
+                    epoch: target,
+                    ..tc
+                })
+                .is_err()
+        );
+        let state = StateStatement {
+            context: *net.context(),
+            epoch,
+            claim,
+        };
+        let (signers, proof) = signed_by(&net, set, &state, &both);
+        let cert = StateCertificate {
+            epoch,
+            claim,
+            signers,
+            proof,
+        };
+        assert!(own.verify_state_cert(&cert).is_ok());
+        assert!(wrong(other.verify_state_cert(&cert).unwrap_err()));
+        assert!(
+            other
+                .verify_state_cert(&StateCertificate {
+                    epoch: target,
+                    ..cert
+                })
+                .is_err()
+        );
+        // Single statements by validator 1, a member of both sets.
+        let vote = net.vote_in(epoch, 1, view, block);
+        assert!(own.verify_vote(&vote).is_ok());
+        assert!(wrong(other.verify_vote(&vote).unwrap_err()));
+        assert!(
+            other
+                .verify_vote(&Vote {
+                    epoch: target,
+                    ..vote
+                })
+                .is_err()
+        );
+        let timeout = net.timeout_in(epoch, 1, view);
+        assert!(own.verify_timeout(&timeout).is_ok());
+        assert!(wrong(other.verify_timeout(&timeout).unwrap_err()));
+        assert!(
+            other
+                .verify_timeout(&sagittarius_types::Timeout {
+                    epoch: target,
+                    ..timeout
+                })
+                .is_err()
+        );
+        let state_vote = StateVote::sign(net.signer(1), *net.context(), epoch, claim, net.id(1));
+        assert!(own.verify_state_vote(&state_vote).is_ok());
+        assert!(wrong(other.verify_state_vote(&state_vote).unwrap_err()));
+        assert!(
+            other
+                .verify_state_vote(&StateVote {
+                    epoch: target,
+                    ..state_vote
+                })
+                .is_err()
+        );
+    }
+
+    // Proposals. Epoch 1's first block, proposed by the new key, is valid
+    // only in epoch 1; epoch 0 does not know its proposer.
+    let sign = |block: sagittarius_types::Block, member: usize| {
+        Proposal::sign(
+            block,
+            None,
+            net.signer(member),
+            &sagittarius_crypto::Blake3Hasher,
+            net.context(),
+        )
+    };
+    let mut first = chain[1_000].to_block();
+    first.header.proposer = net.id(4);
+    let proposal = sign(first.clone(), 4);
+    let signed = v1.verify_proposal_signer(proposal.clone(), None).unwrap();
+    // The root ranks as view 0 in its epoch (D-166).
+    let root_ref = sagittarius_types::ParentRef {
+        round: Round::ZERO,
+        ..chain[999].as_parent()
+    };
+    let accepted = v1.validate_signed_proposal(signed, &root_ref);
+    assert!(accepted.is_ok(), "{:?}", accepted.err());
+    assert!(v0.verify_proposal_signer(proposal, None).is_err());
+    // Epoch 0's closing block, proposed by validator 1 (in both sets), is
+    // refused by epoch 1 as it is and relabelled.
+    let mut closing = chain[999].to_block();
+    closing.header.proposer = net.id(1);
+    let parent = chain[998].as_parent();
+    let signed = v0
+        .verify_proposal_signer(sign(closing.clone(), 1), None)
+        .unwrap();
+    assert!(v0.validate_signed_proposal(signed, &parent).is_ok());
+    for epoch in [E0, E1] {
+        let mut block = closing.clone();
+        block.header.epoch = epoch;
+        let refused = v1
+            .verify_proposal_signer(sign(block, 1), None)
+            .and_then(|s| v1.validate_signed_proposal(s, &parent));
+        assert!(refused.is_err(), "{epoch:?}");
+    }
 }

@@ -52,6 +52,7 @@ fn range(net: &TestNetwork, chain: &[ValidatedBlock], from: usize, tip: usize) -
         request_id: RequestId::new(0),
         blocks,
         tip_qc: Some(net.full_qc(child.round(), child.id())),
+        certificates: Vec::new(),
     }
 }
 

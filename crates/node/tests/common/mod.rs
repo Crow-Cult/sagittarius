@@ -228,9 +228,52 @@ impl Cluster {
         exec
     }
 
+    /// A node whose key (seed `seed`) is not in the genesis set, with its
+    /// own directory and address (D-153).
+    pub fn outsider(seed: u8, tag: &str) -> Outsider {
+        Outsider {
+            signer: Arc::new(sagittarius_testkit::signer(seed)),
+            keys: NoiseKeys::generate().unwrap(),
+            dir: TempDir::new(tag),
+            addr: any_port(),
+        }
+    }
+
+    /// The outsider's spec: it dials every validator; they have no address
+    /// for it (D-170).
+    pub fn outsider_spec(&self, o: &Outsider) -> NodeSpec {
+        let mut spec = NodeSpec::new(
+            Arc::new(self.net.genesis().clone()),
+            Arc::clone(&o.signer),
+            o.keys.clone(),
+            o.dir.0.clone(),
+            o.addr,
+        );
+        spec.peers = self.addrs.clone();
+        spec.backoff = (Duration::from_millis(10), Duration::from_millis(200));
+        spec.checkpoint_every = self.checkpoint_every;
+        spec.snapshot_sync_gap = self.snapshot_sync_gap;
+        spec
+    }
+
+    /// The heights with a stored state certificate under `data_dir`.
+    pub fn certified_in(&self, data_dir: &std::path::Path) -> Vec<u64> {
+        let dir = DataDir::open(data_dir, self.net.context()).unwrap();
+        let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        let (tip, _) = store.finalized_tip().unwrap();
+        (1..=tip.get())
+            .filter(|h| store.state_cert(Height::new(*h)).unwrap().is_some())
+            .collect()
+    }
+
     /// The finalized block IDs in node `i`'s store, from height 1.
     pub fn finalized(&self, i: usize) -> Vec<BlockId> {
-        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        self.finalized_in(&self.dirs[i].0)
+    }
+
+    /// The finalized block IDs in the store under `data_dir`.
+    pub fn finalized_in(&self, data_dir: &std::path::Path) -> Vec<BlockId> {
+        let dir = DataDir::open(data_dir, self.net.context()).unwrap();
         let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
         let (tip, _) = store.finalized_tip().unwrap();
         (1..=tip.get())
@@ -243,6 +286,14 @@ pub async fn reach(node: &mut NodeHandle, height: u64) -> Status {
     node.wait_for(WAIT, |s| s.committed.get() >= height)
         .await
         .unwrap_or_else(|s| panic!("stuck below {height}: {s:?}"))
+}
+
+/// A node outside the genesis set.
+pub struct Outsider {
+    pub signer: Arc<sagittarius_crypto::Ed25519Signer>,
+    pub keys: NoiseKeys,
+    pub dir: TempDir,
+    pub addr: SocketAddr,
 }
 
 /// Every pair of stores agrees on every height both have finalized.

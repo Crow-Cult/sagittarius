@@ -33,7 +33,6 @@ async fn junk_proposals_cost_no_signature_checks_and_faulty_gossip_mutes_its_pee
     let keys = &cluster.keys[3];
     let local = Local {
         context: *net.context(),
-        set: net.set().clone(),
         keys: keys.clone(),
         identity: Identity::sign(net.signer(3), net.context(), &keys.public),
         limits: FrameLimits::new(net.wire()),

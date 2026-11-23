@@ -74,6 +74,7 @@ fn sync(request_id: RequestId, blocks: &[&ValidatedBlock]) -> ConsensusMsg {
         request_id,
         blocks: blocks.iter().map(|b| b.to_block()).collect(),
         tip_qc: None,
+        certificates: Vec::new(),
     })
 }
 

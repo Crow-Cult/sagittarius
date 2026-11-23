@@ -1,8 +1,12 @@
 //! Serving committed ranges (D-66, D-76, D-83): one pure function over the
 //! [`BlockStore`] contract, shared by the simulator and the node runtime.
 
+use std::fmt;
+
 use sagittarius_types::{
-    Block, BlockStore, Encode, Height, ProtocolLimits, SyncKind, SyncRequest, SyncResponse,
+    AnchorError, Block, BlockStore, BlockValidator, CertError, CommitProof, Encode, Hasher, Height,
+    ParentRef, ProtocolLimits, SyncKind, SyncRequest, SyncResponse, ValidatedBlock, VerifiedParent,
+    Verifier,
 };
 
 /// The answer to a committed-range request, read from `store`.
@@ -23,6 +27,7 @@ pub fn serve_committed<S: BlockStore>(
         request_id: request.request_id,
         blocks: Vec::new(),
         tip_qc: None,
+        certificates: Vec::new(),
     };
     answer(store, request, limits).unwrap_or(empty)
 }
@@ -98,6 +103,7 @@ fn answer<S: BlockStore>(
                     request_id: request.request_id,
                     blocks: out,
                     tip_qc: Some(qc),
+                    certificates: Vec::new(),
                 });
             }
         }
@@ -200,4 +206,105 @@ mod tests {
             "ends with a tip's child and its QC"
         );
     }
+}
+
+/// A committed range checked against the finalized tip it extends: the
+/// blocks to finalize, up to the epoch's boundary, and their commit proof.
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub blocks: Vec<ValidatedBlock>,
+    pub proof: CommitProof,
+}
+
+/// Why a committed range was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommittedError {
+    /// No blocks, or no QC for the last one.
+    Empty,
+    /// The last block's QC does not verify under this epoch's set.
+    Qc(CertError),
+    Anchor(AnchorError),
+    /// The first block is not the finalized tip's child.
+    NotExtending,
+    /// The last block's justify is not a QC for its parent in the view
+    /// before (C1).
+    NotProven,
+    /// Everything proven is already final.
+    NothingNew,
+}
+
+impl fmt::Display for CommittedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("an empty range"),
+            Self::Qc(e) => write!(f, "the child's QC: {e}"),
+            Self::Anchor(e) => write!(f, "the range: {e}"),
+            Self::NotExtending => f.write_str("the range does not extend the finalized tip"),
+            Self::NotProven => f.write_str("the range is not proven final"),
+            Self::NothingNew => f.write_str("nothing new is proven final"),
+        }
+    }
+}
+
+impl std::error::Error for CommittedError {}
+
+/// D-153, D-168: checks a committed-range answer (the format of
+/// [`serve_committed`]) against the finalized `tip`, without a block tree,
+/// as a follower does. Every block is validated under `validator`, the
+/// epoch the tip's child is in, and anchored by the last block's QC (D-80);
+/// the last block's justify must certify its parent in the view before
+/// (C1). Blocks above the epoch's boundary are the proof's bridge and are
+/// not finalized (D-151 B1).
+///
+/// # Errors
+///
+/// See [`CommittedError`].
+pub fn verify_committed<H: Hasher, V: Verifier>(
+    validator: &BlockValidator<H, V>,
+    tip: &ParentRef,
+    response: &SyncResponse,
+) -> Result<Committed, CommittedError> {
+    let qc = response.tip_qc.as_ref().ok_or(CommittedError::Empty)?;
+    if response.blocks.is_empty() {
+        return Err(CommittedError::Empty);
+    }
+    let first = &response.blocks[0].header;
+    if first.parent_id != tip.id || tip.height.checked_next() != Some(first.height) {
+        return Err(CommittedError::NotExtending);
+    }
+    let child_qc = validator
+        .certs()
+        .verify_qc(qc)
+        .map_err(CommittedError::Qc)?;
+    let mut blocks = validator
+        .validate_anchored(response.blocks.clone(), &child_qc)
+        .map_err(CommittedError::Anchor)?;
+    let child = blocks.pop().ok_or(CommittedError::Empty)?;
+    let VerifiedParent::Quorum(tip_qc) = child.justify().clone() else {
+        return Err(CommittedError::NotProven);
+    };
+    if blocks.is_empty() {
+        return Err(CommittedError::NotProven);
+    }
+    let bridge = match validator.boundary() {
+        Some(boundary) => {
+            let at = blocks.partition_point(|b| b.height() <= boundary);
+            blocks.split_off(at)
+        }
+        None => Vec::new(),
+    };
+    let Some(finalized) = blocks.last() else {
+        return Err(CommittedError::NothingNew);
+    };
+    let proof = CommitProof {
+        tip_qc,
+        child,
+        child_qc,
+        bridge,
+    };
+    // C1: the child's justify certifies its parent in the view before.
+    if !proof.proves(&finalized.id()) {
+        return Err(CommittedError::NotProven);
+    }
+    Ok(Committed { blocks, proof })
 }

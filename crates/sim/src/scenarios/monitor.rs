@@ -189,7 +189,7 @@ impl Monitor {
                     }
                 }
             }
-            for (validator, view) in forged_signers(node.parts().net, block, &self.votes) {
+            for (validator, view) in forged_signers(node, block, &self.votes) {
                 found.push(Violation::ForgedAttribution {
                     node: i,
                     validator,

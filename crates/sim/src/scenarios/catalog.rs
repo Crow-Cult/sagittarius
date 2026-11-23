@@ -58,6 +58,7 @@ fn with(mut f: Fixture, entries: &[(&str, &str)]) -> Fixture {
 #[allow(clippy::too_many_lines)]
 pub fn catalog() -> Vec<Fixture> {
     let four = [1, 1, 1, 1];
+    let five = [1, 1, 1, 1, 1];
     let seven = [1, 1, 1, 1, 1, 1, 1];
     let unequal = [1, 2, 3, 4];
     let lagging = [1, 10, 10, 10];
@@ -253,6 +254,66 @@ pub fn catalog() -> Vec<Fixture> {
                 ("crash.3", "3@25150..25152"),
             ],
         ),
+        // E6.5: membership changes at the boundary. Keys outside the
+        // genesis set run D-172 followers until a set holds them; removed
+        // validators follow from then on (D-153).
+        with(
+            scenario("epoch-add", 31, &four, 1_100),
+            &[
+                ("version", "2"),
+                ("followers", "1"),
+                ("set_change.0", "1,1,1,1,1"),
+            ],
+        ),
+        // The removed validator is cut off from 27.5 s to 29 s, across the
+        // boundary (near 27.8 s): it misses the closing commit and hears
+        // nothing of epoch 1, until a member answers its epoch 0 messages
+        // (D-172).
+        with(
+            scenario("epoch-remove", 32, &five, 1_100),
+            &[
+                ("version", "2"),
+                ("set_change.0", "1,1,1,1,0"),
+                ("phase.0", "27500..29000 partition=0,1,2,3|4"),
+            ],
+        ),
+        // The holder of validator 3's key replays its old messages; the
+        // change moves its seat to a fresh key.
+        with(
+            scenario("epoch-replace-key", 33, &four, 1_100),
+            &[
+                ("version", "2"),
+                ("followers", "1"),
+                ("set_change.0", "1,1,1,0,1"),
+                ("byzantine.3", "replay=300"),
+            ],
+        ),
+        // Validator 3 is cut off from 25 s to 27.5 s, across the boundary
+        // (near 26.4 s with the split), and the joining node is down from
+        // 26 s to 27 s: epoch 0 closes with three of four, and epoch 1 has
+        // no quorum (three of five) until the joiner is back.
+        with(
+            scenario("epoch-partition", 34, &four, 1_100),
+            &[
+                ("version", "2"),
+                ("followers", "1"),
+                ("set_change.0", "1,1,1,1,1"),
+                ("phase.0", "25000..27500 partition=0,1,2,4|3"),
+                ("crash.0", "4@26000..27000"),
+            ],
+        ),
+        // The outgoing validator is twinned and shows its proposals to
+        // different nodes in the last views of its epoch.
+        with(
+            scenario("epoch-byzantine-outgoing", 35, &five, 1_100),
+            &[
+                ("version", "2"),
+                ("set_change.0", "1,1,1,1,0"),
+                ("twins", "4"),
+                ("byzantine.4", "split=0 withhold=votes,newviews,timeouts"),
+                ("byzantine.5", "split=1 withhold=votes,newviews,timeouts"),
+            ],
+        ),
         with(
             scenario("beyond-the-bound", 18, &four, 30),
             &[
@@ -336,6 +397,21 @@ pub fn about(name: &str) -> &'static str {
         }
         "epoch-crashes" => {
             "Four nodes crash around the epoch boundary and resume from their journals in the epoch their store is in; a failed view after height 1,000 makes the closing commit bridge a suffix block."
+        }
+        "epoch-add" => {
+            "A fifth key follows epoch 0 by committed ranges; a set change adds it and it proposes and votes in epoch 1."
+        }
+        "epoch-remove" => {
+            "Five validators; a set change removes the fifth, which is cut off across the boundary, is woken by an epoch 0 answer, and follows epoch 1 without signing."
+        }
+        "epoch-replace-key" => {
+            "Validator 3's key is compromised and replays old messages; a set change moves its seat to a fresh key."
+        }
+        "epoch-partition" => {
+            "A key joins while validator 3 is cut off across the boundary and the joining node crashes there: epoch 1 waits for it, and 3 catches up into epoch 1."
+        }
+        "epoch-byzantine-outgoing" => {
+            "The validator a set change removes is twinned and equivocates until the boundary; epoch 1 runs without it."
         }
         "beyond-the-bound" => {
             "Experiment: two Byzantine validators of four (3B >= W). Expected to fork."

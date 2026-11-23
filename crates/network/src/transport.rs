@@ -1,8 +1,11 @@
-//! Validator-to-validator transport (D-77).
+//! Node-to-node transport (D-77, D-170).
 //!
-//! One session per validator pair: the lower validator ID dials, the higher
-//! accepts (a newer accepted session replaces the old one, as after the
-//! dialer restarts). Each peer has:
+//! One session per pair of nodes. A node dials every peer it has an address
+//! for and accepts any node that proves the chain with its key (D-170): the
+//! node, not the transport, decides whose consensus messages count. When
+//! both of a pair dial, both keep the session dialed by the lower ID; among
+//! sessions dialed by the same side, the newer replaces the older (the
+//! dialer restarted). Each peer has:
 //!
 //! - an outbound queue of encoded frames, bounded, that outlives sessions:
 //!   a send into a full queue is dropped and counted (D-58), and frames
@@ -10,18 +13,23 @@
 //! - an inbound lane of permits: each delivered [`Inbound`] holds one until
 //!   the node drops it, and a peer whose lane is exhausted is not read from,
 //!   so TCP pushes back on that peer alone;
-//! - a dialer with capped exponential backoff and jitter.
+//! - a dialer with capped exponential backoff and jitter, when this node
+//!   has its address.
+//!
+//! Peers are created as they connect, up to [`Config::max_peers`].
+//! Broadcasts go to the audience the node sets (its epoch's validators),
+//! or to every peer before it sets one.
 //!
 //! A frame being written when a session dies is lost, like a message lost
 //! before GST in the simulator; the protocol recovers (timeouts, D-69,
 //! range sync). There are no acknowledgments.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use sagittarius_types::{ConsensusMsg, ValidatorId};
@@ -37,8 +45,11 @@ use crate::frame;
 pub struct Config {
     pub me: ValidatorId,
     pub listen: SocketAddr,
-    /// Where to dial each validator with a higher ID than `me`.
+    /// Where to dial each known peer (D-170): any node, any ID.
     pub peers: BTreeMap<ValidatorId, SocketAddr>,
+    /// Peers held at once, dialed or accepted; sessions from new nodes
+    /// beyond it are refused.
+    pub max_peers: usize,
     /// Encoded frames queued per peer.
     pub queue: usize,
     /// Inbound messages per peer the node may hold before that peer is
@@ -56,6 +67,7 @@ impl Config {
             me,
             listen,
             peers: BTreeMap::new(),
+            max_peers: 256,
             queue: 1024,
             lane: 256,
             backoff_min: Duration::from_millis(50),
@@ -65,8 +77,8 @@ impl Config {
     }
 }
 
-/// A message from an authenticated validator. Holding it holds one permit
-/// of that validator's inbound lane.
+/// A message from an authenticated node. Holding it holds one permit of
+/// that node's inbound lane.
 #[derive(Debug)]
 pub struct Inbound {
     pub from: ValidatorId,
@@ -136,99 +148,143 @@ pub enum SendError {
 
 struct Peer {
     queue: mpsc::Sender<Arc<[u8]>>,
+    accept: mpsc::Sender<Session>,
     stats: Arc<PeerStats>,
+    /// This node has the peer's address and dials it.
+    dials: bool,
+}
+
+/// What the peer tasks, the accept loop and the node share.
+struct Shared {
+    local: Local,
+    config: Config,
+    peers: Mutex<BTreeMap<ValidatorId, Peer>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    inbound: mpsc::Sender<Inbound>,
+    stop: watch::Receiver<bool>,
+    /// Inbound sessions refused: failed handshakes, or new nodes beyond
+    /// `max_peers`.
+    refused: AtomicU64,
+    /// Whom broadcasts reach; every peer while `None`. Its members are
+    /// admitted even when the table is full.
+    audience: RwLock<Option<BTreeSet<ValidatorId>>>,
+}
+
+impl Shared {
+    fn peers(&self) -> std::sync::MutexGuard<'_, BTreeMap<ValidatorId, Peer>> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The peer `id`, started (dialing `dial` if given) when new. `None`
+    /// for this node itself, or when the table is full.
+    fn peer(
+        self: &Arc<Self>,
+        id: ValidatorId,
+        dial: Option<SocketAddr>,
+    ) -> Option<mpsc::Sender<Session>> {
+        if id == self.config.me {
+            return None;
+        }
+        let mut peers = self.peers();
+        if let Some(peer) = peers.get(&id) {
+            return Some(peer.accept.clone());
+        }
+        if peers.len() >= self.config.max_peers.max(1) {
+            // Make room by dropping a disconnected peer that only dialed in
+            // and is not in the audience; dropping its queue and accept
+            // senders ends its task.
+            let audience = self.audience.read().unwrap_or_else(PoisonError::into_inner);
+            let protected = |id: &ValidatorId| audience.as_ref().is_some_and(|a| a.contains(id));
+            let idle = peers
+                .iter()
+                .find(|(pid, p)| {
+                    !p.dials && !p.stats.connected.load(Ordering::Relaxed) && !protected(pid)
+                })
+                .map(|(pid, _)| *pid);
+            match idle {
+                Some(old) => {
+                    peers.remove(&old);
+                }
+                None if protected(&id) => {}
+                None => return None,
+            }
+        }
+        let (queue_tx, queue_rx) = mpsc::channel(self.config.queue.max(1));
+        let (accept_tx, accept_rx) = mpsc::channel(1);
+        let stats = Arc::new(PeerStats::default());
+        let task = PeerTask {
+            id,
+            dial,
+            shared: Arc::clone(self),
+            queue: queue_rx,
+            accept: accept_rx,
+            lane: Arc::new(Semaphore::new(self.config.lane.max(1))),
+            stats: Arc::clone(&stats),
+            stop: self.stop.clone(),
+        };
+        self.tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tokio::spawn(task.run()));
+        peers.insert(
+            id,
+            Peer {
+                queue: queue_tx,
+                accept: accept_tx.clone(),
+                stats,
+                dials: dial.is_some(),
+            },
+        );
+        Some(accept_tx)
+    }
 }
 
 pub struct Transport {
     local_addr: SocketAddr,
-    peers: BTreeMap<ValidatorId, Peer>,
+    shared: Arc<Shared>,
     limits: frame::FrameLimits,
     shutdown: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
-    /// Inbound sessions refused (unknown, or not allowed to dial us).
-    refused: Arc<AtomicU64>,
+    listener: Option<JoinHandle<()>>,
 }
 
 impl Transport {
-    /// Binds `config.listen` and starts a task per peer.
+    /// Binds `config.listen` and starts a task per peer with an address.
     ///
     /// # Errors
     ///
-    /// If the listener cannot bind, or `config.me` is not a validator.
+    /// If the listener cannot bind.
     pub async fn start(
         local: Local,
         config: Config,
     ) -> std::io::Result<(Self, mpsc::Receiver<Inbound>)> {
-        let others: Vec<ValidatorId> = local
-            .set
-            .validators()
-            .iter()
-            .map(sagittarius_types::Validator::id)
-            .filter(|id| *id != config.me)
-            .collect();
-        if others.len() == local.set.len() {
-            return Err(std::io::Error::other("this node is not a validator"));
-        }
         let listener = TcpListener::bind(config.listen).await?;
         let local_addr = listener.local_addr()?;
         let limits = local.limits;
-        let local = Arc::new(local);
-        let config = Arc::new(config);
         let (shutdown, stop) = watch::channel(false);
-        let (inbound_tx, inbound_rx) = mpsc::channel(config.lane.max(1) * others.len().max(1));
-        let mut peers = BTreeMap::new();
-        let mut accepts = BTreeMap::new();
-        let mut tasks = Vec::new();
-        for id in others {
-            let (queue_tx, queue_rx) = mpsc::channel(config.queue.max(1));
-            let (accept_tx, accept_rx) = mpsc::channel(1);
-            let stats = Arc::new(PeerStats::default());
-            let dial = config.me < id;
-            if !dial {
-                accepts.insert(id, accept_tx);
-            }
-            let task = PeerTask {
-                id,
-                dial: if dial {
-                    config.peers.get(&id).copied()
-                } else {
-                    None
-                },
-                local: Arc::clone(&local),
-                config: Arc::clone(&config),
-                queue: queue_rx,
-                accept: accept_rx,
-                inbound: inbound_tx.clone(),
-                lane: Arc::new(Semaphore::new(config.lane.max(1))),
-                stats: Arc::clone(&stats),
-                stop: stop.clone(),
-            };
-            tasks.push(tokio::spawn(task.run()));
-            peers.insert(
-                id,
-                Peer {
-                    queue: queue_tx,
-                    stats,
-                },
-            );
+        let (inbound_tx, inbound_rx) = mpsc::channel(config.lane.max(1) * 8);
+        let dial: Vec<(ValidatorId, SocketAddr)> =
+            config.peers.iter().map(|(id, addr)| (*id, *addr)).collect();
+        let shared = Arc::new(Shared {
+            local,
+            config,
+            peers: Mutex::new(BTreeMap::new()),
+            tasks: Mutex::new(Vec::new()),
+            inbound: inbound_tx,
+            stop: stop.clone(),
+            refused: AtomicU64::new(0),
+            audience: RwLock::new(None),
+        });
+        for (id, addr) in dial {
+            let _ = shared.peer(id, Some(addr));
         }
-        let refused = Arc::new(AtomicU64::new(0));
-        tasks.push(tokio::spawn(accept_loop(
-            listener,
-            Arc::clone(&local),
-            Arc::clone(&config),
-            accepts,
-            Arc::clone(&refused),
-            stop,
-        )));
+        let listener = tokio::spawn(accept_loop(listener, Arc::clone(&shared), stop));
         Ok((
             Self {
                 local_addr,
-                peers,
+                shared,
                 limits,
                 shutdown,
-                tasks,
-                refused,
+                listener: Some(listener),
             },
             inbound_rx,
         ))
@@ -263,39 +319,87 @@ impl Transport {
     ///
     /// See [`SendError`].
     pub fn send(&self, to: &ValidatorId, msg: &ConsensusMsg) -> Result<(), SendError> {
-        let peer = self.peers.get(to).ok_or(SendError::UnknownPeer)?;
-        Self::enqueue(peer, self.encode(msg)?)
+        let frame = self.encode(msg)?;
+        let peers = self.shared.peers();
+        let peer = peers.get(to).ok_or(SendError::UnknownPeer)?;
+        Self::enqueue(peer, frame)
     }
 
-    /// Queues `msg` for every other validator; returns how many queues
-    /// were full.
+    /// Sets whom broadcasts reach (D-170): this node's epoch's validators.
+    pub fn set_audience(&self, ids: impl IntoIterator<Item = ValidatorId>) {
+        let ids = ids.into_iter().filter(|id| *id != self.shared.config.me);
+        *self
+            .shared
+            .audience
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(ids.collect());
+    }
+
+    /// Queues `msg` for every peer in the audience; returns how many queues
+    /// were full or missing.
     ///
     /// # Errors
     ///
     /// If the message exceeds its frame cap.
     pub fn broadcast(&self, msg: &ConsensusMsg) -> Result<usize, SendError> {
         let frame = self.encode(msg)?;
-        Ok(self
-            .peers
-            .values()
-            .filter(|p| Self::enqueue(p, Arc::clone(&frame)).is_err())
-            .count())
+        let peers = self.shared.peers();
+        let audience = self
+            .shared
+            .audience
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(match audience.as_ref() {
+            None => peers
+                .values()
+                .filter(|p| Self::enqueue(p, Arc::clone(&frame)).is_err())
+                .count(),
+            Some(ids) => ids
+                .iter()
+                .filter(|id| {
+                    peers
+                        .get(id)
+                        .is_none_or(|p| Self::enqueue(p, Arc::clone(&frame)).is_err())
+                })
+                .count(),
+        })
     }
 
     pub fn stats(&self, peer: &ValidatorId) -> Option<PeerSnapshot> {
-        self.peers.get(peer).map(|p| p.stats.snapshot())
+        self.shared.peers().get(peer).map(|p| p.stats.snapshot())
     }
 
-    /// Inbound sessions refused: unknown keys, wrong chain, or a validator
-    /// that should have been dialed instead.
+    /// Peers with a live session, in ID order.
+    pub fn connected(&self) -> Vec<ValidatorId> {
+        self.shared
+            .peers()
+            .iter()
+            .filter(|(_, p)| p.stats.connected.load(Ordering::Relaxed))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Inbound sessions refused: failed handshakes (another chain, a key
+    /// that does not sign for its Noise key), or new nodes beyond
+    /// `max_peers`.
     pub fn refused(&self) -> u64 {
-        self.refused.load(Ordering::Relaxed)
+        self.shared.refused.load(Ordering::Relaxed)
     }
 
     /// Stops every task and closes every session.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
-        for task in std::mem::take(&mut self.tasks) {
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.await;
+        }
+        let tasks = std::mem::take(
+            &mut *self
+                .shared
+                .tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for task in tasks {
             let _ = task.await;
         }
     }
@@ -310,15 +414,7 @@ impl Drop for Transport {
     }
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    local: Arc<Local>,
-    config: Arc<Config>,
-    accepts: BTreeMap<ValidatorId, mpsc::Sender<Session>>,
-    refused: Arc<AtomicU64>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let accepts = Arc::new(accepts);
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
     loop {
         let stream = tokio::select! {
             _ = stop.changed() => return,
@@ -327,28 +423,24 @@ async fn accept_loop(
                 Err(_) => continue,
             },
         };
-        let (local, config, accepts, refused) = (
-            Arc::clone(&local),
-            Arc::clone(&config),
-            Arc::clone(&accepts),
-            Arc::clone(&refused),
-        );
+        let shared = Arc::clone(&shared);
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
-            let session =
-                tokio::time::timeout(config.handshake_timeout, channel::respond(stream, &local))
-                    .await;
+            let session = tokio::time::timeout(
+                shared.config.handshake_timeout,
+                channel::respond(stream, &shared.local),
+            )
+            .await;
             let Ok(Ok(session)) = session else {
-                refused.fetch_add(1, Ordering::Relaxed);
+                shared.refused.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            // Only the lower ID dials (D-77).
-            match accepts.get(&session.peer) {
-                Some(tx) if session.peer < config.me => {
+            match shared.peer(session.peer, None) {
+                Some(tx) => {
                     let _ = tx.send(session).await;
                 }
-                _ => {
-                    refused.fetch_add(1, Ordering::Relaxed);
+                None => {
+                    shared.refused.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
@@ -357,13 +449,11 @@ async fn accept_loop(
 
 struct PeerTask {
     id: ValidatorId,
-    /// The address to dial, when this node dials the peer.
+    /// The address to dial, when this node has one.
     dial: Option<SocketAddr>,
-    local: Arc<Local>,
-    config: Arc<Config>,
+    shared: Arc<Shared>,
     queue: mpsc::Receiver<Arc<[u8]>>,
     accept: mpsc::Receiver<Session>,
-    inbound: mpsc::Sender<Inbound>,
     lane: Arc<Semaphore>,
     stats: Arc<PeerStats>,
     stop: watch::Receiver<bool>,
@@ -377,46 +467,93 @@ fn backoff(min: Duration, max: Duration, attempt: u32) -> Duration {
     base.mul_f64(0.5 + 0.0005 * f64::from(u32::try_from(random).unwrap_or(0)))
 }
 
+/// Dials `addr` and expects node `id` there.
+async fn connect(
+    shared: Arc<Shared>,
+    id: ValidatorId,
+    addr: SocketAddr,
+) -> Result<Session, ChannelError> {
+    let work = async {
+        let stream = TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
+        channel::initiate(stream, &shared.local, id).await
+    };
+    tokio::time::timeout(shared.config.handshake_timeout, work)
+        .await
+        .unwrap_or_else(|_| Err(ChannelError::Io(std::io::ErrorKind::TimedOut.into())))
+}
+
+/// Whether, between `me` and `peer`, a session dialed by `newer` replaces the
+/// current one dialed by `current` (D-170): the lower ID's dial wins, and
+/// among one side's dials the newer.
+fn replaces(me: ValidatorId, peer: ValidatorId, current: Dialer, newer: Dialer) -> bool {
+    let lower = if me < peer { Dialer::Me } else { Dialer::Peer };
+    newer == current || newer == lower
+}
+
+/// Which side dialed a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dialer {
+    Me,
+    Peer,
+}
+
 impl PeerTask {
     fn stopped(&self) -> bool {
         *self.stop.borrow()
     }
 
-    async fn connect(&self, addr: SocketAddr) -> Result<Session, ChannelError> {
-        let work = async {
-            let stream = TcpStream::connect(addr).await?;
-            let _ = stream.set_nodelay(true);
-            channel::initiate(stream, &self.local, self.id).await
-        };
-        tokio::time::timeout(self.config.handshake_timeout, work)
-            .await
-            .unwrap_or_else(|_| Err(ChannelError::Io(std::io::ErrorKind::TimedOut.into())))
+    fn me(&self) -> ValidatorId {
+        self.shared.config.me
     }
 
-    /// The next session: dialed with backoff, or accepted. `None` on
-    /// shutdown.
-    async fn next_session(&mut self) -> Option<Session> {
+    fn replaces(&self, current: Dialer, newer: Dialer) -> bool {
+        replaces(self.me(), self.id, current, newer)
+    }
+
+    /// The next session: dialed with backoff when this node has the
+    /// address, or accepted, whichever comes first. `None` on shutdown.
+    async fn next_session(&mut self) -> Option<(Session, Dialer)> {
         let mut attempt = 0u32;
         loop {
             if self.stopped() {
                 return None;
             }
+            let mut stop = self.stop.clone();
             let Some(addr) = self.dial else {
-                let mut stop = self.stop.clone();
                 return tokio::select! {
                     _ = stop.changed() => None,
-                    s = self.accept.recv() => s,
+                    s = self.accept.recv() => s.map(|s| (s, Dialer::Peer)),
                 };
             };
-            if let Ok(session) = self.connect(addr).await {
-                return Some(session);
+            // The lower ID dials first; the higher waits a moment for that
+            // dial, and dials only when it does not come, as when the
+            // lower node has no address for this one (D-170).
+            if self.me() > self.id {
+                let config = &self.shared.config;
+                let grace = config.backoff_max.min(Duration::from_secs(1));
+                tokio::select! {
+                    _ = stop.changed() => return None,
+                    s = self.accept.recv() => return s.map(|s| (s, Dialer::Peer)),
+                    () = tokio::time::sleep(grace) => {}
+                }
+            }
+            let dialing = connect(Arc::clone(&self.shared), self.id, addr);
+            let dialed = tokio::select! {
+                _ = stop.changed() => return None,
+                s = self.accept.recv() => return s.map(|s| (s, Dialer::Peer)),
+                r = dialing => r,
+            };
+            if let Ok(session) = dialed {
+                return Some((session, Dialer::Me));
             }
             PeerStats::bump(&self.stats.failures);
-            let wait = backoff(self.config.backoff_min, self.config.backoff_max, attempt);
+            let config = &self.shared.config;
+            let wait = backoff(config.backoff_min, config.backoff_max, attempt);
             attempt = attempt.saturating_add(1);
-            let mut stop = self.stop.clone();
             tokio::select! {
                 _ = stop.changed() => return None,
+                s = self.accept.recv() => return s.map(|s| (s, Dialer::Peer)),
                 () = tokio::time::sleep(wait) => {}
             }
         }
@@ -424,7 +561,7 @@ impl PeerTask {
 
     async fn run(mut self) {
         let mut next = self.next_session().await;
-        while let Some(session) = next.take() {
+        while let Some((session, dialer)) = next.take() {
             PeerStats::bump(&self.stats.sessions);
             self.stats.connected.store(true, Ordering::Relaxed);
             let Session {
@@ -433,20 +570,23 @@ impl PeerTask {
             let mut reading = tokio::spawn(read_loop(
                 reader,
                 self.id,
-                self.inbound.clone(),
+                self.shared.inbound.clone(),
                 Arc::clone(&self.lane),
                 Arc::clone(&self.stats),
             ));
             let mut stop = self.stop.clone();
-            let accepting = self.dial.is_none();
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
                     _ = &mut reading => break,
-                    newer = self.accept.recv(), if accepting => {
-                        // The dialer reconnected: the old session is stale.
-                        next = newer;
-                        break;
+                    newer = self.accept.recv() => {
+                        let Some(newer) = newer else { break };
+                        // The peer dialed again: it restarted, or both
+                        // sides dialed at once.
+                        if self.replaces(dialer, Dialer::Peer) {
+                            next = Some((newer, Dialer::Peer));
+                            break;
+                        }
                     }
                     frame = self.queue.recv() => {
                         let Some(frame) = frame else { break };
@@ -496,5 +636,33 @@ async fn read_loop(
             return;
         }
         PeerStats::bump(&stats.received);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sagittarius_types::Digest;
+
+    /// D-170: both sides of a pair keep the session the lower ID dialed,
+    /// and a side's newer dial replaces its older one.
+    #[test]
+    fn the_lower_ids_dial_wins_and_newer_dials_replace() {
+        let (low, high) = (
+            ValidatorId::new(Digest::new([1; 32])),
+            ValidatorId::new(Digest::new([2; 32])),
+        );
+        // At the lower node: its own dial stays against the higher's.
+        assert!(!replaces(low, high, Dialer::Me, Dialer::Peer));
+        assert!(replaces(low, high, Dialer::Peer, Dialer::Me));
+        // At the higher node: the lower's dial replaces its own.
+        assert!(replaces(high, low, Dialer::Me, Dialer::Peer));
+        assert!(!replaces(high, low, Dialer::Peer, Dialer::Me));
+        // A newer session from the same side always replaces (a restart).
+        for (a, b) in [(low, high), (high, low)] {
+            for d in [Dialer::Me, Dialer::Peer] {
+                assert!(replaces(a, b, d, d));
+            }
+        }
     }
 }

@@ -26,5 +26,5 @@ mod votes;
 pub use certify::{Certified, StateCertifier};
 pub use reducer::{ConsensusState, Effect, Engine, FinalityRecord, Input, Transition, VOTE_WINDOW};
 pub use reputation::{Activity, ChainMeta, FixedLeader, ProposerRule, Reputation, WINDOW};
-pub use sync::serve_committed;
+pub use sync::{Committed, CommittedError, serve_committed, verify_committed};
 pub use tree::{BlockTree, FetchRequest, PathError, Rejection, TreeEvents, TreeLimits};

@@ -307,6 +307,7 @@ fn missing_ancestry_blocks_the_vote_until_fetched() {
         request_id: RequestId::new(fetch.0.get()),
         blocks: vec![chain[1].to_block(), chain[0].to_block()],
         tip_qc: None,
+        certificates: Vec::new(),
     };
     let effects = solo.deliver(ConsensusMsg::SyncResponse(response));
     assert_eq!(votes(&effects), vec![(Round::new(3), chain[2].id())]);
@@ -380,6 +381,7 @@ fn conflicting_certificates_halt_the_node_but_sync_is_still_answered() {
             request_id: RequestId::new(900),
             blocks: Vec::new(),
             tip_qc,
+            certificates: Vec::new(),
         })
     };
     let effects = solo.deliver(response(qc(1)));
@@ -449,6 +451,7 @@ fn a_halt_survives_a_restart_and_a_halted_leader_never_proposes() {
                 request_id: RequestId::new(900),
                 blocks: Vec::new(),
                 tip_qc: Some(net.full_qc(Round::new(50), BlockId::new(Digest::new([byte; 32])))),
+                certificates: Vec::new(),
             }));
         }
         assert!(solo.state.halt().is_some());
@@ -740,6 +743,7 @@ fn a_certified_child_in_a_nonconsecutive_view_does_not_commit_its_parent() {
         request_id: RequestId::new(901),
         blocks: Vec::new(),
         tip_qc: Some(net.full_qc(c.round(), c.id())),
+        certificates: Vec::new(),
     })));
     let finalized: Vec<BlockId> = effects
         .iter()

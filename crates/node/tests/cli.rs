@@ -116,9 +116,9 @@ fn an_exchange_genesis_and_order_transactions() {
         &client_key,
     ]);
     let g = json(&node(&args));
-    assert_eq!(g["protocol_version"], 1);
-    assert_eq!(g["epoch_length"], Value::Null);
-    version_2_is_opt_in(&args, &d, &g);
+    assert_eq!(g["protocol_version"], 2);
+    assert_eq!(g["epoch_length"], 10_000);
+    version_2_is_the_default(&args, &d, &g);
     assert_eq!(g["application"], "exchange");
     let loaded = sagittarius_node::config::load_genesis(&genesis).unwrap();
     let sagittarius_config::Application::Exchange(exchange) = loaded.application() else {
@@ -188,27 +188,38 @@ fn an_exchange_genesis_and_order_transactions() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Version 2 is opt-in (D-158), with its epoch length (D-150): `args` made
-/// the version 1 exchange genesis `g`.
-fn version_2_is_opt_in(args: &[&str], d: &Path, g: &Value) {
-    let v2_out = d.join("genesis-v2.hex");
-    let mut v2 = args.to_vec();
-    v2[2] = s(&v2_out);
-    v2.extend(["--protocol-version", "2", "--epoch-length", "2000"]);
-    let g2 = json(&node(&v2));
-    assert_eq!(g2["protocol_version"], 2);
-    assert_eq!(g2["epoch_length"], 2000);
-    assert_ne!(g2["chain_id"], g["chain_id"]);
-    let loaded = sagittarius_node::config::load_genesis(&v2_out).unwrap();
+/// D-174: version 2 with 10,000 blocks per epoch unless asked otherwise
+/// (`args` made the default exchange genesis `g`); versions 0 and 1 still
+/// on request, and without an epoch length.
+fn version_2_is_the_default(args: &[&str], d: &Path, g: &Value) {
+    let out = d.join("genesis-other.hex");
+    let with = |extra: &[&'static str]| {
+        let mut v = args.to_vec();
+        v[2] = s(&out);
+        v.extend(extra);
+        v
+    };
+    let short = json(&node(&with(&["--epoch-length", "2000"])));
+    assert_eq!(short["protocol_version"], 2);
+    assert_eq!(short["epoch_length"], 2000);
+    assert_ne!(short["chain_id"], g["chain_id"]);
+    let loaded = sagittarius_node::config::load_genesis(&out).unwrap();
     assert_eq!(loaded.epoch_length(), Some(2_000));
-    let mut early = args.to_vec();
-    early[2] = s(&v2_out);
-    early.extend(["--epoch-length", "2000"]);
-    assert_eq!(node(&early).status.code(), Some(2));
-    let mut uneven = args.to_vec();
-    uneven[2] = s(&v2_out);
-    uneven.extend(["--protocol-version", "2", "--epoch-length", "1500"]);
-    assert!(!node(&uneven).status.success());
+    let v1 = json(&node(&with(&["--protocol-version", "1"])));
+    assert_eq!(v1["protocol_version"], 1);
+    assert_eq!(v1["epoch_length"], Value::Null);
+    assert_eq!(
+        node(&with(&[
+            "--protocol-version",
+            "1",
+            "--epoch-length",
+            "2000"
+        ]))
+        .status
+        .code(),
+        Some(2)
+    );
+    assert!(!node(&with(&["--epoch-length", "1500"])).status.success());
 }
 
 #[test]

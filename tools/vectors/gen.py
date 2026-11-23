@@ -453,6 +453,8 @@ def build_v2():
     emit("set_change_digest", h("set-change-signature", change_statement))
     emit("set_change", set_change)
     emit("set_change_entry", change_entry)
+    # E6.5 (D-173): the same change gossiped between nodes, tag 0x0B.
+    emit("msg_set_change", u8(11) + set_change)
 
     payload = sequence([byte_string(tx_entry), byte_string(change_entry)])
     payload_hash = h("payload", payload)
@@ -514,6 +516,26 @@ def build_v2():
         vote = u64(0) + claim + validators[0]["id"] + signature
         emit(f"state_statement_{height}", statement)
         emit(f"msg_state_vote_{height}", u8(8) + vote)
+
+    # E6.4 (D-171): the boundary certificate at 1,000 by every validator,
+    # the epoch link it forms with the next set, and a version 2 snapshot
+    # request naming the asker's epoch.
+    boundary_claim = u64(1000) + block1_id + u8(1) + state_root + next_set_hash
+    boundary_statement = context + u64(0) + boundary_claim
+    boundary_signatures = [
+        sign(v["sk"], "state-signature", boundary_statement) for v in validators
+    ]
+    every = u128(sum(1 << i for i in range(len(validators))))
+    boundary_cert = u64(0) + boundary_claim + every + b"\x00" + b"".join(boundary_signatures)
+    emit("boundary_certificate_1000", boundary_cert)
+    emit("epoch_link_0", boundary_cert + sequence(entries))
+    emit("msg_snapshot_request_v2", u8(9) + u64(4) + u64(1000) + u64(0))
+    # E6.5 (D-177): a committed range carrying a state certificate after
+    # its tip QC (here none); absent when there are none.
+    emit(
+        "msg_sync_response_certified",
+        u8(6) + u64(5) + sequence([block1]) + option(None) + sequence([boundary_cert]),
+    )
 
     # E6.3 (D-161 to D-164): block 1 executed by the toy executor. The
     # transaction's nonce 1 is ahead of 0 (gapped, no effect); the set change

@@ -596,11 +596,13 @@ impl<H: Hasher, V: Verifier, L: LeaderSchedule> Engine<H, V, L> {
         let certs = self.validator.certs();
         match msg {
             // D-87: transaction gossip is the runtime's mempool's business;
-            // state votes and checkpoint sync are the runtime's (D-127, D-130).
+            // state votes, checkpoint sync and set-change gossip are the
+            // runtime's (D-127, D-130, D-173).
             ConsensusMsg::Transactions(_)
             | ConsensusMsg::StateVote(_)
             | ConsensusMsg::SnapshotRequest(_)
-            | ConsensusMsg::SnapshotResponse(_) => {}
+            | ConsensusMsg::SnapshotResponse(_)
+            | ConsensusMsg::SetChange(_) => {}
             // D-151 B3: a later epoch's message is not for this reducer, but
             // it shows that this epoch closed: fetch up to the closing block.
             _ if msg.epoch().is_some_and(|epoch| epoch > certs.set().epoch()) => {
@@ -922,6 +924,7 @@ impl<H: Hasher, V: Verifier, L: LeaderSchedule> Engine<H, V, L> {
                 request_id: request.request_id,
                 blocks: blocks.into_iter().map(ValidatedBlock::to_block).collect(),
                 tip_qc,
+                certificates: Vec::new(),
             }),
         });
     }
@@ -1120,7 +1123,7 @@ impl<H: Hasher, V: Verifier, L: LeaderSchedule> Engine<H, V, L> {
         st.finality_tip = tip_ref;
         st.finality.insert(commit, (last, blocks.clone()));
         if boundary == Some(tip_ref.height) {
-            self.close(st, tip_ref, out);
+            self.close(st, tip_ref, &child_qc, out);
         }
         out.push(Effect::PersistFinality {
             commit,
@@ -1135,9 +1138,24 @@ impl<H: Hasher, V: Verifier, L: LeaderSchedule> Engine<H, V, L> {
     }
 
     /// D-151 B2: the closing block is final; stop acting in this epoch.
-    /// Validators that missed the closing commit catch up by range sync once
-    /// they see the next epoch's messages (D-169).
-    fn close(&self, st: &mut ConsensusState, closing: ParentRef, out: &mut Vec<Effect>) {
+    /// D-178: first send the QC that committed it, once, in a `NewView` to
+    /// this epoch's validators: the one who formed it would otherwise be
+    /// the only one to know, and the rest would wait for a timeout. Those
+    /// that miss it still catch up by range sync once they see the next
+    /// epoch's messages (D-169).
+    fn close(
+        &self,
+        st: &mut ConsensusState,
+        closing: ParentRef,
+        child_qc: &VerifiedQc,
+        out: &mut Vec<Effect>,
+    ) {
+        if let Some(next) = child_qc.view().checked_next() {
+            out.push(Effect::Broadcast(ConsensusMsg::NewView(NewView {
+                view: next,
+                high_qc: ParentCertificate::Quorum(child_qc.qc().clone()),
+            })));
+        }
         st.closed = Some(closing);
         st.proposing = None;
         let actions = st.pacemaker.halt();

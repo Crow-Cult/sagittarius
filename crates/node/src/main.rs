@@ -10,6 +10,10 @@
 //! sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
 //!                  | (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:H:TX:ACTION
 //!                     | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
+//! sagittarius-node set-change propose --genesis FILE --api ADDR --validator PUBKEY[:POWER]... --out FILE
+//! sagittarius-node set-change sign --genesis FILE --change FILE --key FILE [--out FILE]
+//! sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE...
+//!                  --api ADDR[,ADDR...]
 //! sagittarius-node run --config FILE
 //! sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS
 //!                  [--accounts N] [--seed N] [--batch-ms N]
@@ -37,10 +41,13 @@ const USAGE: &str = "usage:
   sagittarius-node keygen --out DIR
   sagittarius-node genesis --out FILE --validator PUBKEY[:POWER]... [--delta-ms N] [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
                    [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]... [--fund-amount N] [--faucet PUBKEY]
-                   [--protocol-version 0|1|2] [--epoch-length N (version 2; a multiple of 1000)]
+                   [--protocol-version 0|1|2 (default 2)] [--epoch-length N (version 2; a multiple of 1000; default 10000)]
   sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
                    or, on an exchange: (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:HEIGHT:TX:ACTION
                    | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
+  sagittarius-node set-change propose --genesis FILE --api ADDR --validator PUBKEY[:POWER]... --out FILE
+  sagittarius-node set-change sign --genesis FILE --change FILE --key FILE [--out FILE]
+  sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE... --api ADDR[,ADDR...]
   sagittarius-node run --config FILE
   sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS [--accounts N] [--seed N] [--batch-ms N]
   sagittarius-node version";
@@ -190,7 +197,7 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         "exchange" => builder = builder.exchange(exchange_genesis(&f)?),
         other => return Err(usage(format!("unknown --app {other:?}"))),
     }
-    // D-154, D-158: version 2 (block timestamps, epochs) is opt-in.
+    // D-154, D-174: version 2 (block timestamps, epochs) unless asked.
     if let Some(version) = optional(&f, "protocol-version")? {
         builder = builder.protocol_version(version);
     }
@@ -718,6 +725,125 @@ async fn run_node(config: NodeConfig) -> Result<(), Failure> {
     Ok(())
 }
 
+/// D-173: `propose`, `sign` and `submit` a set change.
+fn set_change(args: &[String]) -> Result<(), Failure> {
+    use sagittarius_node::set_change::{Proposal, current, propose};
+    let (Some(step), rest) = (args.first(), args.get(1..).unwrap_or_default()) else {
+        return Err(usage("set-change needs propose, sign or submit"));
+    };
+    let f = flags(rest)?;
+    let genesis =
+        |f: &[(String, String)]| load_genesis(Path::new(one(f, "genesis")?)).map_err(run_err);
+    let read_json = |path: &str| -> Result<serde_json::Value, Failure> {
+        let text = std::fs::read_to_string(path).map_err(|e| run_err(format!("{path}: {e}")))?;
+        serde_json::from_str(&text).map_err(|e| run_err(format!("{path}: {e}")))
+    };
+    let write = |path: Option<&str>, value: &serde_json::Value| -> Result<(), Failure> {
+        let text = serde_json::to_string_pretty(value).map_err(run_err)?;
+        if let Some(path) = path {
+            std::fs::write(path, text + "\n").map_err(run_err)
+        } else {
+            println!("{text}");
+            Ok(())
+        }
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(run_err)
+    };
+    match step.as_str() {
+        "propose" => {
+            only(&f, &["genesis", "api", "validator", "out"])?;
+            let genesis = genesis(&f)?;
+            let api: std::net::SocketAddr =
+                one(&f, "api")?.parse().map_err(|_| usage("bad --api"))?;
+            let next = f
+                .iter()
+                .filter(|(n, _)| n == "validator")
+                .map(|(_, v)| {
+                    let (key, power) = v.split_once(':').unwrap_or((v, "1"));
+                    Ok((public_key(key)?, number::<u64>(power, "power")?))
+                })
+                .collect::<Result<Vec<_>, Failure>>()?;
+            if next.is_empty() {
+                return Err(usage("at least one --validator"));
+            }
+            let (epoch, keys) = runtime()?.block_on(current(api)).map_err(run_err)?;
+            let proposal = propose(epoch, keys, &next);
+            write(Some(one(&f, "out")?), &proposal.to_json(&genesis))?;
+            write(None, &proposal.to_json(&genesis))
+        }
+        "sign" => {
+            only(&f, &["genesis", "change", "key", "out"])?;
+            let genesis = genesis(&f)?;
+            let proposal =
+                Proposal::from_json(&read_json(one(&f, "change")?)?, &genesis).map_err(run_err)?;
+            let signer = keys::consensus(Path::new(one(&f, "key")?)).map_err(run_err)?;
+            let signature = proposal.sign(&genesis, &signer).map_err(run_err)?;
+            let out = f.iter().find(|(n, _)| n == "out").map(|(_, v)| v.as_str());
+            write(out, &signature)
+        }
+        "submit" => {
+            only(&f, &["genesis", "change", "signature", "api"])?;
+            let genesis = genesis(&f)?;
+            let proposal =
+                Proposal::from_json(&read_json(one(&f, "change")?)?, &genesis).map_err(run_err)?;
+            let signatures = f
+                .iter()
+                .filter(|(n, _)| n == "signature")
+                .map(|(_, path)| read_json(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            let entry = proposal.assemble(&genesis, &signatures).map_err(run_err)?;
+            let apis: Vec<std::net::SocketAddr> = one(&f, "api")?
+                .split(',')
+                .map(|a| a.parse().map_err(|_| usage(format!("bad --api {a:?}"))))
+                .collect::<Result<_, _>>()?;
+            let (results, accepted) = runtime()?.block_on(post_set_change(&apis, &entry));
+            write(
+                None,
+                &serde_json::json!({ "entry": hex(&entry), "results": results }),
+            )?;
+            if accepted {
+                Ok(())
+            } else {
+                Err(run_err("no node accepted the set change"))
+            }
+        }
+        other => Err(usage(format!("unknown set-change step {other:?}"))),
+    }
+}
+
+/// D-173: posts a set-change entry to each node; the answers, and whether
+/// any node accepted it.
+async fn post_set_change(
+    apis: &[std::net::SocketAddr],
+    entry: &[u8],
+) -> (Vec<serde_json::Value>, bool) {
+    let body = serde_json::json!({ "entry": hex(entry) });
+    let mut results = Vec::new();
+    let mut accepted = false;
+    for &api in apis {
+        let answer = sagittarius_node::client::request(
+            api,
+            "POST",
+            "/set-change",
+            Some(&body),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        results.push(match answer {
+            Ok((code, value)) => {
+                accepted |= code == 200;
+                serde_json::json!({ "api": api.to_string(), "code": code, "answer": value })
+            }
+            Err(e) => serde_json::json!({ "api": api.to_string(), "error": e.to_string() }),
+        });
+    }
+    (results, accepted)
+}
+
 fn run(args: &[String]) -> Result<(), Failure> {
     let f = flags(args)?;
     only(&f, &["config"])?;
@@ -737,6 +863,7 @@ fn main() -> ExitCode {
         Some("genesis") => genesis(&args[1..]),
         Some("tx") => tx(&args[1..]),
         Some("load") => load(&args[1..]),
+        Some("set-change") => set_change(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("version") => {
             println!("sagittarius-node {}", env!("CARGO_PKG_VERSION"));

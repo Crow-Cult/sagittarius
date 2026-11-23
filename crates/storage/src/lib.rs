@@ -28,4 +28,4 @@ pub use crashpoint::hits as crash_point_hits;
 pub use dir::{DataDir, DirError};
 pub use disk::{Disk, OsDisk};
 pub use journal::{Journal, JournalError};
-pub use store::{BlockDb, DbError};
+pub use store::{BlockDb, DbError, EpochLinkRecord, StoredLink};

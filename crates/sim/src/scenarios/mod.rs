@@ -61,6 +61,11 @@ pub struct Outcome {
     /// The voting powers, in set order, of each epoch the node with the
     /// shortest ledger has run (D-165).
     pub epoch_powers: Vec<Vec<u64>>,
+    /// The members of each epoch's set, in set order: genesis keys by
+    /// index, then the followers' (D-153).
+    pub epoch_members: Vec<Vec<usize>>,
+    /// The members that proposed a block of each epoch, ascending.
+    pub epoch_proposers: Vec<Vec<usize>>,
     /// Finality batches, over honest nodes, whose commit proof bridged
     /// suffix blocks above an epoch boundary (D-168).
     pub bridged: u64,
@@ -149,10 +154,14 @@ where
 ///   otherwise; version 2 stamps blocks and tags payload entries;
 /// - `skew.N = ms`: node `N`'s clock offset from virtual time, signed
 ///   (D-156);
+/// - `followers = n`: `n` more keys outside the genesis set, one node each
+///   (node indices after the validators'), which follow by committed ranges
+///   until a set holds them (D-153, D-172);
 /// - `set_change.E = p,...` (version 2): while epoch `E` has no pending set,
 ///   every proposer puts a set change to the next epoch at the front of its
-///   batches, with the same keys at powers `p` (in set order, by ID) and
-///   signed by every validator of epoch `E` (D-149, D-161).
+///   batches: member `i` (genesis keys in set order, then the followers'
+///   keys) at power `p[i]`, left out at 0, signed by every genesis
+///   validator (D-149, D-161).
 ///
 /// Scenarios:
 /// - `healthy`: fixed `delay_ms`.
@@ -189,16 +198,23 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
         ),
         (Some(other), _) => return Err(invalid("app", other)),
     };
+    // D-153: keys outside the genesis set, one node each, as followers.
+    let extra: usize = match fixture.get("followers") {
+        None => 0,
+        Some(_) => fixture.parse("followers")?,
+    };
+    let setup = setup.with_extra(extra);
+    let members = powers.len() + extra;
     let setup = match fixture.get("version") {
         None => setup,
         Some(raw) => match raw.parse::<u16>() {
             Ok(version) if version <= sagittarius_config::MAX_PROTOCOL_VERSION => {
-                setup.at_version(&powers, version)
+                setup.at_version(&powers, version).with_extra(extra)
             }
             _ => return Err(invalid("version", raw)),
         },
     };
-    let (roles, programs) = roles_from_fixture(fixture, powers.len())?;
+    let (roles, programs) = roles_from_fixture(fixture, members)?;
     let run = Run {
         scenario,
         seed,
@@ -212,10 +228,10 @@ pub fn run_fixture(fixture: &Fixture) -> Result<Outcome, FixtureError> {
             None => None,
         },
         liveness: fixture.get("liveness") != Some("off"),
-        slow: node_values(fixture, "slow.", powers.len())?,
-        skew: node_values(fixture, "skew.", powers.len())?,
+        slow: node_values(fixture, "slow.", members)?,
+        skew: node_values(fixture, "skew.", members)?,
         min_led: node_values(fixture, "min_led.", powers.len())?,
-        set_changes: set_changes_from_fixture(fixture, powers.len())?,
+        set_changes: set_changes_from_fixture(fixture, members)?,
     };
     let parts = setup.parts_with(roles);
     match run.scenario.as_str() {
@@ -314,43 +330,18 @@ fn set_changes_from_fixture(
         .collect()
 }
 
-/// The payload entry of a set change to epoch `epoch + 1`: the validators of
-/// `net` at `powers`, signed by all of them over epoch `epoch`'s statement.
+/// The payload entry of a set change to epoch `epoch + 1`: member `i` of
+/// `net` (genesis keys in set order, then the extra ones) at `powers[i]`,
+/// left out at 0; signed by every genesis validator over epoch `epoch`'s
+/// statement, so valid while the set is still the genesis one.
 fn set_change_entry(net: &sagittarius_testkit::TestNetwork, epoch: u64, powers: &[u64]) -> Vec<u8> {
-    use sagittarius_types::{Encode, EpochNumber, SetChange, SignerBitmap, ValidatorEntry};
-    let mut validators: Vec<ValidatorEntry> = net
-        .set()
-        .validators()
+    let validators = powers
         .iter()
-        .zip(powers)
-        .map(|(v, &power)| ValidatorEntry {
-            id: v.id(),
-            public_key: *v.public_key(),
-            voting_power: sagittarius_types::VotingPower::new(power),
-        })
+        .enumerate()
+        .filter(|(_, p)| **p > 0)
+        .map(|(i, &power)| net.entry(i, power))
         .collect();
-    validators.sort_by_key(|e| e.id);
-    let count = net.set().len();
-    let unsigned = SetChange {
-        next_epoch: EpochNumber::new(epoch + 1),
-        validators,
-        signers: SignerBitmap::from_indices(0..count, count).unwrap_or_else(|_| unreachable!()),
-        signatures: Vec::new(),
-    };
-    let statement = unsigned.statement(
-        *net.context(),
-        EpochNumber::new(epoch),
-        &sagittarius_crypto::Blake3Hasher,
-    );
-    let change = SetChange {
-        signatures: (0..count)
-            .map(|i| sagittarius_types::Statement::sign_with(&statement, net.signer(i)))
-            .collect(),
-        ..unsigned
-    };
-    let mut out = vec![sagittarius_types::ENTRY_SET_CHANGE];
-    change.encode(&mut out);
-    out
+    net.set_change_entry(sagittarius_types::EpochNumber::new(epoch), validators)
 }
 
 /// A node's crash and optional restart.
@@ -650,6 +641,8 @@ impl Run {
                 .map(ConsensusNode::clock_refusals)
                 .sum(),
             epoch_powers: shortest.map_or_else(Vec::new, ConsensusNode::epoch_powers),
+            epoch_members: shortest.map_or_else(Vec::new, ConsensusNode::epoch_members),
+            epoch_proposers: shortest.map_or_else(Vec::new, ConsensusNode::epoch_proposers),
             bridged: cluster
                 .nodes()
                 .filter(|n| !n.byzantine)

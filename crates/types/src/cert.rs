@@ -182,6 +182,23 @@ impl Decode for ParentCertificate {
     }
 }
 
+/// On the wire, `EpochStart` (tag 2) exists from version 2 only: earlier
+/// versions refuse the tag, as they have no epochs to start.
+impl crate::params::DecodeWith for ParentCertificate {
+    fn decode_with(
+        reader: &mut Reader<'_>,
+        wire: &crate::params::Wire,
+    ) -> Result<Self, DecodeError> {
+        match Self::decode(reader)? {
+            Self::EpochStart(_) if !wire.is_v2() => Err(DecodeError::InvalidTag {
+                type_name: "ParentCertificate",
+                tag: 2,
+            }),
+            cert => Ok(cert),
+        }
+    }
+}
+
 /// `epoch ‖ view ‖ block_id ‖ voter ‖ signature`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vote {

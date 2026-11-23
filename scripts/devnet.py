@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Runs a local four-validator devnet and checks it survives a killed node (D-93).
+"""Runs a local four-validator devnet and checks it survives a killed node (D-93)
+and, on version 2, a change of membership (E6.5).
 
 Builds `sagittarius-node`, generates keys and a genesis, starts four validator
 processes on localhost, submits transactions over HTTP, kills one validator
@@ -12,6 +13,14 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
 - every node reports the same finalized block at common heights;
 - every node holds the same state certificate at a common certified height (D-127);
 - the survivors stop cleanly on SIGTERM.
+
+On version 2 (the default, D-174) the chain has 1,000 blocks per epoch, and a
+fifth process with a key outside the genesis set starts as a follower (D-153).
+While the client trades, `set-change propose`, `sign` (by all four) and
+`submit` move the fifth key into the next epoch's set and v3 out of it
+(D-173). After the boundary every node reports the new set, the fifth
+process proposes and v3 follows without signing, and transactions keep
+committing on all five.
 
     scripts/devnet.py                 build, run the checks, stop (CI smoke test)
     scripts/devnet.py --keep          leave the devnet running until Ctrl-C
@@ -61,7 +70,7 @@ def run(binary, *args):
     )
     if out.returncode != 0:
         raise RuntimeError(f"{' '.join(map(str, args))}: {out.stderr.strip()}")
-    return json.loads(out.stdout)
+    return json.loads(out.stdout) if out.stdout.strip() else None
 
 
 def http(api, method, path, body=None, timeout=5.0):
@@ -167,35 +176,39 @@ def build(release):
 FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
 
 
-def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version=None):
+EPOCH_LENGTH = 1000
+
+
+def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version="2", extra=0):
     """Keys, genesis and configs. On the exchange (D-125) the client key is
     funded and is the faucet, and each `fund` entry (`SEED:COUNT`) funds the
-    load generator's accounts of that seed. `version` overrides the protocol
-    version (D-158)."""
+    load generator's accounts of that seed. `version` is the protocol version,
+    2 by default (D-174), with 1,000 blocks per epoch so runs cross
+    boundaries. `extra` more nodes get keys outside the genesis set and
+    configs that dial the validators: they follow (D-153)."""
     identities = []
-    for i in range(NODES):
+    for i in range(NODES + extra):
         identities.append(run(binary, "keygen", "--out", workdir / f"v{i}" / "keys"))
     client = run(binary, "keygen", "--out", workdir / "client")
     genesis = workdir / "genesis.hex"
     args = ["genesis", "--out", genesis, *timing, "--app", app]
-    for identity in identities:
+    for identity in identities[:NODES]:
         args += ["--validator", f"{identity['consensus_public_key']}:1"]
     if app == "exchange":
         key = client["consensus_public_key"]
         args += ["--fund-key", key, "--faucet", key]
         for entry in fund:
             args += ["--fund", entry]
-    if version is not None:
-        args += ["--protocol-version", version]
-        if int(version) >= 2:
-            # Short epochs, so a long run certifies a boundary claim (D-159).
-            args += ["--epoch-length", "1000"]
+    args += ["--protocol-version", version]
+    if int(version) >= 2:
+        # Short epochs, so runs cross boundaries (D-174).
+        args += ["--epoch-length", EPOCH_LENGTH]
     chain = run(binary, *args)
     log(f"chain {chain['chain_id'][:16]}… ({chain['application']}, version "
         f"{chain['protocol_version']}) with {NODES} validators in {workdir}")
-    nodes = [Node(i, binary, workdir, identities[i]) for i in range(NODES)]
+    nodes = [Node(i, binary, workdir, identities[i]) for i in range(NODES + extra)]
     for node in nodes:
-        node.write_config(genesis, nodes)
+        node.write_config(genesis, nodes[:NODES])
     return nodes, genesis, client
 
 
@@ -252,9 +265,17 @@ def commit_height(node, tx):
 
 
 def same_blocks(nodes):
+    """The same block at height 1, half the common height and the common
+    height on every node that holds it: a node restored from a certified
+    checkpoint (D-130) holds blocks only above the height it synced from,
+    and every node holds the common height."""
+    bases = {node.index: node.status()["synced_from"] for node in nodes}
     common = min(node.committed() for node in nodes)
     for height in sorted({1, max(1, common // 2), common}):
-        ids = {node.block(height) for node in nodes}
+        asked = [node for node in nodes if bases[node.index] < height]
+        if height == common and len(asked) != len(nodes):
+            raise RuntimeError(f"a node synced from above the common height {common}: {bases}")
+        ids = {node.block(height) for node in asked}
         if len(ids) != 1 or None in ids:
             raise RuntimeError(f"nodes disagree at height {height}: {ids}")
     return common
@@ -292,10 +313,67 @@ def boundary_certificates(nodes, boundary=1000):
     return True
 
 
-def scenario(binary, workdir, keep, app, version=None):
-    nodes, genesis, client = setup(binary, workdir, app=app, version=version)
-    timed = version is not None and int(version) >= 2
+def validators(node):
+    code, body = http(node.api, "GET", "/validators")
+    return body if code == 200 else None
+
+
+def change_membership(binary, workdir, genesis, nodes, joiner, leaver):
+    """D-173: propose the next set (every validator but `leaver`, and
+    `joiner`), have all four sign it, and submit it to two nodes. Returns
+    the epoch it takes effect in."""
+    keep = [n for n in nodes if n is not leaver] + [joiner]
+    change = workdir / "change.json"
+    args = ["set-change", "propose", "--genesis", genesis, "--api", nodes[0].api,
+            "--out", change]
+    for node in keep:
+        args += ["--validator", f"{node.identity['consensus_public_key']}:1"]
+    run(binary, *args)
+    signatures = []
+    for node in nodes:
+        path = workdir / f"signature-v{node.index}.json"
+        run(binary, "set-change", "sign", "--genesis", genesis, "--change", change,
+            "--key", node.dir / "keys" / "consensus.key", "--out", path)
+        signatures.append(path)
+    args = ["set-change", "submit", "--genesis", genesis, "--change", change,
+            "--api", f"{nodes[0].api},{nodes[1].api}"]
+    for path in signatures:
+        args += ["--signature", path]
+    answer = run(binary, *args)
+    statuses = [r.get("answer", {}).get("status") for r in answer["results"]]
+    if statuses[0] != "accepted" or statuses[1] not in ("accepted", "known"):
+        raise RuntimeError(f"set change answers: {answer['results']}")
+    return answer["results"][0]["answer"]["next_epoch"]
+
+
+def check_membership(nodes, joiner, leaver, epoch):
+    """Every node runs `epoch` with `joiner` in and `leaver` out; the joiner
+    proposes and the leaver follows."""
+    ids = None
+    for node in nodes:
+        body = validators(node)
+        if body["epoch"] < epoch:
+            return False
+        got = [v["id"] for v in body["validators"]]
+        if ids is not None and got != ids:
+            raise RuntimeError(f"v{node.index} reports another set: {got}")
+        ids = got
+    if joiner.identity["validator_id"] not in ids or leaver.identity["validator_id"] in ids:
+        raise RuntimeError(f"epoch {epoch} set {ids}")
+    if joiner.status()["follower"] or not leaver.status()["follower"]:
+        return False
+    return joiner.status()["proposals_sent"] > 0
+
+
+def scenario(binary, workdir, keep, app, version="2"):
+    membership = int(version) >= 2
+    nodes, genesis, client = setup(binary, workdir, app=app, version=version,
+                                   extra=1 if membership else 0)
+    timed = int(version) >= 2
     client_dir = Path(client["dir"])
+    everyone = nodes
+    joiner = nodes[NODES] if membership else None
+    nodes = nodes[:NODES]
     for node in nodes:
         node.start()
     try:
@@ -304,6 +382,14 @@ def scenario(binary, workdir, keep, app, version=None):
 
         ids = [submit(binary, genesis, client_dir, n, random.choice(nodes), app)
                for n in range(20)]
+        if membership:
+            # E6.5: a fifth process follows, and a set change moves it in
+            # and v3 out at the next boundary, while the client trades.
+            joiner.start()
+            wait("the fifth process to follow", lambda: (joiner.status() or {}).get("follower"))
+            leaver = nodes[3]
+            epoch = change_membership(binary, workdir, genesis, nodes, joiner, leaver)
+            log(f"submitted a set change for epoch {epoch}: v{joiner.index} in, v3 out")
         wait("20 transactions to commit everywhere",
              lambda: committed_everywhere(nodes, ids, timed))
         log("20 transactions committed with applied receipts on every node")
@@ -352,6 +438,17 @@ def scenario(binary, workdir, keep, app, version=None):
         if timed and boundary_certificates(nodes):
             log("all four certified the epoch boundary at 1000 with the next set's hash")
 
+        if membership:
+            wait(f"epoch {epoch} with v{joiner.index} proposing and v3 following",
+                 lambda: check_membership(everyone, joiner, leaver, epoch))
+            log(f"epoch {epoch} runs with v{joiner.index} in and v3 following")
+            later = [submit(binary, genesis, client_dir, n, everyone[n % len(everyone)], app)
+                     for n in range(30, 40)]
+            wait("10 transactions after the change on all five",
+                 lambda: committed_everywhere(everyone, later, timed))
+            common = same_blocks(everyone)
+            log(f"10 more transactions committed; all five agree up to height {common}")
+
         code, metrics = http(victim.api, "GET", "/metrics")
         if code != 200 or "sagittarius_finalized_height" not in metrics:
             raise RuntimeError("no metrics")
@@ -373,17 +470,17 @@ def scenario(binary, workdir, keep, app, version=None):
             except KeyboardInterrupt:
                 pass
     except Exception:
-        for node in nodes:
+        for node in everyone:
             print(f"--- v{node.index} log tail ---\n{node.tail()}", file=sys.stderr)
         raise
     finally:
-        for node in nodes:
+        for node in everyone:
             if node.process and node.process.poll() is None:
                 node.process.send_signal(signal.SIGTERM)
-    codes = [node.process.wait(timeout=20) for node in nodes]
+    codes = [node.process.wait(timeout=20) for node in everyone if node.process]
     if any(code != 0 for code in codes):
         raise RuntimeError(f"unclean exit codes {codes}")
-    log("all four validators stopped cleanly")
+    log(f"all {len(codes)} nodes stopped cleanly")
 
 
 def main():
@@ -394,8 +491,8 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep running until Ctrl-C")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
-    parser.add_argument("--protocol-version", choices=["0", "1", "2"],
-                        help="the genesis protocol version (default: 1 on the exchange)")
+    parser.add_argument("--protocol-version", choices=["0", "1", "2"], default="2",
+                        help="the genesis protocol version (default: 2, D-174)")
     args = parser.parse_args()
 
     binary = args.binary or build(args.release)

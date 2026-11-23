@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-13. M0 to M5 are complete (M5 closed at its exit gate on 2026-11-10). Next are M6, epoch reconfiguration and block timestamps, and in parallel W1, a trading web app owned by the frontend side; M7, decision records and team workflow, follows M6. This document
+Status: updated 2026-11-23. M0 to M6 are complete (M6 closed at its exit gate on 2026-11-22). Next is M7, decision records and team workflow, and in parallel W1, a trading web app owned by the frontend side. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -32,7 +32,7 @@ decisions log.
 | M3 | Adversarial simulator: **consensus MVP** | Done | Verification scenarios pass, prefix-compatible commits, progress after GST |
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
-| M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Not started | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
+| M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
 | W1 | Trading web app, frontend track (parallel to M6) | Not started | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | Not started | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
@@ -126,9 +126,10 @@ In order, the work that unblocks the most:
     by the frontend side.
 31. ~~E6.2 header version 2 with block timestamps.~~ Done (2026-11-13): D-154 to D-160.
     ~~E6.3 set changes in execution.~~ Done (2026-11-13): D-161 to D-164. E6.4 part 1, the
-    handoff in consensus and storage, done (2026-11-14): D-165 to D-169. Next E6.4 part 2
-    (sync across epochs, followers), then E6.5 and the M6 exit gate; E6.5's devnet join needs
-    a way to submit set changes.
+    handoff in consensus and storage, done (2026-11-14): D-165 to D-169. ~~E6.4 part 2,
+    sync across epochs and followers.~~ Done (2026-11-22): D-170 to D-172. ~~E6.5 and the
+    M6 exit gate.~~ Done (2026-11-22): D-173 to D-175; see the
+    [M6 exit gate](verification.md#m6-exit-gate).
 32. M7 after the M6 exit gate: ADRs and team workflow (E7.1 to E7.5 below). Its CI work
     absorbs item 1, CI as a required check.
 
@@ -792,13 +793,15 @@ proposer's time (D-138). Owner: protocol and backend.
 Required cases carried in from the verification review (2026-11-10), which M6 cannot
 close without:
 
-- [ ] Cross-epoch replay under each epoch's own set: a vote, timeout, proposal, state vote
+- [x] Cross-epoch replay under each epoch's own set: a vote, timeout, proposal, state vote
       or certificate signed in one epoch does not verify in another epoch with a different
       validator set. (Signatures over another epoch's statements inside a certificate that
       claims this epoch are already refused: `testkit/certs::signatures_over_another_epoch_do_not_certify_this_one`.)
-- [ ] Live membership change rejected: a validator-set change that is not finalized by the
+      Done (2026-11-22): `testkit/handoff::nothing_signed_in_one_epoch_verifies_under_another_set`.
+- [x] Live membership change rejected: a validator-set change that is not finalized by the
       outgoing set, or that arrives other than as the specified set-change transaction, is
-      rejected (today no path can change the set at all).
+      rejected. Done (2026-11-22): only a quorum-signed set-change entry changes the set
+      (D-149, D-162), and nodes check submitted and gossiped entries the same way (D-173).
 
 ### E6.1 Specification and TLA+ model of the handoff
 
@@ -855,6 +858,7 @@ refusal, the boundary claim and the takeover at the next epoch, snapshots), and 
 independent Python generator agrees on the receipts, the system elements, the state root
 and the snapshot after a set change. Submitting set changes to a node (an endpoint, gossip,
 the block builder, and a tool to collect signatures) is not in any epic yet; see Next up 31.
+Done in E6.5 (D-173).
 
 ### E6.4 Consensus, sync and storage across epochs
 
@@ -863,10 +867,10 @@ the block builder, and a tool to collect signatures) is not in any epic yet; see
 - [x] The reducer ends an epoch at the boundary commit and starts the next at view 0; the
       pacemaker, reputation and vote buffers reset; the safety journal records the epoch
       (D-165 to D-169).
-- [ ] Range sync and certified checkpoint sync across one or more epoch changes. Range sync
-      to a boundary and on into the next epoch works for a validator of both epochs (the
-      `epoch-crashes` scenario); part 2 adds the epoch-proof chain, checkpoint sync, and
-      followers (D-153) for nodes outside the set.
+- [x] Range sync and certified checkpoint sync across one or more epoch changes: range
+      sync for validators (part 1), followers pulling committed ranges across boundaries
+      (D-172), and checkpoint offers proving every later epoch's set (D-171); transport
+      membership for nodes outside the set (D-170).
 - [x] Crash points through the handoff: a node killed at each one restarts in the right epoch.
 
 Part 1 done (2026-11-14): `testkit/tests/handoff.rs` (the `EpochStart` codec and pinning,
@@ -875,21 +879,45 @@ certificates that do not cross epochs, empty suffix blocks, bridged commit proof
 reopen, and a kill at each crash point of the handoff), `sim/tests/epochs.rs`,
 `node/tests/epochs.rs` (four processes cross height 1,000 and one restarts in epoch 1),
 the `epoch-handoff`, `epoch-set-change` and `epoch-crashes` scenarios in the M3 report,
-and four golden vectors (`EpochStart`, epoch 1's first header and ID, a `NewView`). A
-validator removed by a set change refuses to start after the handoff until followers
-exist (part 2).
+and four golden vectors (`EpochStart`, epoch 1's first header and ID, a `NewView`).
+
+Part 2 done (2026-11-22): D-170 to D-172. `network/tests/transport.rs` (a node without an
+address is reached by its dial, a follower's key admitted and outside the audience, both
+dialing keep one session, a bounded peer table), `consensus/tests/committed.rs`
+(a follower's range check, the suffix as bridge), `node/tests/followers.rs` (a follower
+keeps pace and signs nothing; a set change swaps a validator and a follower at height
+1,000; a node proves a checkpoint at 1,500 from genesis), the checkpoint unit tests
+(links checked one by one; a checkpoint at a boundary installs into the next epoch),
+`storage/tests/epochs.rs` (proofs kept, a conflicting one refused), and three golden
+vectors (a boundary certificate, an epoch link, a version 2 snapshot request). `NodeSpec::set_changes`
+stood in for submitting set changes until E6.5 (D-173).
 
 ### E6.5 Simulator, devnet and exit gate
 
-- [ ] Scenarios: add a validator, remove one, replace a compromised key, and a handoff under
+- [x] Scenarios: add a validator, remove one, replace a compromised key, and a handoff under
       partition, crashes and a Byzantine outgoing member.
-- [ ] Devnet: a fifth process joins and one leaves while clients trade; the baseline still
+- [x] Devnet: a fifth process joins and one leaves while clients trade; the baseline still
       meets its targets.
-- [ ] Make protocol version 2 the default for new chains (D-158), and re-record the
+- [x] Make protocol version 2 the default for new chains (D-158), and re-record the
       fixtures, vectors and reports that change.
-- [ ] M6 exit gate: the roadmap's criteria and both required cases, with the full TLC set.
+- [x] M6 exit gate: the roadmap's criteria and both required cases, with the full TLC set.
 
-Done when: the M6 exit gate passes.
+Done when: the M6 exit gate passes. Done (2026-11-22): D-173 to D-175. Set changes are
+submitted with `sagittarius-node set-change propose | sign | submit` and `POST
+/set-change`, checked by execution's rules and gossiped once (D-173); version 2 is the
+default for new chains, the devnet and the baseline (D-174); simulator nodes run D-172
+followers for keys outside the genesis set (D-175). The `epoch-add`, `epoch-remove`,
+`epoch-replace-key`, `epoch-partition` and `epoch-byzantine-outgoing` scenarios join the
+M3 report (the three E6.4 epoch scenarios were re-recorded: nodes now broadcast to the
+current set and answer earlier epochs' members); the devnet adds a fifth process and
+removes v3 while the client trades; the baseline, rerun at 1,000-block epochs, meets
+every target; one golden vector (a gossiped set change). Evidence: the
+[M6 exit gate](verification.md#m6-exit-gate). Follow-up (2026-11-23): D-176 to D-178
+fix the gate's findings: set-change re-gossip and idempotent re-submission, state
+certificates for followers in committed ranges (one more golden vector), the closing
+QC broadcast that removed a 1 to 1.7 s stall per boundary under load (baseline rerun),
+version 0 and 1 decoders refusing `EpochStart`, and a devnet agreement check that
+allows checkpoint-synced nodes.
 
 ---
 
@@ -976,7 +1004,11 @@ and tooling.
 - [ ] The "Unresolved choices" table becomes `proposed` ADRs.
 
 Done when: the format and process are themselves an accepted ADR, and one new decision has
-gone through the full cycle.
+gone through the full cycle. In progress (2026-11-23): `docs/adr/template.md`, `docs/adr/README.md`
+and [D-179](adr/D-179-adr-format-and-process.md), `proposed`: front matter as a YAML subset read
+by a standard-library parser, a `kind` field (`code`, `intent`, `infrastructure`), every
+`code` ADR enforced by a test, script or model, and roles as `deciders`. D-179 is accepted
+with the commit that merges it; it is then the first record through the full cycle.
 
 ### E7.2 Migrate every decision
 

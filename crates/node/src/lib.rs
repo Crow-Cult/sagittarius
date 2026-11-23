@@ -19,5 +19,6 @@ pub mod preverify;
 pub mod reads;
 pub mod runtime;
 pub mod samples;
+pub mod set_change;
 
 pub use runtime::{NodeError, NodeHandle, NodeSpec, Status, start};

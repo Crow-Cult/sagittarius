@@ -26,7 +26,10 @@ use sagittarius_consensus::{
     Certified, ConsensusState, Effect, Engine, FinalityRecord, Input, StateCertifier, TreeLimits,
     WINDOW, serve_committed,
 };
-use sagittarius_crypto::{Blake3Hasher, CachedVerifier, Ed25519Signer, Ed25519Verifier};
+use sagittarius_crypto::{
+    Blake3Hasher, Blake3IdScheme, CachedVerifier, Ed25519Signer, Ed25519Verifier,
+};
+use sagittarius_execution::SetChangeOutcome;
 use sagittarius_mempool::{Mempool, MempoolLimits, TxState};
 use sagittarius_network::{
     Config as NetConfig, FrameLimits, Identity, Inbound, Local, NoiseKeys, Transport,
@@ -36,10 +39,11 @@ use sagittarius_safety::{SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_storage::journal::COMPACT_AT;
 use sagittarius_storage::{BlockDb, DataDir, DbError, DirError, Journal, JournalError};
 use sagittarius_types::{
-    BlockId, BlockStore, COMMITMENT_LTHASH, CommitId, ConsensusMsg, Digest, Encode, EpochNumber,
-    ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height, InlinePayload, Millis, ParentRef,
-    Payload, RequestId, Round, SafetyJournal, StateCertificate, StateClaim, StateVote, SyncKind,
-    SyncRequest, TimerId, Transaction, TxId, ValidatedBlock, ValidatorId, ValidatorSet, account_id,
+    BlockId, BlockStore, COMMITMENT_LTHASH, CommitId, ConsensusMsg, DecodeLimits, Digest, Encode,
+    EpochNumber, ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height, InlinePayload,
+    Millis, ParentRef, Payload, RequestId, Round, SafetyJournal, SetChange, StateCertificate,
+    StateClaim, StateVote, SyncKind, SyncRequest, SyncResponse, TimerId, Transaction, TxId,
+    ValidatedBlock, ValidatorId, ValidatorIdScheme, ValidatorSet, account_id, decode_exact,
     decode_exact_with, is_certified_height,
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -48,6 +52,13 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::api::{self, ApiRequest, Lookup, Submitted};
 use crate::fetch::Fetches;
+use crate::set_change::Admission;
+
+/// D-176: how often a node re-sends its own held set-change entries.
+const SET_CHANGE_REGOSSIP: Duration = Duration::from_secs(2);
+
+/// D-177: how far below a range's first block its certificates reach.
+const CERT_LOOKBACK: u64 = 50;
 
 /// Blocks replayed per anchored read at start-up.
 const REPLAY_CHUNK: u64 = 64;
@@ -65,7 +76,8 @@ pub struct NodeSpec {
     pub noise: NoiseKeys,
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
-    /// Where to dial each validator with a higher ID (D-77).
+    /// Where to dial known nodes (D-77, D-170): validators and followers,
+    /// any ID.
     pub peers: BTreeMap<ValidatorId, SocketAddr>,
     /// Journal compaction threshold (D-79).
     pub compact_at: u64,
@@ -120,8 +132,6 @@ impl NodeSpec {
 
 #[derive(Debug)]
 pub enum NodeError {
-    /// The signing key is not a member of the genesis validator set.
-    NotAValidator,
     Dir(DirError),
     Journal(JournalError),
     /// The safety journal or the block store did not recover consistently.
@@ -134,7 +144,6 @@ pub enum NodeError {
 impl fmt::Display for NodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAValidator => write!(f, "the signing key is not a genesis validator"),
             Self::Dir(e) => write!(f, "{e}"),
             Self::Journal(e) => write!(f, "{e}"),
             Self::Recovery(e) => write!(f, "recovery: {e}"),
@@ -166,6 +175,8 @@ impl From<DbError> for NodeError {
 }
 
 /// What a running node reports after each batch of work.
+// Independent facts, each a flag the API and tests read.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub started: bool,
@@ -212,8 +223,20 @@ pub struct Status {
     pub txs_committed: u64,
     /// Finality batches persisted since start.
     pub commits: u64,
-    /// The epoch this node's consensus runs (D-165).
+    /// The epoch this node is in (D-165).
     pub epoch: u64,
+    /// Not in the epoch's set: the node follows by committed ranges and
+    /// signs nothing (D-153).
+    pub follower: bool,
+    /// Sync and checkpoint requests not served: over the asking peer's
+    /// budget (D-170).
+    pub serve_refused: u64,
+    /// D-173: set-change entries held for proposing since start (from
+    /// operators or gossip), and entries refused by execution's checks.
+    pub set_changes_admitted: u64,
+    pub set_changes_refused: u64,
+    /// D-177: certificates from committed ranges that did not verify.
+    pub certificates_refused: u64,
     pub proposals_sent: u64,
     pub timeouts_sent: u64,
     pub peers_connected: usize,
@@ -301,9 +324,9 @@ impl NodeHandle {
 ///
 /// # Errors
 ///
-/// If the key is not a validator, the data directory is locked or belongs to
-/// another chain, the journal or store does not recover, or the listen
-/// address cannot be bound.
+/// If the data directory is locked or belongs to another chain, the journal
+/// or store does not recover, or the listen address cannot be bound. A key
+/// outside the set runs as a follower (D-153).
 pub async fn start(spec: NodeSpec) -> Result<NodeHandle, NodeError> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let (status_tx, status_rx) = watch::channel(Status::default());
@@ -354,6 +377,94 @@ impl LeaderSchedule for EpochLeaders {
 
 type Validator = sagittarius_types::BlockValidator<Blake3Hasher, Ed25519Verifier>;
 type Eng = Engine<Blake3Hasher, Ed25519Verifier, EpochLeaders>;
+
+/// A validator's consensus for its epoch: the reducer's collaborators and
+/// its state (D-165). A follower has none (D-153).
+struct Consensus {
+    engine: Eng,
+    state: ConsensusState,
+}
+
+/// A follower's committed-range fetches (D-153): fetch IDs above this bit,
+/// so they never meet the reducer's.
+const FOLLOW_FETCH: u64 = 1 << 62;
+
+/// D-153: a follower pulls committed ranges, one at a time, from its tip.
+#[derive(Debug, Default)]
+struct Follow {
+    /// The fetch in flight.
+    fetch: Option<FetchId>,
+    next: u64,
+    /// When to ask next, while nothing is in flight.
+    poll_at: Option<Instant>,
+    /// Finality batches written, for their commit IDs.
+    commits: u64,
+}
+
+/// D-170: per-peer token buckets for answering sync and checkpoint
+/// requests from any node.
+#[derive(Debug, Default)]
+struct ServeLimits {
+    peers: BTreeMap<ValidatorId, (Bucket, Bucket)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    at: Instant,
+    tokens: u64,
+}
+
+impl Bucket {
+    fn full(now: Instant, cap: u64) -> Self {
+        Self {
+            at: now,
+            tokens: cap,
+        }
+    }
+
+    /// Takes a token, after refilling at `per_minute` up to `cap`.
+    fn take(&mut self, now: Instant, per_minute: u64, cap: u64) -> bool {
+        let elapsed = u64::try_from(now.duration_since(self.at).as_millis()).unwrap_or(u64::MAX);
+        let refill = elapsed.saturating_mul(per_minute) / 60_000;
+        if refill > 0 {
+            self.tokens = self.tokens.saturating_add(refill).min(cap);
+            self.at = now;
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
+/// Sync answers per peer: 64 a second, bursts of 64; checkpoint offers: 4 a
+/// minute, bursts of 2 (D-170).
+const SYNCS_PER_MINUTE: u64 = 64 * 60;
+const SYNC_BURST: u64 = 64;
+const SNAPSHOTS_PER_MINUTE: u64 = 4;
+const SNAPSHOT_BURST: u64 = 2;
+
+impl ServeLimits {
+    /// Whether `from` may have one more answer of this kind now.
+    fn allow(&mut self, from: ValidatorId, snapshot: bool, now: Instant) -> bool {
+        // Forget peers whose buckets are full again, so the table stays
+        // small.
+        if self.peers.len() > 1_024 {
+            self.peers
+                .retain(|_, (s, _)| now.duration_since(s.at) < Duration::from_secs(60));
+        }
+        let (syncs, snapshots) = self.peers.entry(from).or_insert((
+            Bucket::full(now, SYNC_BURST),
+            Bucket::full(now, SNAPSHOT_BURST),
+        ));
+        if snapshot {
+            snapshots.take(now, SNAPSHOTS_PER_MINUTE, SNAPSHOT_BURST)
+        } else {
+            syncs.take(now, SYNCS_PER_MINUTE, SYNC_BURST)
+        }
+    }
+}
 
 /// Messages for the next epoch kept until this node starts it (D-165).
 const NEXT_EPOCH_BUFFER: usize = 1_024;
@@ -458,13 +569,12 @@ impl CommitIndex {
 }
 
 struct Boot {
-    engine: Eng,
+    consensus: Option<Consensus>,
     index: CommitIndex,
     dir: DataDir,
     journal: Journal<SafetyRecord>,
     store: BlockDb<Blake3Hasher, Ed25519Verifier>,
     executor: Exec,
-    state: ConsensusState,
     last_result: Option<ExecutionResult>,
     replayed: u64,
     checkpoint: Height,
@@ -539,10 +649,6 @@ fn boot(
     }
     let validator = store.validator().clone();
     let set = validator.certs().set();
-    let config =
-        SafetyConfig::new(*genesis.context(), set, me).map_err(|_| NodeError::NotAValidator)?;
-    let recovered = SafetyRules::recover(config, validator.certs(), &journal.recover()?)
-        .map_err(|e| NodeError::Recovery(format!("safety journal: {e}")))?;
     // The epoch's root ranks as view 0 for its children (D-166), and the
     // reputation window starts with the epoch (D-151 B3).
     if committed.id == validator.certs().root() {
@@ -552,28 +658,51 @@ fn boot(
         .into_iter()
         .filter(|b| b.header().epoch == set.epoch())
         .collect();
-    let state = ConsensusState::for_epoch(
-        recovered,
-        validator.certs().root_certificate(),
-        committed,
-        *genesis.timing(),
-        TreeLimits::for_protocol(genesis.limits()),
-    )
-    .map_err(|e| NodeError::Recovery(e.to_string()))?
-    .with_recent_chain(&recent);
-    let engine = Engine::new(&validator, EpochLeaders::of(set));
+    let consensus =
+        consensus_for(genesis, &validator, me, &journal, committed)?.map(|(engine, state)| {
+            Consensus {
+                engine,
+                state: state.with_recent_chain(&recent),
+            }
+        });
     Ok(Boot {
-        engine,
+        consensus,
         index,
         dir,
         journal,
         store,
         executor,
-        state,
         last_result,
         replayed,
         checkpoint,
     })
+}
+
+/// D-165: the engine and reducer state of `validator`'s epoch rooted at
+/// `root`, from the safety journal; `None` when `me` is not in the epoch's
+/// set (a follower, D-153).
+fn consensus_for(
+    genesis: &ValidatedGenesis,
+    validator: &Validator,
+    me: ValidatorId,
+    journal: &Journal<SafetyRecord>,
+    root: ParentRef,
+) -> Result<Option<(Eng, ConsensusState)>, NodeError> {
+    let set = validator.certs().set();
+    let Ok(config) = SafetyConfig::new(*genesis.context(), set, me) else {
+        return Ok(None);
+    };
+    let recovered = SafetyRules::recover(config, validator.certs(), &journal.recover()?)
+        .map_err(|e| NodeError::Recovery(format!("safety journal: {e}")))?;
+    let state = ConsensusState::for_epoch(
+        recovered,
+        validator.certs().root_certificate(),
+        root,
+        *genesis.timing(),
+        TreeLimits::for_protocol(genesis.limits()),
+    )
+    .map_err(|e| NodeError::Recovery(e.to_string()))?;
+    Ok(Some((Engine::new(validator, EpochLeaders::of(set)), state)))
 }
 
 /// D-100: restores the newest stored executor snapshot that is for the
@@ -621,7 +750,7 @@ fn restore_checkpoint(
     Ok(None)
 }
 
-/// The authenticated transport for validator `me` (D-75, D-77).
+/// The authenticated transport for node `me` (D-75, D-77, D-170).
 async fn start_transport(
     spec: &NodeSpec,
     genesis: &ValidatedGenesis,
@@ -629,7 +758,6 @@ async fn start_transport(
 ) -> Result<(Transport, mpsc::Receiver<Inbound>), NodeError> {
     let local = Local {
         context: *genesis.context(),
-        set: genesis.validator_set().clone(),
         keys: spec.noise.clone(),
         identity: Identity::sign(&*spec.signer, genesis.context(), &spec.noise.public),
         limits: FrameLimits::new(genesis.wire()),
@@ -651,13 +779,9 @@ async fn run(
 ) -> Result<(), NodeError> {
     let genesis: &ValidatedGenesis = &spec.genesis;
     let verifier = Ed25519Verifier;
-    let me = genesis
-        .validator_set()
-        .validators()
-        .iter()
-        .find(|v| *v.public_key() == spec.signer.public_key())
-        .map(sagittarius_types::Validator::id)
-        .ok_or(NodeError::NotAValidator)?;
+    // D-153: any key runs a node; its ID is derived as validator IDs are,
+    // and the epoch's set decides whether it validates or follows.
+    let me = Blake3IdScheme.validator_id(&spec.signer.public_key());
     // D-106: one signature memory for the mempool and the executor.
     let signatures = CachedVerifier::default();
     let (transport, mut inbox) = start_transport(&spec, genesis, me).await?;
@@ -673,14 +797,6 @@ async fn run(
     let empty = Payload::new(Vec::new())
         .validate(genesis.limits())
         .map_err(|e| NodeError::Recovery(format!("empty payload: {e}")))?;
-    let mut peers: Vec<ValidatorId> = genesis
-        .validator_set()
-        .validators()
-        .iter()
-        .map(sagittarius_types::Validator::id)
-        .filter(|id| *id != me)
-        .collect();
-    peers.sort();
     let (api_tx, mut api_rx) = mpsc::channel(256);
     let api = match spec.api {
         Some(addr) => Some(
@@ -699,27 +815,33 @@ async fn run(
     );
 
     let epoch = boot.store.epoch().get();
+    let follower = boot.consensus.is_none();
     let mut rt = Runtime {
-        engine: boot.engine,
-        retired: false,
+        consensus: boot.consensus,
+        follow: Follow::default(),
+        serve: ServeLimits::default(),
+        set_changes: crate::set_change::Pool::default(),
         next_epoch: VecDeque::new(),
         genesis,
         signer: &spec.signer,
-        state: boot.state,
         journal: boot.journal,
         store: boot.store,
         executor: boot.executor,
         transport,
-        peers,
         fetches: Fetches::default(),
         timers: BTreeMap::new(),
-        pending: VecDeque::from([Input::Start]),
+        pending: if follower {
+            VecDeque::new()
+        } else {
+            VecDeque::from([Input::Start])
+        },
         empty,
         mempool,
         signatures,
         pre,
         outgoing: Vec::new(),
         gossip_at: None,
+        set_change_gossip_at: None,
         committed: boot.index,
         samples: crate::samples::Samples::default(),
         checkpoint_every: spec.checkpoint_every,
@@ -731,20 +853,27 @@ async fn run(
             state_root: boot.last_result.map(|r| r.state_root),
             synced_from: synced.map_or(0, Height::get),
             epoch,
+            follower,
             ..Status::default()
         },
         _dir: boot.dir,
     };
     rt.adopt_stored_certificate();
+    rt.audience();
+    if follower {
+        rt.status.started = true;
+        rt.follow.poll_at = Some(Instant::now());
+        tracing::info!(epoch, "not in the epoch's set: following (D-153)");
+    }
     tracing::info!(
         validator = %me,
         listen = %local_addr,
         api = %api.as_ref().map_or_else(|| "off".to_owned(), |(a, _)| a.to_string()),
-        finalized = rt.state.committed().height.get(),
+        finalized = rt.store.finalized_tip().map_or(0, |(h, _)| h.get()),
         replayed = rt.status.replayed,
         checkpoint = rt.status.checkpoint,
-        last_voted = rt.state.safety().durable().last_voted_view().get(),
-        locked = rt.state.safety().durable().locked_qc().view().get(),
+        last_voted = rt.consensus.as_ref().map_or(0, |c| c.state.safety().durable().last_voted_view().get()),
+        locked = rt.consensus.as_ref().map_or(0, |c| c.state.safety().durable().locked_qc().view().get()),
         "recovered and started"
     );
     if ready
@@ -762,22 +891,21 @@ async fn run(
 }
 
 struct Runtime<'a> {
-    /// This epoch's reducer collaborators (D-165).
-    engine: Eng,
-    /// Not a member of the current epoch's set: consensus stopped here
-    /// (followers come with E6.4's second part).
-    retired: bool,
+    /// This epoch's consensus, or `None` while following (D-153, D-165).
+    consensus: Option<Consensus>,
+    follow: Follow,
+    serve: ServeLimits,
+    /// D-173: set-change entries admitted from operators or gossip, to
+    /// propose while their epoch is the executed one and none is pending.
+    set_changes: crate::set_change::Pool,
     /// Messages for the next epoch, until this node starts it.
     next_epoch: VecDeque<Inbound>,
     genesis: &'a ValidatedGenesis,
     signer: &'a Ed25519Signer,
-    state: ConsensusState,
     journal: Journal<SafetyRecord>,
     store: BlockDb<Blake3Hasher, Ed25519Verifier>,
     executor: Exec,
     transport: Transport,
-    /// Every other validator, sorted.
-    peers: Vec<ValidatorId>,
     fetches: Fetches,
     timers: BTreeMap<TimerId, Instant>,
     pending: VecDeque<Input>,
@@ -791,6 +919,8 @@ struct Runtime<'a> {
     /// Admitted from clients, not yet gossiped (D-87).
     outgoing: Vec<Vec<u8>>,
     gossip_at: Option<Instant>,
+    /// D-176: when this node next re-sends its own set-change entries.
+    set_change_gossip_at: Option<Instant>,
     /// Recently committed transactions, also those replayed at start.
     committed: CommitIndex,
     /// Latency samples for the baseline (D-97).
@@ -839,18 +969,24 @@ impl Runtime<'_> {
             // D-146: a proposal's transactions are checked off the loop
             // once the tree has accepted the block (right leader, valid
             // signature, known parent), not before.
+            // A follower has no reducer: nothing is queued for it.
+            let Some(consensus) = self.consensus.as_mut() else {
+                continue;
+            };
             let proposed = match &input {
                 Input::Message {
                     msg: ConsensusMsg::Proposal(p),
                     ..
                 } => Some(p.block.header.id(&Blake3Hasher, self.genesis.context()))
-                    .filter(|id| self.state.tree().get(id).is_none()),
+                    .filter(|id| consensus.state.tree().get(id).is_none()),
                 _ => None,
             };
-            for effect in self.engine.step(&mut self.state, input) {
+            let effects = consensus.engine.step(&mut consensus.state, input);
+            for effect in effects {
                 self.apply(effect)?;
             }
-            if let Some(block) = proposed.and_then(|id| self.state.tree().get(&id)) {
+            let tree = self.consensus.as_ref().map(|c| c.state.tree());
+            if let Some(block) = proposed.and_then(|id| tree?.get(&id)) {
                 let entries = block.payload().transactions().to_vec();
                 if !entries.is_empty() {
                     let pre = self.pre.clone();
@@ -864,13 +1000,24 @@ impl Runtime<'_> {
     }
 
     fn publish(&mut self, status: &watch::Sender<Status>) {
-        let committed = self.state.committed();
-        let safety = self.state.safety().durable();
         let s = &mut self.status;
-        s.committed = committed.height;
-        s.committed_id = Some(committed.id);
-        s.last_voted = safety.last_voted_view();
-        s.locked_view = safety.locked_qc().view();
+        match &self.consensus {
+            Some(c) => {
+                let committed = c.state.committed();
+                let safety = c.state.safety().durable();
+                s.committed = committed.height;
+                s.committed_id = Some(committed.id);
+                s.last_voted = safety.last_voted_view();
+                s.locked_view = safety.locked_qc().view();
+            }
+            None => {
+                if let Ok((height, id)) = self.store.finalized_tip() {
+                    s.committed = height;
+                    s.committed_id = Some(id);
+                }
+            }
+        }
+        s.follower = self.consensus.is_none();
         s.applied = self.executor.applied_height();
         s.fetches_failed = self.fetches.failed;
         s.sync_dropped = self.fetches.dropped;
@@ -885,28 +1032,29 @@ impl Runtime<'_> {
         s.gossip_mutes = gossip.mutes;
         s.gossip_dropped = gossip.dropped;
         s.mempool_bytes = self.mempool.bytes();
-        let (mut connected, mut dropped) = (0, 0);
-        for peer in &self.peers {
-            if let Some(stats) = self.transport.stats(peer) {
-                connected += usize::from(stats.connected);
-                dropped += stats.dropped;
-            }
+        let connected = self.transport.connected();
+        let dropped = connected
+            .iter()
+            .filter_map(|p| self.transport.stats(p))
+            .map(|stats| stats.dropped)
+            .sum();
+        if connected.len() != s.peers_connected {
+            tracing::info!(peers = connected.len(), "peers connected");
         }
-        if connected != s.peers_connected {
-            tracing::info!(peers = connected, of = self.peers.len(), "peers connected");
-        }
-        s.peers_connected = connected;
+        s.peers_connected = connected.len();
         s.queue_dropped = dropped;
-        let view = self.state.current_view();
-        self.samples.in_view(view);
-        if view != s.view {
-            tracing::debug!(
-                view = view.get(),
-                leader = %self.engine.leaders().leader(view),
-                "entered view"
-            );
+        if let Some(c) = &self.consensus {
+            let view = c.state.current_view();
+            self.samples.in_view(view);
+            if view != s.view {
+                tracing::debug!(
+                    view = view.get(),
+                    leader = %c.engine.leaders().leader(view),
+                    "entered view"
+                );
+            }
+            s.view = view;
         }
-        s.view = view;
         status.send_replace(s.clone());
     }
 
@@ -915,6 +1063,8 @@ impl Runtime<'_> {
             self.timers.values().min().copied(),
             self.fetches.next_deadline(),
             self.gossip_at,
+            self.follow.poll_at,
+            self.set_change_gossip_at,
         ]
         .into_iter()
         .flatten()
@@ -936,11 +1086,23 @@ impl Runtime<'_> {
         }
         for fetch in self.fetches.expire(now) {
             tracing::debug!(fetch = fetch.get(), "fetch failed");
-            self.pending.push_back(Input::FetchFailed(fetch));
+            if self.follow.fetch == Some(fetch) {
+                self.follow.fetch = None;
+                self.follow.poll_at = Some(now);
+            } else {
+                self.pending.push_back(Input::FetchFailed(fetch));
+            }
+        }
+        if self.follow.poll_at.is_some_and(|at| at <= now) {
+            self.follow.poll_at = None;
+            self.poll();
         }
         if self.gossip_at.is_some_and(|at| at <= now) {
             self.gossip_at = None;
             self.gossip();
+        }
+        if self.set_change_gossip_at.is_some_and(|at| at <= now) {
+            self.gossip_set_changes(now);
         }
     }
 
@@ -1005,6 +1167,101 @@ impl Runtime<'_> {
         }
     }
 
+    /// D-173: admits a set-change entry (`0x01 ‖ SetChange`) if executing
+    /// it now would make it pending, holding at most a few, as this node's
+    /// own if its operator submitted it. The checks are execution's
+    /// (D-162): epoch, nothing pending, a valid set, quorum power of the
+    /// current set, every signature. A held entry is known before any
+    /// check, and one whose set is already pending is reported as such
+    /// (D-176).
+    fn admit_set_change(&mut self, entry: &[u8], own: bool) -> Result<Admission, String> {
+        let context = self.genesis.context();
+        let body = sagittarius_execution::set_change_body(entry, context)
+            .ok_or("not a set-change entry of a version 2 chain")?;
+        if self.set_changes.contains(entry) {
+            self.set_changes.insert(entry, own);
+            return Ok(Admission::Known);
+        }
+        let system = self.executor.system().ok_or("this chain has no epochs")?;
+        let refused = match system.check_set_change(body, context, &Blake3Hasher, &self.signatures)
+        {
+            Err(_) => Some("malformed".to_string()),
+            Ok(Some(SetChangeOutcome::AlreadyPending))
+                if decode_exact::<SetChange>(body, DecodeLimits::new(0, 0)).is_ok_and(|c| {
+                    c.next_epoch == system.epoch().checked_next().unwrap_or(c.next_epoch)
+                        && system.pending() == Some(c.validators.as_slice())
+                }) =>
+            {
+                return Ok(Admission::Pending);
+            }
+            Ok(Some(outcome)) => Some(outcome.name().to_string()),
+            Ok(None) => None,
+        };
+        if let Some(reason) = refused {
+            self.status.set_changes_refused += 1;
+            return Err(reason);
+        }
+        self.set_changes.insert(entry, own);
+        self.status.set_changes_admitted += 1;
+        tracing::info!(
+            next_epoch = crate::set_change::entry_next_epoch(entry).unwrap_or(0),
+            "set change admitted"
+        );
+        Ok(Admission::Accepted)
+    }
+
+    /// D-173: a gossiped set change is admitted by the same checks as an
+    /// operator's, and never forwarded again.
+    fn on_set_change(&mut self, change: &sagittarius_types::SetChange) {
+        let mut entry = vec![sagittarius_types::ENTRY_SET_CHANGE];
+        change.encode(&mut entry);
+        let _ = self.admit_set_change(&entry, false);
+    }
+
+    /// D-176: sends this node's own held entries to the current set, now
+    /// and every [`SET_CHANGE_REGOSSIP`] while it holds any and no set is
+    /// pending.
+    fn gossip_set_changes(&mut self, now: Instant) {
+        self.set_change_gossip_at = None;
+        if self.executor.system().is_none_or(|s| s.pending().is_some()) {
+            return;
+        }
+        let own: Vec<Vec<u8>> = self.set_changes.own().map(<[u8]>::to_vec).collect();
+        for entry in &own {
+            if let Some(Ok(change)) = entry
+                .get(1..)
+                .map(|b| decode_exact::<SetChange>(b, DecodeLimits::new(0, 0)))
+            {
+                let _ = self.transport.broadcast(&ConsensusMsg::SetChange(change));
+            }
+        }
+        if !own.is_empty() {
+            self.set_change_gossip_at = Some(now + SET_CHANGE_REGOSSIP);
+        }
+    }
+
+    /// D-173: the executed epoch, its set in set order, and the pending set.
+    fn validators_json(&self) -> Option<serde_json::Value> {
+        let system = self.executor.system()?;
+        let entries = |v: &[sagittarius_types::ValidatorEntry]| -> Vec<serde_json::Value> {
+            v.iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "id": crate::api::hex(e.id.as_bytes()),
+                        "public_key": crate::api::hex(e.public_key.as_bytes()),
+                        "power": e.voting_power.get(),
+                    })
+                })
+                .collect()
+        };
+        Some(serde_json::json!({
+            "epoch": system.epoch().get(),
+            "height": self.executor.applied_height().get(),
+            "validators": entries(system.current()),
+            "pending": system.pending().map(entries),
+        }))
+    }
+
     fn request(&mut self, request: ApiRequest) {
         match request {
             ApiRequest::Submit { bytes, reply } => {
@@ -1032,6 +1289,21 @@ impl Runtime<'_> {
                     certified: self.status.certified,
                 };
                 let _ = reply.send(crate::reads::answer(&view, &read));
+            }
+            ApiRequest::SetChange { entry, reply } => {
+                let result = self.admit_set_change(&entry, true);
+                if result == Ok(Admission::Accepted) {
+                    self.gossip_set_changes(Instant::now());
+                }
+                let _ = reply.send(result.map(|admission| {
+                    (
+                        admission,
+                        crate::set_change::entry_next_epoch(&entry).unwrap_or(0),
+                    )
+                }));
+            }
+            ApiRequest::Validators { reply } => {
+                let _ = reply.send(self.validators_json());
             }
             ApiRequest::Certificate { height, reply } => {
                 let _ = reply.send(self.store.state_cert(Height::new(height)).ok().flatten());
@@ -1096,25 +1368,46 @@ impl Runtime<'_> {
 
     /// D-84: a sync answer reaches the reducer only from the peer asked.
     /// State votes and checkpoint requests are handled here (D-127, D-130).
+    /// Any node may connect (D-170): consensus messages count only from the
+    /// set of the epoch they name, and sync answers are budgeted per peer.
     fn receive(&mut self, inbound: Inbound) -> Result<(), NodeError> {
         // D-151 B3: consensus messages count only in their own epoch; the
         // next epoch's wait until this node starts it.
         if let Some(epoch) = inbound.msg.epoch() {
-            let current = self.state_epoch();
-            if self.retired || epoch < current {
+            let current = self.store.epoch();
+            if !self.may_speak(epoch, &inbound.from) {
+                return Ok(());
+            }
+            if epoch < current {
+                // D-169: a validator still in an epoch that closed here,
+                // perhaps one outside the next set, which hears nothing of
+                // it: tell it, with a message of this epoch, so it syncs up
+                // to the boundary. Budgeted like a sync answer.
+                if self.serve.allow(inbound.from, false, Instant::now()) {
+                    let hint = ConsensusMsg::NewView(sagittarius_types::NewView {
+                        view: Round::new(1),
+                        high_qc: sagittarius_types::ParentCertificate::EpochStart(current),
+                    });
+                    let _ = self.transport.send(&inbound.from, &hint);
+                }
                 return Ok(());
             }
             if epoch > current {
                 // A later epoch's message also tells the current reducer
                 // that its epoch closed: it syncs up to its boundary.
-                self.pending.push_back(Input::Message {
-                    from: inbound.from,
-                    msg: inbound.msg.clone(),
-                    now: wall_clock(),
-                });
+                if self.consensus.is_some() {
+                    self.pending.push_back(Input::Message {
+                        from: inbound.from,
+                        msg: inbound.msg.clone(),
+                        now: wall_clock(),
+                    });
+                }
                 if epoch.get() == current.get() + 1 && self.next_epoch.len() < NEXT_EPOCH_BUFFER {
                     self.next_epoch.push_back(inbound);
                 }
+                return Ok(());
+            }
+            if self.consensus.is_none() {
                 return Ok(());
             }
         }
@@ -1129,7 +1422,15 @@ impl Runtime<'_> {
                 return Ok(());
             }
             ConsensusMsg::StateVote(vote) => return self.on_state_vote(vote),
+            ConsensusMsg::SetChange(change) => {
+                self.on_set_change(change);
+                return Ok(());
+            }
             ConsensusMsg::SnapshotRequest(request) => {
+                if !self.serve.allow(from, true, Instant::now()) {
+                    self.status.serve_refused += 1;
+                    return Ok(());
+                }
                 let response = crate::checkpoint_sync::offer(&self.store, self.genesis, request);
                 if response.offer.is_some() {
                     tracing::info!(to = %from, "serving a certified checkpoint");
@@ -1140,15 +1441,38 @@ impl Runtime<'_> {
                 return Ok(());
             }
             ConsensusMsg::SnapshotResponse(_) => return Ok(()),
+            ConsensusMsg::SyncRequest(request) => {
+                if !self.serve.allow(from, false, Instant::now()) {
+                    self.status.serve_refused += 1;
+                    return Ok(());
+                }
+                // A follower answers committed ranges from its store; a
+                // validator's reducer answers both kinds.
+                if self.consensus.is_none() {
+                    if let SyncKind::Committed { .. } = request.kind {
+                        self.serve_committed(from, request);
+                    }
+                    return Ok(());
+                }
+            }
+            ConsensusMsg::SyncResponse(r) => {
+                if !self.fetches.answer(FetchId::new(r.request_id.get()), from) {
+                    return Ok(());
+                }
+                if self.follow.fetch == Some(FetchId::new(r.request_id.get())) {
+                    let ConsensusMsg::SyncResponse(r) = msg else {
+                        return Ok(());
+                    };
+                    return self.on_followed(from, &r);
+                }
+            }
             ConsensusMsg::Proposal(p) => self.mempool.observe_proposal(
                 p.block.payload.transactions.iter().map(Vec::as_slice),
                 p.block.header.round,
             ),
             _ => {}
         }
-        if let ConsensusMsg::SyncResponse(r) = &msg
-            && !self.fetches.answer(FetchId::new(r.request_id.get()), from)
-        {
+        if self.consensus.is_none() {
             return Ok(());
         }
         self.pending.push_back(Input::Message {
@@ -1156,6 +1480,168 @@ impl Runtime<'_> {
             msg,
             now: wall_clock(),
         });
+        Ok(())
+    }
+
+    /// D-170: whether `from` is in the set of `epoch`, as far as this node
+    /// knows it: the current epoch's from the store, the next one's from
+    /// execution (the pending set, or the same validators).
+    fn may_speak(&self, epoch: EpochNumber, from: &ValidatorId) -> bool {
+        if let Some(validator) = self.store.validator_of(epoch) {
+            return validator.certs().set().index_of(from).is_some();
+        }
+        if epoch.get() != self.store.epoch().get() + 1 {
+            return true; // further ahead: dropped later, never buffered
+        }
+        self.executor
+            .system()
+            .is_none_or(|system| system.next_validators().iter().any(|v| v.id == *from))
+    }
+
+    /// Answers a committed-range request from the store (D-66).
+    fn serve_committed(&mut self, to: ValidatorId, request: &SyncRequest) {
+        let mut response = serve_committed(&self.store, request, self.genesis.limits());
+        if !response.blocks.is_empty() {
+            self.status.ranges_served += 1;
+        }
+        self.attach_certificates(&mut response);
+        let _ = self
+            .transport
+            .send(&to, &ConsensusMsg::SyncResponse(response));
+    }
+
+    /// D-153: asks a connected peer for the committed range above the
+    /// finalized tip; the answer comes to [`Self::on_followed`].
+    fn poll(&mut self) {
+        if self.consensus.is_some() || self.follow.fetch.is_some() {
+            return;
+        }
+        let Ok((tip, _)) = self.store.finalized_tip() else {
+            return;
+        };
+        let Some(from_height) = tip.checked_next() else {
+            return;
+        };
+        self.follow.next += 1;
+        let fetch = FetchId::new(FOLLOW_FETCH | self.follow.next);
+        self.follow.fetch = Some(fetch);
+        self.status.range_fetches += 1;
+        self.fetch(
+            fetch,
+            SyncKind::Committed {
+                from_height,
+                max: self.genesis.limits().max_sync_blocks,
+            },
+        );
+    }
+
+    /// D-153: a follower's committed range: checked against the finalized
+    /// tip under the epoch's set, made final in the store, executed, and the
+    /// next epoch begun at its boundary. Then the next poll: at once after
+    /// progress, else after 4Δ.
+    fn on_followed(&mut self, from: ValidatorId, response: &SyncResponse) -> Result<(), NodeError> {
+        self.follow.fetch = None;
+        let (height, id) = self.store.finalized_tip()?;
+        let tip = ParentRef {
+            id,
+            height,
+            round: Round::ZERO,
+            timestamp: Millis::ZERO,
+        };
+        let checked =
+            sagittarius_consensus::verify_committed(self.store.validator(), &tip, response);
+        let committed = match checked {
+            Ok(committed) => committed,
+            Err(e) => {
+                if !response.blocks.is_empty() {
+                    tracing::warn!(from = %from, reason = %e, "committed range refused");
+                }
+                self.follow.poll_at = Some(Instant::now() + 4 * self.delta());
+                return Ok(());
+            }
+        };
+        for block in &committed.blocks {
+            self.store.insert_validated(block.clone())?;
+        }
+        if committed.proof.bridge.is_empty() {
+            self.store.index_qc(committed.proof.tip_qc.clone())?;
+        }
+        self.follow.commits += 1;
+        let ids: Vec<BlockId> = committed.blocks.iter().map(ValidatedBlock::id).collect();
+        self.store.finalize(
+            CommitId::new(self.follow.commits),
+            &ids,
+            committed.proof.clone(),
+        )?;
+        self.status.commits += 1;
+        self.execute_finalized(&committed.blocks)?;
+        self.take_certificates(&response.certificates)?;
+        let last = committed
+            .blocks
+            .last()
+            .map_or(tip, ValidatedBlock::as_parent);
+        tracing::debug!(height = last.height.get(), from = %from, "followed");
+        self.follow.poll_at = Some(Instant::now());
+        if self.store.validator().boundary() == Some(last.height) {
+            self.begin_next_epoch(last)?;
+        }
+        Ok(())
+    }
+
+    /// D-177: on version 2, a response with blocks carries the stored state
+    /// certificates at certified heights from [`CERT_LOOKBACK`] below its
+    /// first block up to its last, in height order and within the response
+    /// cap, so a follower also gets certificates that formed after it took
+    /// their heights.
+    fn attach_certificates(&self, response: &mut SyncResponse) {
+        let wire = self.genesis.wire();
+        if !wire.is_v2() {
+            return;
+        }
+        let heights = response.blocks.iter().map(|b| b.header.height.get());
+        let (Some(low), Some(high)) = (heights.clone().min(), heights.max()) else {
+            return;
+        };
+        let cap = self.genesis.limits().max_sync_response_bytes();
+        let mut size = response.to_canonical_bytes().len() as u64 + 4;
+        let first = low.saturating_sub(CERT_LOOKBACK).max(1);
+        for height in (first..=high).filter(|h| is_certified_height(Height::new(*h))) {
+            let Ok(Some(bytes)) = self.store.state_cert(Height::new(height)) else {
+                continue;
+            };
+            let Ok(cert) = decode_exact_with::<StateCertificate>(&bytes, &wire) else {
+                continue;
+            };
+            size += bytes.len() as u64;
+            if size > cap {
+                break;
+            }
+            response.certificates.push(cert);
+        }
+    }
+
+    /// D-177: the certificates a committed range carried, once its blocks
+    /// are executed: each verified under its epoch's set, for a height this
+    /// node finalized with the same block, compared with this node's own
+    /// root there and stored.
+    fn take_certificates(&mut self, certificates: &[StateCertificate]) -> Result<(), NodeError> {
+        for cert in certificates {
+            let height = cert.claim.height;
+            // Executed as soon as final (D-172), so a finalized height is an
+            // executed one.
+            if self.store.finalized_at(height)? != Some(cert.claim.block_id) {
+                continue;
+            }
+            let Some(validator) = self.store_validator(cert.epoch) else {
+                continue;
+            };
+            let Ok(verified) = validator.certs().verify_state_cert(cert) else {
+                self.status.certificates_refused += 1;
+                continue;
+            };
+            let outcome = self.certifier.received(verified);
+            self.on_certified(outcome)?;
+        }
         Ok(())
     }
 
@@ -1177,6 +1663,10 @@ impl Runtime<'_> {
             // D-152: the set execution chose for the next epoch.
             next_set_hash: self.executor.boundary_set_hash(block.height()),
         };
+        // Every node compares its own root with the certificate (D-177:
+        // followers too); a member also signs it.
+        let outcome = self.certifier.own(claim);
+        self.on_certified(outcome)?;
         // D-151 B3: signed by the block's epoch's validators.
         let epoch = block.header().epoch;
         if self
@@ -1187,8 +1677,6 @@ impl Runtime<'_> {
         }
         let vote = StateVote::sign(self.signer, *self.genesis.context(), epoch, claim, self.me);
         let _ = self.transport.broadcast(&ConsensusMsg::StateVote(vote));
-        let outcome = self.certifier.own(claim);
-        self.on_certified(outcome)?;
         self.on_state_vote(&vote)
     }
 
@@ -1258,9 +1746,14 @@ impl Runtime<'_> {
         }
     }
 
-    /// The epoch this node's reducer runs.
-    fn state_epoch(&self) -> EpochNumber {
-        self.engine.validator().certs().set().epoch()
+    /// D-170: broadcasts reach the current epoch's validators.
+    fn audience(&self) {
+        let set = self.store.validator().certs().set();
+        self.transport.set_audience(
+            set.validators()
+                .iter()
+                .map(sagittarius_types::Validator::id),
+        );
     }
 
     fn delta(&self) -> Duration {
@@ -1271,11 +1764,14 @@ impl Runtime<'_> {
     /// arms its 4Δ deadline (D-68, D-84). With no peer connected, the fetch
     /// simply fails at its deadline, so retries are paced.
     fn fetch(&mut self, fetch: FetchId, kind: SyncKind) {
+        // A validator asks its epoch's validators, who also have the block
+        // tree; a follower asks any connected node (D-153).
+        let set = self.store.validator().certs().set();
         let connected: Vec<ValidatorId> = self
-            .peers
-            .iter()
-            .filter(|p| self.transport.stats(p).is_some_and(|s| s.connected))
-            .copied()
+            .transport
+            .connected()
+            .into_iter()
+            .filter(|p| self.consensus.is_none() || set.index_of(p).is_some())
             .collect();
         let peer = Fetches::choose(fetch, &connected);
         if let Some(peer) = peer {
@@ -1367,20 +1863,43 @@ impl Runtime<'_> {
     /// known gives an empty ancestry: the payload may then repeat a nonce (a
     /// stale receipt), never skip one.
     fn reap_batch(&mut self, request: RequestId, parent: &BlockId, max_txs: u32, max_bytes: u32) {
-        let tree = self.state.tree();
+        let Some(consensus) = &self.consensus else {
+            return;
+        };
+        let tree = consensus.state.tree();
         let ancestry: Vec<&ValidatedBlock> = tree
             .commit_path(parent)
             .map(|path| path.iter().filter_map(|id| tree.get(id)).collect())
             .unwrap_or_default();
+        // D-173: a set change for the executed epoch goes first while none
+        // is pending; a copy in a later block is refused as already pending
+        // (D-162).
+        let change = self
+            .executor
+            .system()
+            .filter(|_| max_txs > 0)
+            .and_then(|s| {
+                self.set_changes
+                    .for_block(s.epoch().get(), s.pending().is_some())
+            })
+            .map(<[u8]>::to_vec);
+        let (max_txs, max_bytes) = match &change {
+            Some(entry) => (
+                max_txs.saturating_sub(1),
+                max_bytes.saturating_sub(u32::try_from(entry.len()).unwrap_or(u32::MAX)),
+            ),
+            None => (max_txs, max_bytes),
+        };
         let txs = self.mempool.reap(
             usize::try_from(max_txs).unwrap_or(usize::MAX),
             usize::try_from(max_bytes).unwrap_or(usize::MAX),
-            self.state.current_view(),
+            consensus.state.current_view(),
             ancestry
                 .iter()
                 .flat_map(|b| b.payload().transactions().iter().map(Vec::as_slice)),
         );
-        let payload = Payload::new(txs)
+        let entries: Vec<Vec<u8>> = change.into_iter().chain(txs).collect();
+        let payload = Payload::new(entries)
             .validate(self.genesis.limits())
             .unwrap_or_else(|_| self.empty.clone());
         self.pending
@@ -1390,6 +1909,13 @@ impl Runtime<'_> {
     fn apply(&mut self, effect: Effect) -> Result<(), NodeError> {
         match effect {
             Effect::Send { to, msg } => {
+                let msg = match msg {
+                    ConsensusMsg::SyncResponse(mut response) => {
+                        self.attach_certificates(&mut response);
+                        ConsensusMsg::SyncResponse(response)
+                    }
+                    msg => msg,
+                };
                 let _ = self.transport.send(&to, &msg);
             }
             Effect::Broadcast(msg) => self.broadcast(&msg),
@@ -1407,15 +1933,7 @@ impl Runtime<'_> {
                 tracing::info!(from = from_height.get(), max, "fetching a committed range");
                 self.fetch(fetch, SyncKind::Committed { from_height, max });
             }
-            Effect::ServeCommitted { to, request } => {
-                let response = serve_committed(&self.store, &request, self.genesis.limits());
-                if !response.blocks.is_empty() {
-                    self.status.ranges_served += 1;
-                }
-                let _ = self
-                    .transport
-                    .send(&to, &ConsensusMsg::SyncResponse(response));
-            }
+            Effect::ServeCommitted { to, request } => self.serve_committed(to, &request),
             Effect::RequestBatch {
                 request,
                 parent,
@@ -1446,19 +1964,7 @@ impl Runtime<'_> {
             }
             Effect::PersistFinality { commit, record } => self.persist_finality(commit, &record)?,
             Effect::ApplyCommitted { commit, blocks } => {
-                let mut last = None;
-                for block in &blocks {
-                    let result = self
-                        .executor
-                        .apply_committed(block)
-                        .map_err(|e| NodeError::Execution(e.to_string()))?;
-                    self.status.state_root = Some(result.state_root);
-                    self.record_committed(block, &result);
-                    self.checkpoint(block.height())?;
-                    self.certify_own(block, &result)?;
-                    last = Some(result);
-                }
-                if let Some(result) = last {
+                if let Some(result) = self.execute_finalized(&blocks)? {
                     self.pending
                         .push_back(Input::ExecutionApplied(commit, result));
                 }
@@ -1467,14 +1973,42 @@ impl Runtime<'_> {
                 tracing::error!(?evidence, "halted on conflicting certificates (H1)");
                 self.status.halted = true;
             }
-            Effect::EpochClosed { closing } => self.next_epoch(closing)?,
+            Effect::EpochClosed { closing } => self.begin_next_epoch(closing)?,
         }
         Ok(())
     }
 
+    /// Executes finalized blocks in order: index, checkpoint, and sign the
+    /// state root at certified heights; the last block's result.
+    fn execute_finalized(
+        &mut self,
+        blocks: &[ValidatedBlock],
+    ) -> Result<Option<ExecutionResult>, NodeError> {
+        let mut last = None;
+        for block in blocks {
+            let result = self
+                .executor
+                .apply_committed(block)
+                .map_err(|e| NodeError::Execution(e.to_string()))?;
+            self.status.state_root = Some(result.state_root);
+            self.record_committed(block, &result);
+            self.checkpoint(block.height())?;
+            self.certify_own(block, &result)?;
+            last = Some(result);
+        }
+        // D-173: a change is proposed only for the epoch it names, and only
+        // while none is pending.
+        if let Some(system) = self.executor.system() {
+            self.set_changes
+                .prune(system.epoch().get(), system.pending().is_some());
+        }
+        Ok(last)
+    }
+
     /// D-165: the closing block is final and executed; begin the next epoch
-    /// with the set execution chose, at view 0 on the closing block.
-    fn next_epoch(&mut self, closing: ParentRef) -> Result<(), NodeError> {
+    /// with the set execution chose, at view 0 on the closing block: as a
+    /// validator if this node is in the set, else as a follower (D-153).
+    fn begin_next_epoch(&mut self, closing: ParentRef) -> Result<(), NodeError> {
         if self.executor.applied_height() != closing.height {
             return Err(NodeError::Execution(format!(
                 "epoch closed at {} before execution reached it",
@@ -1493,37 +2027,34 @@ impl Runtime<'_> {
         self.pending.clear();
         self.timers.clear();
         self.fetches = Fetches::default();
+        self.follow = Follow::default();
         self.status.epoch = set.epoch().get();
-        let Ok(config) = SafetyConfig::new(*self.genesis.context(), &set, self.me) else {
-            tracing::warn!(
-                epoch = set.epoch().get(),
-                "not in the next epoch's set: consensus stops here"
-            );
-            self.retired = true;
-            self.next_epoch.clear();
-            return Ok(());
-        };
-        let recovered = SafetyRules::recover(config, validator.certs(), &self.journal.recover()?)
-            .map_err(|e| NodeError::Recovery(format!("safety journal: {e}")))?;
+        self.audience();
         let root = ParentRef {
             round: Round::ZERO,
             ..closing
         };
-        self.state = ConsensusState::for_epoch(
-            recovered,
-            validator.certs().root_certificate(),
-            root,
-            *self.genesis.timing(),
-            TreeLimits::for_protocol(self.genesis.limits()),
-        )
-        .map_err(|e| NodeError::Recovery(e.to_string()))?;
-        self.engine = Engine::new(&validator, EpochLeaders::of(&set));
+        let was = self.consensus.is_some();
+        self.consensus = consensus_for(self.genesis, &validator, self.me, &self.journal, root)?
+            .map(|(engine, state)| Consensus { engine, state });
         tracing::info!(
             epoch = set.epoch().get(),
             root = closing.height.get(),
             validators = set.len(),
+            validating = self.consensus.is_some(),
             "epoch started"
         );
+        if self.consensus.is_none() {
+            if was {
+                tracing::warn!(
+                    epoch = set.epoch().get(),
+                    "not in the epoch's set: following from here (D-153)"
+                );
+            }
+            self.next_epoch.clear();
+            self.follow.poll_at = Some(Instant::now());
+            return Ok(());
+        }
         self.pending.push_back(Input::Start);
         for inbound in std::mem::take(&mut self.next_epoch) {
             self.receive(inbound)?;
@@ -1615,6 +2146,38 @@ mod tests {
             "final"
         );
         assert_eq!(index.order.len(), 1);
+    }
+
+    /// D-170: each peer has its own budgets: a burst, then a refusal, then
+    /// tokens again as time passes; checkpoint offers are scarcer.
+    #[test]
+    fn serve_budgets_are_per_peer_and_refill() {
+        let (a, b) = (
+            ValidatorId::new(Digest::new([1; 32])),
+            ValidatorId::new(Digest::new([2; 32])),
+        );
+        let now = Instant::now();
+        let mut limits = ServeLimits::default();
+        for _ in 0..SYNC_BURST {
+            assert!(limits.allow(a, false, now));
+        }
+        assert!(!limits.allow(a, false, now), "the burst is spent");
+        assert!(limits.allow(b, false, now), "another peer has its own");
+        assert!(limits.allow(a, true, now), "offers have their own budget");
+        assert!(limits.allow(a, true, now));
+        assert!(!limits.allow(a, true, now));
+        // 64 a second: one more after about 16 ms, a full burst after a second.
+        let later = now + Duration::from_millis(20);
+        assert!(limits.allow(a, false, later));
+        assert!(!limits.allow(a, false, later));
+        let much_later = now + Duration::from_secs(2);
+        for _ in 0..SYNC_BURST {
+            assert!(limits.allow(a, false, much_later));
+        }
+        assert!(!limits.allow(a, false, much_later), "never above the burst");
+        // Offers: four a minute.
+        assert!(!limits.allow(a, true, now + Duration::from_secs(10)));
+        assert!(limits.allow(a, true, now + Duration::from_secs(16)));
     }
 
     /// D-138: on a version 2 chain the index keeps each block's time.

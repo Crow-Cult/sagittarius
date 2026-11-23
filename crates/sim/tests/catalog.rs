@@ -55,6 +55,36 @@ fn the_scenario_matrix_passes_and_renders_the_report() {
             "{name}"
         );
     }
+    // E6.5: membership changes take effect at the boundary. Members are
+    // genesis keys by index, then the followers'; every member of epoch 1
+    // proposed in it, and no removed one did.
+    for (name, members) in [
+        ("epoch-add", vec![vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]),
+        ("epoch-remove", vec![vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3]]),
+        (
+            "epoch-replace-key",
+            vec![vec![0, 1, 2, 3], vec![0, 1, 2, 4]],
+        ),
+        (
+            "epoch-partition",
+            vec![vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]],
+        ),
+        (
+            "epoch-byzantine-outgoing",
+            vec![vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3]],
+        ),
+    ] {
+        let entry = catalog
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} ran"));
+        let mut sets = entry.outcome.epoch_members.clone();
+        for set in &mut sets {
+            set.sort_unstable();
+        }
+        assert_eq!(sets, members, "{name}");
+        assert_eq!(entry.outcome.epoch_proposers[1], members[1], "{name}");
+    }
     // D-168: a commit above the boundary finalized only up to it.
     let handoff = catalog.iter().find(|e| e.name == "epoch-crashes").unwrap();
     assert!(handoff.outcome.bridged > 0, "{:?}", handoff.outcome);

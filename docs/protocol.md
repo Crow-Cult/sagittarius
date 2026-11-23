@@ -337,7 +337,8 @@ CertificateProof   = 0x00 ‖ signature [64] × popcount(signers)   (individual 
 QuorumCertificate  = epoch u64 ‖ view u64 ‖ block_id [32] ‖ signers SignerBitmap ‖ proof
 TimeoutCertificate = epoch u64 ‖ view u64 ‖ signers SignerBitmap ‖ proof
 ParentCertificate  = 0x00 (genesis) | 0x01 ‖ QuorumCertificate
-                     | 0x02 ‖ epoch u64   (EpochStart, epoch > 0; version 2, D-166)
+                     | 0x02 ‖ epoch u64   (EpochStart, epoch > 0; version 2, D-166;
+                                          versions 0 and 1 refuse the tag)
 
 BlockHeader = parent_id [32] ‖ height u64 ‖ round u64 ‖ epoch u64 ‖ proposer [32]
               ‖ payload_hash [32] ‖ justify ParentCertificate
@@ -480,6 +481,8 @@ transaction must fit in `max_tx_bytes`.
 SyncRequest  = request_id u64 ‖ (0x00 ‖ block_id [32] ‖ max u32       ancestors
                                | 0x01 ‖ from_height u64 ‖ max u32)    committed range
 SyncResponse = request_id u64 ‖ blocks Vec<Block> ‖ tip_qc Option<QuorumCertificate>
+               [‖ certificates Vec<StateCertificate>]   (version 2, D-177: present
+               only when not empty, at most max_sync_blocks)
 Block        = BlockHeader ‖ Payload
 
 ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 TimeoutMsg | 0x03 TimeoutCertificate
@@ -487,6 +490,8 @@ ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 TimeoutMsg | 0x03 TimeoutCertifi
              | 0x07 Transactions (Payload; D-87: client transactions, not consensus data)
              | 0x08 StateVote | 0x09 SnapshotRequest | 0x0A SnapshotResponse
                (D-127, D-130: outside consensus; the reducer ignores them)
+             | 0x0B SetChange (version 2, D-173: a gossiped set-change entry without
+               its kind byte; outside consensus)
 ```
 
 An ancestors request asks for `block_id` and up to `max - 1` of its ancestors,
@@ -521,9 +526,11 @@ StateStatement   = context ‖ epoch u64 ‖ StateClaim
 signature        = Ed25519(BLAKE3(StateSignature domain, StateStatement))
 StateVote        = epoch u64 ‖ StateClaim ‖ voter [32] ‖ signature [64]
 StateCertificate = epoch u64 ‖ StateClaim ‖ signers SignerBitmap ‖ proof   (as a QC's)
-SnapshotRequest  = request_id u64 ‖ above u64
+SnapshotRequest  = request_id u64 ‖ above u64 ‖ epoch u64 (version 2, D-171)
 SnapshotResponse = request_id u64 ‖ (0x00 | 0x01 ‖ StateCertificate ‖ snapshot Bytes
-                   ‖ blocks Vec<Block> ‖ tip_qc QuorumCertificate)
+                   ‖ blocks Vec<Block> ‖ tip_qc QuorumCertificate
+                   ‖ epochs Vec<EpochLink> (version 2, at most 1,024))
+EpochLink        = StateCertificate (at a boundary) ‖ next validators Vec<ValidatorEntry>
 ```
 
 Heights divisible by `CERTIFY_EVERY = 10` are certified (D-128). After
@@ -548,6 +555,16 @@ history with the range. At start-up a node asks connected peers in turn for
 a checkpoint more than `snapshot_sync_gap` above its tip and takes the first
 that checks.
 
+On version 2 chains the request names the epoch the asker holds, and the offer
+proves each later epoch's set up to the checkpoint's (D-171): link `e` is the
+state certificate at `e`'s boundary, signed by `e`'s set, and the set its
+`next_set_hash` names. The asker checks the links in order from its own set,
+then the checkpoint and its range under the checkpoint epoch's set (the range
+ends at the boundary, with its bridge, when the checkpoint is one), and records
+the epochs with the new base in one transaction. A checkpoint at a boundary
+leaves it at the start of the next epoch, rooted at the closing block. It
+refuses a link that contradicts an epoch it already holds.
+
 ### Transport (D-75 to D-77)
 
 ```text
@@ -563,16 +580,22 @@ transport  = (u16 length ‖ Noise ciphertext)*, at most 65 535 bytes each; plai
 frame      = u32 length (big-endian) ‖ ConsensusMsg
 ```
 
-A peer is accepted only if its consensus key is in the validator set and the
-signature covers the Noise static key it proved in the handshake; that
-validator is the sender of every message on the session. Each frame's length
+A peer is accepted if the signature covers the Noise static key it proved in
+the handshake for this chain; its ID, derived from its key as validator IDs
+are, is the sender of every message on the session. Any node may connect: the
+node counts consensus messages only from the set of the epoch they name, and
+answers sync and checkpoint requests within per-peer budgets (D-170). Each frame's length
 is checked against the cap for its tag (the first body byte) before the body is
 read: a proposal is bounded by `max_block_bytes` plus an entry TC, a sync
 response by the cap above, and the other kinds by their fixed worst case at 128
 validators. An unknown tag, an oversized frame, or a body that does not decode
 exactly closes the session.
 
-Delivery is per-session ordered and best effort. The lower validator ID dials.
+Delivery is per-session ordered and best effort. A node dials every peer it
+has an address for; when both of a pair dial, both keep the session the lower
+ID dialed, and the higher waits up to a second before dialing. Peers are added
+as they connect, up to 256 (D-170). Broadcasts reach the current epoch's
+validators.
 Each peer has a bounded outbound queue that outlives sessions (a send into a
 full queue is dropped and counted) and a bounded inbound lane (a peer whose
 lane is full is not read, so TCP pushes back on it alone). Frames being written
@@ -626,7 +649,8 @@ starts the next epoch at view 0 on top of that block (D-135).
 ### Epochs
 
 - Genesis fixes `epoch_length` L, a multiple of the checkpoint interval (1,000)
-  and so of `CERTIFY_EVERY` (10). Default 10,000; tests use 1,000 (D-150).
+  and so of `CERTIFY_EVERY` (10). Default 10,000; tests, the devnet and the baseline
+  use 1,000 (D-150, D-174). New chains are version 2 unless asked otherwise (D-174).
 - Epoch e covers heights e·L + 1 to (e + 1)·L. Its boundary height is
   H_e = (e + 1)·L. Epoch 0 starts on the genesis block.
 - Every boundary runs the handoff, whether or not the set changed: epoch e + 1
@@ -655,6 +679,14 @@ SetChangeStatement = context ‖ epoch u64 ‖ next_epoch u64 ‖ set_hash [32]
   (`W − ⌊(W − 1)/3⌋`, `quorum_threshold`) and `next_epoch = e + 1`.
 - Anyone may submit one; it needs no sender, nonce or fee. There is no
   governance or administrator key.
+- Submission (D-173): `sagittarius-node set-change propose | sign | submit` carries
+  the statement between the current validators, who each sign offline, and posts the
+  assembled entry to `POST /set-change`. A node checks it with the execution rules
+  below against its executed state, gossips an accepted entry once as
+  `ConsensusMsg::SetChange` (receivers check it the same way and never forward it),
+  holds at most 8, and puts the one for the next epoch first in its proposals while
+  no set is pending. The node an operator submitted to re-sends that entry every 2 s
+  until a set is pending; a re-submission after inclusion answers `pending` (D-176).
 - Execution (both applications): the first valid set change for e + 1
   committed at a height of epoch e (at most H_e) becomes the pending set; any
   later one for the same epoch is refused (`AlreadyPending`), as is one for any
@@ -686,7 +718,8 @@ Model-checked in `spec/tla/Epochs.tla` (rules B1 to B3):
   leader schedule uses S_{e+1} and its set hash (D-13 already hashes the set).
 
 A validator of epoch e stops proposing, voting and sending timeouts in epoch e
-once it holds a closing proof; it keeps answering sync for epoch e. A validator of epoch e + 1 acts in it
+once it holds a closing proof, after broadcasting once, in a `NewView`, the QC
+that committed the closing block (D-178); it keeps answering sync for epoch e. A validator of epoch e + 1 acts in it
 once it has executed T_e, which tells it S_{e+1}: the runtime records the handoff
 in its store and starts a new reducer for epoch e + 1 rooted at T_e (D-165).
 Messages name their epoch; a node drops earlier epochs' messages, buffers the
@@ -723,6 +756,20 @@ validator at the start of the first epoch whose set contains its key. A
 validator leaving the set becomes a follower and keeps serving sync. Followers
 are also the base for a read gateway (W1).
 
+A follower has no reducer (D-172). It asks a connected peer for the committed
+range above its finalized tip, one request at a time, and checks the answer as
+range sync does but without a block tree: every block anchored by the last
+block's QC, the last block's justify a QC for its parent in the view before
+(C1), nothing above the epoch's boundary made final. It stores and executes the
+blocks, begins the next epoch itself at a boundary, and asks again at once, or
+after 4Δ when nothing new came. A node that hears a message of an earlier epoch
+from a member of that epoch answers, within its budget, with a `NewView` of its
+own epoch (`EpochStart`), so a validator that left the set and missed the
+closing commit range-syncs to the boundary (D-169). The committed ranges a follower
+pulls carry the state certificates of their heights (D-177): it verifies each under
+its epoch's set, compares it with its own root and stores it, so it serves
+certificates and checkpoints like a validator.
+
 ### Fault assumption across epochs
 
 Each epoch's safety needs Byzantine power below a third of that epoch's set for
@@ -734,9 +781,11 @@ checkpoint (weak subjectivity). Slashing and evidence for this are later work.
 
 ### Required cases (verification review, 2026-11-10)
 
-- Cross-epoch replay: B3; tested in E6.4.
+- Cross-epoch replay: B3; tested in E6.4, and under a different set at the M6
+  exit gate.
 - A live set change accepted only as the specified set-change entry, with a
-  quorum of the outgoing set: D-149; tested in E6.3.
+  quorum of the outgoing set: D-149; tested in E6.3; nodes apply the same checks to
+  submitted and gossiped entries (D-173, E6.5).
 
 ## Safety model check
 
@@ -781,6 +830,11 @@ same distinct-state counts (15 min 50 s and 32 min), and every negative control 
 reports its violation. At the M5 exit gate the same day, the full set, run alone,
 gave the recorded counts for all three passing configurations (`equal` in 1 h 50 min,
 `weighted` in 30 min 58 s, `heavy` in 15 min 37 s) and every expected violation.
+At the M6 exit gate (2026-11-22, the same container, run alone apart from test
+builds in `heavy`'s first minutes) all twelve
+configurations gave their expected outcome with the recorded distinct-state counts:
+`equal` in 2 h 11 min, `weighted` in 36 min 37 s, `heavy` in 20 min 35 s, `epochs` in 11 min 17 s, and all eight negative controls and
+witnesses.
 
 Both weighted configurations put Byzantine power at the bound `(W-1)/3`. The
 four-validator weighted set stops at 5 views: its weights leave only two

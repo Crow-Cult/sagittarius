@@ -5,7 +5,7 @@ The first milestone is a Byzantine fault tolerant (BFT) consensus MVP: validator
 agree on an ordered sequence of blocks, with deterministic execution and replay.
 The matching engine will be a separate, later execution module.
 
-Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 in progress: the [spot order book](docs/orderbook.md) is specified, built, and running on the devnet and in the simulator, with validator-certified state roots, certified checkpoint sync, and read endpoints for books, accounts and trades**. The stack is Rust.
+Status: **M0 to M3 complete: the consensus MVP passes its adversarial simulator ([M3 acceptance report](docs/m3-acceptance.md)); M4 complete: a durable multi-process devnet with transport, storage, sync and recovery, mempool, the node binary, leader reputation, and a performance baseline that meets every target set beforehand; M5 complete: the [spot order book](docs/orderbook.md) is specified, built, and running on the devnet and in the simulator, with validator-certified state roots, certified checkpoint sync, and read endpoints for books, accounts and trades; M6 complete: epochs with live validator-set changes and block timestamps (protocol version 2, the default for new chains)**. The stack is Rust.
 The consensus protocol is pipelined HotStuff-2; its safety rules are model-checked
 with TLA+ and TLC (`spec/tla/`). The domain types, certificate and block
 validation, genesis, wire messages, the logical pacemaker, the crash-safe
@@ -61,7 +61,8 @@ spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour f
 cargo run -p sagittarius-sim --release -- all      # the M3 demo: every scenario and saved fault trace
 cargo run -p sagittarius-sim --release -- list     # scenarios; also: run NAME [--seed N] [--save PATH],
                                                    # replay PATH, sweep NAME --seeds N, minimize PATH
-python3 scripts/devnet.py                          # four validator processes on the exchange; kill, restart, and check (--app key-value for the toy)
+python3 scripts/devnet.py                          # four validator processes on the exchange; kill, restart, and check (--app key-value for the toy);
+                                                   # on version 2 (the default) a fifth process joins and v3 leaves at the boundary
 python3 scripts/devnet.py --keep                   # the same, left running (endpoints are printed)
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
 ```
@@ -74,6 +75,9 @@ sagittarius-node genesis --out genesis.hex --validator <consensus public key>:1 
 sagittarius-node run --config v0/node.toml         # see crates/node/src/config.rs for the fields
 sagittarius-node tx --genesis genesis.hex --key client/consensus.key --nonce 0 --place 0:bid:6500000:1:gtc
 curl -s localhost:26700/status; curl -s localhost:26700/metrics
+sagittarius-node set-change propose --genesis genesis.hex --api 127.0.0.1:26700 --validator <key>:1 ... --out change.json   # D-173
+sagittarius-node set-change sign --genesis genesis.hex --change change.json --key v0/keys/consensus.key --out v0.sig   # each current validator
+sagittarius-node set-change submit --genesis genesis.hex --change change.json --signature v0.sig ... --api 127.0.0.1:26700
 curl -s localhost:26700/book/0; curl -s localhost:26700/trades/0      # order-book reads (D-132)
 ```
 

@@ -303,11 +303,11 @@ impl Encode for TimeoutMsg {
     }
 }
 
-impl Decode for TimeoutMsg {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl DecodeWith for TimeoutMsg {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         Ok(Self {
             timeout: Timeout::decode(reader)?,
-            high_qc: ParentCertificate::decode(reader)?,
+            high_qc: ParentCertificate::decode_with(reader, wire)?,
         })
     }
 }
@@ -326,11 +326,11 @@ impl Encode for NewView {
     }
 }
 
-impl Decode for NewView {
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+impl DecodeWith for NewView {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
         Ok(Self {
             view: Round::decode(reader)?,
-            high_qc: ParentCertificate::decode(reader)?,
+            high_qc: ParentCertificate::decode_with(reader, wire)?,
         })
     }
 }
@@ -469,13 +469,18 @@ impl DecodeWith for SyncRequest {
     }
 }
 
-/// `request_id ‖ blocks ‖ tip_qc`. Every block is untrusted and validated
-/// like any other; `tip_qc` certifies the last block.
+/// `request_id ‖ blocks ‖ tip_qc [‖ certificates]`. Every block is
+/// untrusted and validated like any other; `tip_qc` certifies the last
+/// block. From version 2, a committed range may end with the state
+/// certificates its server stores at certified heights of the range, in
+/// height order (D-177); the field is absent exactly when there are none,
+/// so empty has one encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncResponse {
     pub request_id: RequestId,
     pub blocks: Vec<Block>,
     pub tip_qc: Option<QuorumCertificate>,
+    pub certificates: Vec<crate::state_cert::StateCertificate>,
 }
 
 impl Encode for SyncResponse {
@@ -483,6 +488,9 @@ impl Encode for SyncResponse {
         self.request_id.encode(out);
         self.blocks.encode(out);
         self.tip_qc.encode(out);
+        if !self.certificates.is_empty() {
+            self.certificates.encode(out);
+        }
     }
 }
 
@@ -495,10 +503,26 @@ impl DecodeWith for SyncResponse {
         for _ in 0..count {
             blocks.push(Block::decode_with(reader, wire)?);
         }
+        let tip_qc = Option::decode(reader)?;
+        // D-177: version 2 only, present only when not empty, at most one
+        // per block.
+        let mut certificates = Vec::new();
+        if wire.is_v2() && reader.remaining() > 0 {
+            let count = bounded_len(reader, limits.max_sync_blocks)?;
+            if count == 0 {
+                return Err(DecodeError::Invalid("an empty certificate list is absent"));
+            }
+            for _ in 0..count {
+                certificates.push(crate::state_cert::StateCertificate::decode_with(
+                    reader, wire,
+                )?);
+            }
+        }
         Ok(Self {
             request_id,
             blocks,
-            tip_qc: Option::decode(reader)?,
+            tip_qc,
+            certificates,
         })
     }
 }
@@ -525,6 +549,10 @@ pub enum ConsensusMsg {
     SnapshotRequest(crate::state_cert::SnapshotRequest),
     /// A certified checkpoint, or none (D-130); the reducer ignores it.
     SnapshotResponse(crate::state_cert::SnapshotResponse),
+    /// A set change a node admitted from an operator, forwarded once to
+    /// the epoch's validators so whoever leads proposes it (D-173); version
+    /// 2 only. Not consensus data: the reducer ignores it.
+    SetChange(crate::epoch::SetChange),
 }
 
 impl ConsensusMsg {
@@ -547,7 +575,8 @@ impl ConsensusMsg {
             | Self::Transactions(_)
             | Self::StateVote(_)
             | Self::SnapshotRequest(_)
-            | Self::SnapshotResponse(_) => None,
+            | Self::SnapshotResponse(_)
+            | Self::SetChange(_) => None,
         }
     }
 }
@@ -599,6 +628,10 @@ impl Encode for ConsensusMsg {
                 out.push(10);
                 m.encode(out);
             }
+            Self::SetChange(m) => {
+                out.push(11);
+                m.encode(out);
+            }
         }
     }
 }
@@ -608,17 +641,20 @@ impl DecodeWith for ConsensusMsg {
         Ok(match u8::decode(reader)? {
             0 => Self::Proposal(Box::new(Proposal::decode_with(reader, wire)?)),
             1 => Self::Vote(Vote::decode(reader)?),
-            2 => Self::Timeout(TimeoutMsg::decode(reader)?),
+            2 => Self::Timeout(TimeoutMsg::decode_with(reader, wire)?),
             3 => Self::TimeoutCertificate(TimeoutCertificate::decode(reader)?),
-            4 => Self::NewView(NewView::decode(reader)?),
+            4 => Self::NewView(NewView::decode_with(reader, wire)?),
             5 => Self::SyncRequest(SyncRequest::decode_with(reader, wire)?),
             6 => Self::SyncResponse(SyncResponse::decode_with(reader, wire)?),
             7 => Self::Transactions(Payload::decode_with(reader, wire)?),
             8 => Self::StateVote(crate::state_cert::StateVote::decode_with(reader, wire)?),
-            9 => Self::SnapshotRequest(crate::state_cert::SnapshotRequest::decode(reader)?),
+            9 => Self::SnapshotRequest(crate::state_cert::SnapshotRequest::decode_with(
+                reader, wire,
+            )?),
             10 => Self::SnapshotResponse(crate::state_cert::SnapshotResponse::decode_with(
                 reader, wire,
             )?),
+            11 if wire.is_v2() => Self::SetChange(crate::epoch::SetChange::decode(reader)?),
             tag => {
                 return Err(DecodeError::InvalidTag {
                     type_name: "ConsensusMsg",
@@ -960,6 +996,7 @@ mod tests {
             request_id: RequestId::new(7),
             blocks: vec![net.block(1); n],
             tip_qc: None,
+            certificates: Vec::new(),
         };
         let decode =
             |m: &SyncResponse| decode_exact_with::<SyncResponse>(&m.to_canonical_bytes(), &limits);
@@ -1009,6 +1046,7 @@ mod tests {
                 request_id: RequestId::new(7),
                 blocks: vec![net.block(1)],
                 tip_qc: Some(qc),
+                certificates: Vec::new(),
             }),
             ConsensusMsg::Transactions(Payload::new(vec![b"tx".to_vec(), Vec::new()])),
         ];

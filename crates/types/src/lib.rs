@@ -58,9 +58,9 @@ pub use primitives::{
 pub use quorum::{quorum_threshold, weak_quorum_threshold};
 pub use scheme::{Hasher, SignatureCheck, SignatureError, Signer, Verifier};
 pub use state_cert::{
-    CERTIFY_EVERY, COMMITMENT_LTHASH, MAX_SNAPSHOT_BYTES, SnapshotOffer, SnapshotRequest,
-    SnapshotResponse, StateCertificate, StateClaim, StateStatement, StateVote, VerifiedStateCert,
-    VerifiedStateVote, is_certified_height,
+    CERTIFY_EVERY, COMMITMENT_LTHASH, EpochLink, MAX_EPOCH_LINKS, MAX_SNAPSHOT_BYTES,
+    SnapshotOffer, SnapshotRequest, SnapshotResponse, StateCertificate, StateClaim, StateStatement,
+    StateVote, VerifiedStateCert, VerifiedStateVote, is_certified_height,
 };
 pub use statement::{ProposalStatement, Statement, TimeoutStatement, VoteStatement};
 pub use transaction::{

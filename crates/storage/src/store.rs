@@ -49,6 +49,9 @@ const STATE_CERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("state_cer
 /// Epoch records (E6.1, D-160) by epoch number, from the first handoff on
 /// (D-165): each epoch's set and, once ended, its closing block.
 const EPOCHS: TableDefinition<u64, &[u8]> = TableDefinition::new("epochs");
+/// D-152, D-171: per epoch, the state certificate at its boundary, which
+/// with the next epoch's record proves the next set. Never pruned.
+const EPOCH_PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("epoch_proofs");
 /// Executor snapshots kept: the newest, and one to fall back on.
 pub const SNAPSHOTS_KEPT: usize = 2;
 /// State certificates kept besides those at snapshot heights (D-127).
@@ -87,6 +90,9 @@ pub enum DbError {
     },
     /// Stored data names an epoch this store has no record of.
     UnknownEpoch(EpochNumber),
+    /// A second, different proof for an epoch this store already holds
+    /// (D-171): another closing block or another next set.
+    ConflictingEpoch(EpochNumber),
 }
 
 impl fmt::Display for DbError {
@@ -104,6 +110,12 @@ impl fmt::Display for DbError {
                 write!(f, "cannot prune to {retain_from} above finalized tip {tip}")
             }
             Self::BadProof { tip } => write!(f, "commit proof does not prove {tip}"),
+            Self::ConflictingEpoch(e) => {
+                write!(
+                    f,
+                    "a different proof for epoch {e}, which this store already holds"
+                )
+            }
             Self::NotABoundary { tip } => {
                 write!(f, "no epoch can begin on the finalized tip at {tip}")
             }
@@ -144,6 +156,34 @@ fn encode_proof(proof: &CommitProof) -> Vec<u8> {
         blocks.encode(&mut out);
     }
     out
+}
+
+/// D-171: one proven epoch for [`BlockDb::install_base`]: the epoch that
+/// closed, its closing block, the next epoch's set, and the boundary
+/// certificate's bytes.
+pub type EpochLinkRecord = (EpochNumber, BlockId, Vec<ValidatorEntry>, Vec<u8>);
+
+/// A held epoch proof: the boundary certificate's bytes and the next set.
+pub type StoredLink = (Vec<u8>, Vec<ValidatorEntry>);
+
+/// What recording proven epochs writes, and the validators after it.
+struct EpochPlan<H, V> {
+    validators: BTreeMap<EpochNumber, BlockValidator<H, V>>,
+    current: EpochNumber,
+    records: Vec<(u64, Vec<u8>)>,
+    proofs: Vec<(u64, Vec<u8>)>,
+}
+
+/// A set's entries, as records and genesis encode them.
+fn entries_of(set: &ValidatorSet) -> Vec<ValidatorEntry> {
+    set.validators()
+        .iter()
+        .map(|v| ValidatorEntry {
+            id: v.id(),
+            public_key: *v.public_key(),
+            voting_power: v.voting_power(),
+        })
+        .collect()
 }
 
 /// Blocks finalized, pending, and their certificates, in a `redb` database.
@@ -209,6 +249,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
             txn.open_table(SNAPSHOTS).map_err(engine)?;
             txn.open_table(STATE_CERTS).map_err(engine)?;
             txn.open_table(EPOCHS).map_err(engine)?;
+            txn.open_table(EPOCH_PROOFS).map_err(engine)?;
         }
         txn.commit().map_err(engine)?;
         let genesis = ParentRef::genesis(validator.certs().genesis_id());
@@ -310,16 +351,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
             &HashedIds(self.validator.hasher()),
         )
         .map_err(|e| corrupt(format_args!("next set: {e}")))?;
-        let entries = |set: &ValidatorSet| -> Vec<ValidatorEntry> {
-            set.validators()
-                .iter()
-                .map(|v| ValidatorEntry {
-                    id: v.id(),
-                    public_key: *v.public_key(),
-                    voting_power: v.voting_power(),
-                })
-                .collect()
-        };
+        let entries = entries_of;
         let closed = EpochRecord {
             closing: Some(self.tip.id),
             ..EpochRecord::open(current, length, entries(self.validator.certs().set()))
@@ -687,7 +719,21 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     ///
     /// If the engine fails.
     pub fn put_state_cert(&mut self, height: Height, bytes: &[u8]) -> Result<(), DbError> {
+        // D-171: a boundary's certificate is also its epoch's proof.
+        let wire = self.wire();
+        let closes = wire
+            .epoch_length
+            .filter(|l| {
+                wire.is_v2() && *l > 0 && height.get() > 0 && height.get().is_multiple_of(*l)
+            })
+            .map(|l| height.get() / l - 1);
         self.write(Durability::Immediate, |txn| {
+            if let Some(epoch) = closes {
+                txn.open_table(EPOCH_PROOFS)
+                    .map_err(engine)?
+                    .insert(epoch, bytes)
+                    .map_err(engine)?;
+            }
             let mut table = txn.open_table(STATE_CERTS).map_err(engine)?;
             table.insert(height.get(), bytes).map_err(engine)?;
             let snapshots: std::collections::BTreeSet<u64> = txn
@@ -737,6 +783,87 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
         Ok(last.map(|(h, b)| (Height::new(h.value()), b.value().to_vec())))
     }
 
+    /// D-171: the proof that epoch `epoch` ended: the certificate bytes at
+    /// its boundary and the next epoch's set; `None` unless both are held.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn epoch_link(&self, epoch: EpochNumber) -> Result<Option<StoredLink>, DbError> {
+        let Some(next) = epoch
+            .get()
+            .checked_add(1)
+            .and_then(|n| self.epochs.get(&EpochNumber::new(n)))
+        else {
+            return Ok(None);
+        };
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(EPOCH_PROOFS).map_err(engine)?;
+        let Some(cert) = table.get(epoch.get()).map_err(engine)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            cert.value().to_vec(),
+            entries_of(next.certs().set()),
+        )))
+    }
+
+    /// D-171: plans recording epochs proven by a checkpoint offer, in
+    /// order: for each, the epoch that closed, its closing block, the next
+    /// epoch's set, and the boundary certificate that proves them. Epochs
+    /// this store already holds must match; the first new one must be the
+    /// current epoch.
+    fn plan_epochs(&self, links: &[EpochLinkRecord]) -> Result<EpochPlan<H, V>, DbError> {
+        let length = self.wire().epoch_length.unwrap_or(0);
+        let mut plan = EpochPlan {
+            validators: self.epochs.clone(),
+            current: self.epoch(),
+            records: Vec::new(),
+            proofs: Vec::new(),
+        };
+        for (epoch, closing, next, cert) in links {
+            let next_epoch = EpochNumber::new(epoch.get() + 1);
+            let set = ValidatorSet::try_new(
+                next_epoch,
+                next.clone(),
+                &HashedIds(self.validator.hasher()),
+            )
+            .map_err(|e| corrupt(format_args!("epoch {next_epoch} set: {e}")))?;
+            if *epoch < plan.current {
+                // Already held: it must be the same proof.
+                let held = plan
+                    .validators
+                    .get(&next_epoch)
+                    .ok_or(DbError::UnknownEpoch(next_epoch))?;
+                if held.certs().root() != *closing
+                    || entries_of(held.certs().set()) != entries_of(&set)
+                {
+                    return Err(DbError::ConflictingEpoch(*epoch));
+                }
+                continue;
+            }
+            // A gap: the epoch is not yet held.
+            let this = plan
+                .validators
+                .get(epoch)
+                .ok_or(DbError::UnknownEpoch(*epoch))?;
+            let closed = EpochRecord {
+                closing: Some(*closing),
+                ..EpochRecord::open(*epoch, length, entries_of(this.certs().set()))
+            };
+            let opened = EpochRecord::open(next_epoch, length, entries_of(&set));
+            plan.records
+                .push((epoch.get(), closed.to_canonical_bytes()));
+            plan.records
+                .push((next_epoch.get(), opened.to_canonical_bytes()));
+            plan.proofs.push((epoch.get(), cert.clone()));
+            let validator = self.validator.for_epoch(&set, *closing);
+            plan.validators.insert(next_epoch, validator);
+            plan.current = next_epoch;
+        }
+        Ok(plan)
+    }
+
     /// Replaces the finalized history with a certified checkpoint (D-130):
     /// `blocks`, a contiguous finalized range whose last block `proof`
     /// proves final, becomes the whole finalized chain; `snapshot` (at
@@ -750,9 +877,12 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     /// # Errors
     ///
     /// If the range is empty, not contiguous, does not end at the proof's
-    /// tip, does not reach above the current tip, or the engine fails.
+    /// tip, does not reach above the current tip, or the engine fails; for
+    /// `epochs` as [`DbError::ConflictingEpoch`] or [`DbError::UnknownEpoch`]
+    /// say. The epochs (D-171) are recorded in the same transaction.
     pub fn install_base(
         &mut self,
+        epochs: &[EpochLinkRecord],
         blocks: &[ValidatedBlock],
         proof: &CommitProof,
         snapshot_height: Height,
@@ -777,6 +907,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
         {
             return Err(DbError::BadProof { tip: last.id() });
         }
+        let plan = self.plan_epochs(epochs)?;
         let proof_bytes = encode_proof(proof);
         let tip = last.as_parent();
         let mut tip_record = tip.height.get().to_be_bytes().to_vec();
@@ -826,10 +957,23 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
                 .map_err(engine)?
                 .insert(TIP, tip_record.as_slice())
                 .map_err(engine)?;
+            let mut table = txn.open_table(EPOCHS).map_err(engine)?;
+            for (epoch, bytes) in &plan.records {
+                table.insert(*epoch, bytes.as_slice()).map_err(engine)?;
+            }
+            let mut table = txn.open_table(EPOCH_PROOFS).map_err(engine)?;
+            for (epoch, bytes) in &plan.proofs {
+                table.insert(*epoch, bytes.as_slice()).map_err(engine)?;
+            }
             Ok(())
         })?;
         self.pending.clear();
         self.tip = tip;
+        if let Some(validator) = plan.validators.get(&plan.current) {
+            self.validator = validator.clone();
+        }
+        self.epochs = plan.validators;
+        self.root_tip();
         Ok(())
     }
 

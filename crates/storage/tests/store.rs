@@ -422,6 +422,7 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
     assert!(
         store
             .install_base(
+                &[],
                 range,
                 &net.commit_proof(&chain, 20),
                 Height::new(20),
@@ -433,12 +434,12 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
     );
     assert!(
         store
-            .install_base(range, &proof, Height::new(26), b"s", b"c")
+            .install_base(&[], range, &proof, Height::new(26), b"s", b"c")
             .is_err(),
         "the snapshot must be inside the range"
     );
     store
-        .install_base(range, &proof, Height::new(20), b"snap", b"cert")
+        .install_base(&[], range, &proof, Height::new(20), b"snap", b"cert")
         .unwrap();
     drop(store);
     let mut store = open();
@@ -484,7 +485,7 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
     // An older range is refused once the store is past it.
     assert!(
         store
-            .install_base(range, &proof, Height::new(20), b"s", b"c")
+            .install_base(&[], range, &proof, Height::new(20), b"s", b"c")
             .is_err()
     );
 }

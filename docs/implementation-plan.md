@@ -13,7 +13,7 @@ block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5), and the demo
 (E3.6) are in `sagittarius-sim`, and the toy executor (E3.4) in
 `sagittarius-execution`; the evidence is the [M3 acceptance report](m3-acceptance.md)
-and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. M5 is complete: the order-book engine (E5.2) and its executor (E5.3) are in `sagittarius-orderbook`, state certificates and certified checkpoint sync (E5.4) and reads (E5.5) in the node, and ZIP-215 signatures with batch verification (E5.6) in `sagittarius-crypto`; the evidence is the [M5 exit gate](verification.md#m5-exit-gate). Epics, tasks, and subtasks are tracked in [planning](planning.md).
+and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. M5 is complete: the order-book engine (E5.2) and its executor (E5.3) are in `sagittarius-orderbook`, state certificates and certified checkpoint sync (E5.4) and reads (E5.5) in the node, and ZIP-215 signatures with batch verification (E5.6) in `sagittarius-crypto`; the evidence is the [M5 exit gate](verification.md#m5-exit-gate). M6 is complete: version 2 headers with block timestamps (E6.2), set changes in execution (E6.3), one reducer per epoch with sync, followers and checkpoint proofs across epochs (E6.4), and set-change submission, simulator membership scenarios and a devnet where a validator joins and one leaves (E6.5), checked against `spec/tla/Epochs.tla`; version 2 is the default for new chains, and the evidence is the [M6 exit gate](verification.md#m6-exit-gate). Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -130,6 +130,13 @@ Exit gate: the TLA+-checked handoff with its negative controls, live set changes
 stay safe and live under crashes, partitions and a Byzantine outgoing member,
 signatures from one epoch refused in another, set changes accepted only as the
 specified transaction, and timestamps within their bounds.
+
+Status (2026-11-22): met. The handoff model passes TLC with its negative controls
+caught; validators join, leave and replace a compromised key in the simulator under
+crashes, a partition across the boundary and a Byzantine outgoing member, and on the
+devnet while clients trade; signatures of one epoch are refused under another epoch's
+different set; sets change only through the quorum-signed entry; and block times stay
+within their bounds; see the [M6 exit gate](verification.md#m6-exit-gate).
 
 ## W1 — Trading web app (frontend track)
 

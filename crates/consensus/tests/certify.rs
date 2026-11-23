@@ -93,3 +93,45 @@ fn a_quorum_forms_once_and_a_different_own_root_is_divergence() {
     );
     assert_eq!(c.open(), 0);
 }
+
+/// D-177: a follower takes certificates from committed ranges; each is
+/// compared with its own root at that height and counted once.
+#[test]
+fn a_received_certificate_is_checked_against_the_own_root_once() {
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let certs = net.genesis().cert_verifier(&Ed25519Verifier);
+    let cert_of = |c: StateClaim| {
+        let votes: Vec<_> = (0..3)
+            .map(|i| {
+                certs
+                    .verify_state_vote(&StateVote::sign(
+                        net.signer(i),
+                        *net.context(),
+                        EpochNumber::ZERO,
+                        c,
+                        net.id(i),
+                    ))
+                    .unwrap()
+            })
+            .collect();
+        certs.assemble_state_cert(&votes).unwrap()
+    };
+    let mut c = StateCertifier::new();
+    assert_eq!(c.own(claim(10, 1)), Certified::Nothing);
+    let cert = cert_of(claim(10, 1));
+    assert_eq!(c.received(cert.clone()), Certified::Formed(cert.clone()));
+    assert_eq!(c.received(cert), Certified::Nothing, "counted once");
+    assert_eq!(c.latest(), Some(Height::new(10)));
+    // A certificate for a root this node did not reach is divergence.
+    assert_eq!(c.own(claim(20, 2)), Certified::Nothing);
+    assert_eq!(
+        c.received(cert_of(claim(20, 3))),
+        Certified::Diverged {
+            ours: claim(20, 2),
+            certified: claim(20, 3)
+        }
+    );
+    // Above its own claims it is taken as it is.
+    let ahead = cert_of(claim(30, 4));
+    assert_eq!(c.received(ahead.clone()), Certified::Formed(ahead));
+}

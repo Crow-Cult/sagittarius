@@ -24,7 +24,13 @@ pub struct TestNetwork {
     signers: Vec<Ed25519Signer>,
     /// `key_seeds[i]` is the seed of `signers[i]`.
     key_seeds: Vec<u8>,
+    /// Keys outside the genesis set, for followers and joining validators
+    /// (D-153): indices `len()..members()`, seeds from [`EXTRA_SEED`].
+    extra: Vec<Ed25519Signer>,
 }
+
+/// The seed of the first key outside the genesis set.
+pub const EXTRA_SEED: u8 = 200;
 
 impl TestNetwork {
     /// # Panics
@@ -73,8 +79,9 @@ impl TestNetwork {
         )
     }
 
-    /// Like [`TestNetwork::with_application`] at `version` (the builder's
-    /// default if `None`); version 2 gets epoch length 1,000.
+    /// Like [`TestNetwork::with_application`] at `version` (if `None`,
+    /// version 0 for the key-value application and 1 for the exchange, as
+    /// the fixtures were recorded); version 2 gets epoch length 1,000.
     ///
     /// # Panics
     ///
@@ -97,13 +104,19 @@ impl TestNetwork {
             })
             .timing(timing)
             .limits(limits);
+        let application_version: u16 = match application {
+            Application::KeyValue => 0,
+            Application::Exchange(_) => 1,
+        };
         let config = match application {
             Application::KeyValue => config,
             Application::Exchange(exchange) => config.exchange(exchange),
         };
-        let config = match version {
-            Some(version) => config.protocol_version(version).epoch_length(1_000),
-            None => config,
+        // The fixtures keep their versions (D-158, D-174): version 0 for the
+        // key-value application and 1 for the exchange unless asked.
+        let config = match (version, &application_version) {
+            (Some(version), _) => config.protocol_version(version).epoch_length(1_000),
+            (None, pinned) => config.protocol_version(*pinned),
         }
         .build();
         let genesis = config.validate().expect("test genesis is valid");
@@ -124,7 +137,27 @@ impl TestNetwork {
             genesis,
             signers,
             key_seeds,
+            extra: Vec::new(),
         }
+    }
+
+    /// The same network with `count` more keys outside the genesis set, at
+    /// member indices `len()..len() + count` (D-153).
+    ///
+    /// # Panics
+    ///
+    /// Beyond 55 extra keys.
+    #[must_use]
+    pub fn with_extra(mut self, count: usize) -> Self {
+        self.extra = (0..count)
+            .map(|i| signer(EXTRA_SEED + u8::try_from(i).expect("at most 55 extra keys")))
+            .collect();
+        self
+    }
+
+    /// Every key this network knows: the genesis set's, then the extra ones.
+    pub fn members(&self) -> usize {
+        self.signers.len() + self.extra.len()
     }
 
     pub fn genesis(&self) -> &ValidatedGenesis {
@@ -158,16 +191,48 @@ impl TestNetwork {
         signer(self.key_seeds[index])
     }
 
+    /// Member `index`'s key: a genesis validator's below `len()`, else an
+    /// extra one.
     pub fn signer(&self, index: usize) -> &Ed25519Signer {
-        &self.signers[index]
+        match index.checked_sub(self.signers.len()) {
+            None => &self.signers[index],
+            Some(extra) => &self.extra[extra],
+        }
     }
 
     pub fn id(&self, index: usize) -> ValidatorId {
-        self.set().validators()[index].id()
+        if index < self.signers.len() {
+            self.set().validators()[index].id()
+        } else {
+            sagittarius_types::ValidatorIdScheme::validator_id(
+                &sagittarius_crypto::Blake3IdScheme,
+                &self.signer(index).public_key(),
+            )
+        }
     }
 
+    /// Member `index`'s genesis power, 0 outside the genesis set.
     pub fn power(&self, index: usize) -> u64 {
-        self.set().validators()[index].voting_power().get()
+        self.set()
+            .validators()
+            .get(index)
+            .map_or(0, |v| v.voting_power().get())
+    }
+
+    /// The member index of `id`, among genesis and extra keys.
+    pub fn member_of(&self, id: &ValidatorId) -> Option<usize> {
+        self.set()
+            .index_of(id)
+            .or_else(|| (self.signers.len()..self.members()).find(|&i| self.id(i) == *id))
+    }
+
+    /// The entry of member `index` at `power`.
+    pub fn entry(&self, index: usize, power: u64) -> sagittarius_types::ValidatorEntry {
+        sagittarius_types::ValidatorEntry {
+            id: self.id(index),
+            public_key: self.signer(index).public_key(),
+            voting_power: sagittarius_types::VotingPower::new(power),
+        }
     }
 
     /// Canonical index of `leader(view)`.
@@ -461,6 +526,51 @@ impl TestNetwork {
             .collect();
         ValidatorSet::try_new(epoch, entries, &sagittarius_crypto::Blake3IdScheme)
             .expect("the genesis set is valid in any epoch")
+    }
+
+    /// The payload entry (kind `0x01`) of a set change to `validators` for
+    /// epoch `epoch + 1`, signed by every validator over epoch `epoch`'s
+    /// statement (D-149); the genesis validators sign every epoch here.
+    ///
+    /// # Panics
+    ///
+    /// Never for a set of at most 128 validators.
+    pub fn set_change_entry(
+        &self,
+        epoch: EpochNumber,
+        mut validators: Vec<sagittarius_types::ValidatorEntry>,
+    ) -> Vec<u8> {
+        validators.sort_by_key(|e| e.id);
+        let unsigned = sagittarius_types::SetChange {
+            next_epoch: EpochNumber::new(epoch.get() + 1),
+            validators,
+            signers: SignerBitmap::from_indices(0..self.len(), self.len())
+                .expect("every validator signs"),
+            signatures: Vec::new(),
+        };
+        let statement = unsigned.statement(*self.context(), epoch, &Blake3Hasher);
+        let change = sagittarius_types::SetChange {
+            signatures: (0..self.len())
+                .map(|i| statement.sign_with(self.signer(i)))
+                .collect(),
+            ..unsigned
+        };
+        let mut out = vec![sagittarius_types::ENTRY_SET_CHANGE];
+        sagittarius_types::Encode::encode(&change, &mut out);
+        out
+    }
+
+    /// The set's entries, with powers.
+    pub fn entries(&self) -> Vec<sagittarius_types::ValidatorEntry> {
+        self.set()
+            .validators()
+            .iter()
+            .map(|v| sagittarius_types::ValidatorEntry {
+                id: v.id(),
+                public_key: *v.public_key(),
+                voting_power: v.voting_power(),
+            })
+            .collect()
     }
 
     /// The block validator of epoch `epoch`, rooted at `root` (D-165,

@@ -150,6 +150,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         request_id: RequestId::new(7),
         blocks: vec![block1],
         tip_qc: Some(qc1.clone()),
+        certificates: Vec::new(),
     };
     emit("new_view", &new_view.to_canonical_bytes());
     emit(
@@ -342,6 +343,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
             ConsensusMsg::SnapshotRequest(SnapshotRequest {
                 request_id: RequestId::new(4),
                 above: Height::new(1_000),
+                epoch: None,
             }),
         ),
         (
@@ -544,6 +546,11 @@ fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
     );
     emit("set_change", &change_bytes);
     emit("set_change_entry", &change_entry);
+    // E6.5 (D-173): the same change gossiped between nodes.
+    let gossip = ConsensusMsg::SetChange(change.clone());
+    let bytes = gossip.to_canonical_bytes();
+    assert_eq!(decode_exact_with::<ConsensusMsg>(&bytes, &wire), Ok(gossip));
+    emit("msg_set_change", &bytes);
 
     let payload = Payload::new(vec![tx_entry, change_entry]);
     emit("payload", &payload.to_canonical_bytes());
@@ -649,6 +656,86 @@ fn compute_v2() -> Vec<(&'static str, Vec<u8>)> {
         emit(name_vote, &bytes);
     }
 
+    // E6.4 (D-171): the boundary certificate, the epoch link, and a version
+    // 2 snapshot request.
+    let boundary = StateClaim {
+        height: Height::new(1_000),
+        block_id: block1_id,
+        commitment: COMMITMENT_LTHASH,
+        state_root: sagittarius_types::Digest::new([0x33; 32]),
+        next_set_hash: next_set,
+    };
+    let certs = genesis.cert_verifier(&Ed25519Verifier);
+    let votes: Vec<_> = (0..net.len())
+        .map(|i| {
+            certs
+                .verify_state_vote(&StateVote::sign(
+                    net.signer(i),
+                    *context,
+                    EpochNumber::ZERO,
+                    boundary,
+                    net.id(i),
+                ))
+                .expect("state vote verifies")
+        })
+        .collect();
+    let cert = certs
+        .assemble_state_cert(&votes)
+        .expect("a full certificate");
+    emit(
+        "boundary_certificate_1000",
+        &cert.cert().to_canonical_bytes(),
+    );
+    let link = sagittarius_types::EpochLink {
+        certificate: cert.cert().clone(),
+        validators: net.entries(),
+    };
+    emit("epoch_link_0", &link.to_canonical_bytes());
+    let request = ConsensusMsg::SnapshotRequest(sagittarius_types::SnapshotRequest {
+        request_id: RequestId::new(4),
+        above: Height::new(1_000),
+        epoch: Some(EpochNumber::ZERO),
+    });
+    let bytes = request.to_canonical_bytes();
+    assert_eq!(
+        decode_exact_with::<ConsensusMsg>(&bytes, &wire),
+        Ok(request)
+    );
+    emit("msg_snapshot_request_v2", &bytes);
+    // E6.5 (D-177): a committed range carrying a state certificate.
+    let certified = ConsensusMsg::SyncResponse(SyncResponse {
+        request_id: RequestId::new(5),
+        blocks: vec![validated1.to_block()],
+        tip_qc: None,
+        certificates: vec![cert.cert().clone()],
+    });
+    let bytes = certified.to_canonical_bytes();
+    assert_eq!(
+        decode_exact_with::<ConsensusMsg>(&bytes, &wire),
+        Ok(certified)
+    );
+    // Version 1 has no such field: the same bytes are trailing there.
+    assert!(
+        decode_exact_with::<ConsensusMsg>(
+            &bytes,
+            &sagittarius_types::Wire::new(1, ProtocolLimits::DEFAULT)
+        )
+        .is_err()
+    );
+    emit("msg_sync_response_certified", &bytes);
+    // No certificates: the field is absent, and an explicit empty list is
+    // not a second encoding.
+    let plain = ConsensusMsg::SyncResponse(SyncResponse {
+        request_id: RequestId::new(5),
+        blocks: vec![validated1.to_block()],
+        tip_qc: None,
+        certificates: Vec::new(),
+    });
+    let mut bytes = plain.to_canonical_bytes();
+    assert_eq!(decode_exact_with::<ConsensusMsg>(&bytes, &wire), Ok(plain));
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    assert!(decode_exact_with::<ConsensusMsg>(&bytes, &wire).is_err());
+
     // E6.3: block 1 through the toy executor (D-161 to D-164).
     let mut exec = sagittarius_config::AppExecutor::new(genesis, Blake3Hasher, Ed25519Verifier);
     let result = exec.apply_committed(&validated1).expect("block 1 executes");
@@ -734,6 +821,16 @@ fn every_v2_golden_encoding_is_the_only_encoding_of_its_value() {
                     .map(|h| h.to_canonical_bytes())
             }),
             "epoch1_first_id" => continue,
+            "boundary_certificate_1000" => Box::new(|b: &[u8]| {
+                decode_exact_with::<sagittarius_types::StateCertificate>(b, &wire)
+                    .ok()
+                    .map(|c| c.to_canonical_bytes())
+            }),
+            "epoch_link_0" => Box::new(|b: &[u8]| {
+                decode_exact_with::<sagittarius_types::EpochLink>(b, &wire)
+                    .ok()
+                    .map(|l| l.to_canonical_bytes())
+            }),
             n if n.starts_with("epoch") => Box::new(|b: &[u8]| {
                 decode_exact::<EpochRecord>(b, limits)
                     .ok()
@@ -749,6 +846,9 @@ fn every_v2_golden_encoding_is_the_only_encoding_of_its_value() {
     }
     // A proposal, two state votes, genesis, a set change, two epoch records,
     // two receipts, and since E6.4 an epoch start certificate, epoch 1's
-    // first header and a `NewView` carrying the certificate.
-    assert_eq!(checked, 12);
+    // first header and a `NewView` carrying the certificate, a boundary
+    // certificate, an epoch link and a version 2 snapshot request, and
+    // since E6.5 a gossiped set change and a committed range carrying a
+    // state certificate.
+    assert_eq!(checked, 17);
 }

@@ -267,6 +267,23 @@ impl SystemState {
             }))
     }
 
+    /// D-173: what executing the set-change `body` now would refuse it
+    /// for, without executing it: `Ok(None)` if it would become pending.
+    ///
+    /// # Errors
+    ///
+    /// If `body` is not one canonical [`SetChange`].
+    pub fn check_set_change(
+        &self,
+        body: &[u8],
+        context: &ProtocolContext,
+        hasher: &impl Hasher,
+        verifier: &impl Verifier,
+    ) -> Result<Option<SetChangeOutcome>, DecodeError> {
+        let change: SetChange = decode_exact(body, DecodeLimits::new(0, 0))?;
+        Ok(self.check(&change, context, hasher, verifier))
+    }
+
     /// The refusal for `change`, if any.
     fn check(
         &self,

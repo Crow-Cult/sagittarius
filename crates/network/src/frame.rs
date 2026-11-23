@@ -7,7 +7,8 @@
 use std::fmt;
 
 use sagittarius_types::{
-    ConsensusMsg, DecodeError, Encode, MAX_SNAPSHOT_BYTES, ProtocolLimits, Wire, decode_exact_with,
+    ConsensusMsg, DecodeError, Encode, MAX_EPOCH_LINKS, MAX_SNAPSHOT_BYTES, MAX_VALIDATORS,
+    ProtocolLimits, Wire, decode_exact_with,
 };
 
 /// Largest TC: epoch, view, bitmap, proof tag, one signature per validator.
@@ -17,10 +18,14 @@ const STATE_CLAIM_BYTES: u64 = 8 + 32 + 1 + 32 + 32;
 /// Largest state certificate: a QC with the claim in place of view and block.
 const MAX_STATE_CERT_BYTES: u64 = ProtocolLimits::MAX_QC_BYTES - 8 - 32 + STATE_CLAIM_BYTES;
 
+/// Largest epoch link (D-171): a boundary certificate and a full set of
+/// entries (ID, key, power).
+const MAX_EPOCH_LINK_BYTES: u64 = MAX_STATE_CERT_BYTES + 4 + MAX_VALIDATORS as u64 * (32 + 32 + 8);
+
 /// Per-kind caps on a frame body, from genesis limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
-    caps: [u64; 11],
+    caps: [u64; 12],
     wire: Wire,
 }
 
@@ -47,16 +52,22 @@ impl FrameLimits {
             1 + 4 + 4 * u64::from(limits.max_block_txs) + u64::from(limits.max_payload_bytes),
             // StateVote (D-127): epoch, claim, voter, signature.
             1 + 8 + STATE_CLAIM_BYTES + 32 + 64,
-            // SnapshotRequest (D-130): ID and height.
-            1 + 8 + 8,
-            // SnapshotResponse (D-130): a certificate, a snapshot, and a
-            // committed range.
+            // SnapshotRequest (D-130): ID, height, and from version 2 the
+            // asker's epoch (D-171).
+            1 + 8 + 8 + 8,
+            // SnapshotResponse (D-130): a certificate, a snapshot, a
+            // committed range, and from version 2 epoch links (D-171).
             1 + 8
                 + 1
                 + MAX_STATE_CERT_BYTES
                 + 4
                 + MAX_SNAPSHOT_BYTES
-                + limits.max_sync_response_bytes(),
+                + limits.max_sync_response_bytes()
+                + 4
+                + MAX_EPOCH_LINKS as u64 * MAX_EPOCH_LINK_BYTES,
+            // SetChange (D-173, version 2): next epoch, the set, signers,
+            // one signature per signer.
+            1 + 8 + 4 + MAX_VALIDATORS as u64 * (32 + 32 + 8) + 16 + 4 + MAX_VALIDATORS as u64 * 64,
         ];
         Self { caps, wire }
     }
@@ -215,6 +226,7 @@ mod tests {
                 request_id: RequestId::new(3),
                 blocks: chain.iter().map(ValidatedBlock::to_block).collect(),
                 tip_qc: Some(qc),
+                certificates: Vec::new(),
             }),
             ConsensusMsg::Transactions(Payload::new(vec![vec![7; 300], vec![8; 20]])),
             // D-127, D-130.
@@ -234,6 +246,7 @@ mod tests {
             ConsensusMsg::SnapshotRequest(sagittarius_types::SnapshotRequest {
                 request_id: RequestId::new(4),
                 above: sagittarius_types::Height::new(1_000),
+                epoch: None,
             }),
             ConsensusMsg::SnapshotResponse(sagittarius_types::SnapshotResponse {
                 request_id: RequestId::new(4),
@@ -266,6 +279,29 @@ mod tests {
         assert_eq!(limits.cap(1), Some(145));
     }
 
+    /// D-173: set-change gossip frames on version 2 only, within its cap.
+    #[test]
+    fn a_set_change_frame_is_version_2_only() {
+        let net = TestNetwork::v2(&[1, 1, 1, 1]);
+        let entry = net.set_change_entry(sagittarius_types::EpochNumber::ZERO, net.entries());
+        let change = sagittarius_types::decode_exact::<sagittarius_types::SetChange>(
+            &entry[1..],
+            sagittarius_types::DecodeLimits::new(0, 0),
+        )
+        .unwrap();
+        let msg = ConsensusMsg::SetChange(change);
+        let limits = FrameLimits::new(net.wire());
+        let mut d = Decoder::new(limits);
+        d.push(&encode(&msg));
+        assert_eq!(d.next_frame(), Ok(Some(msg.clone())));
+        let body = msg.to_canonical_bytes();
+        assert!(body.len() as u64 <= limits.cap(11).unwrap());
+        let old = TestNetwork::new(&[1, 1, 1, 1]);
+        let mut d = Decoder::new(FrameLimits::new(old.wire()));
+        d.push(&encode(&msg));
+        assert!(d.next_frame().is_err(), "not a version 0 message");
+    }
+
     #[test]
     fn caps_unknown_tags_and_garbage_are_errors() {
         let net = TestNetwork::new(&[1, 1, 1, 1]);
@@ -279,8 +315,8 @@ mod tests {
         d.push(&frame(0, &[]));
         assert_eq!(d.next_frame(), Err(FrameError::Empty));
         let mut d = Decoder::new(limits);
-        d.push(&frame(10, &[11]));
-        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(11)));
+        d.push(&frame(10, &[12]));
+        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(12)));
         // A transaction batch larger than a block payload is refused.
         let mut d = Decoder::new(limits);
         d.push(&frame(

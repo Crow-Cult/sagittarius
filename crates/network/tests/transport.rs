@@ -23,7 +23,6 @@ fn local(net: &TestNetwork, index: usize, keys: &NoiseKeys) -> Local {
 fn local_with(net: &TestNetwork, signer: &dyn Signer, keys: &NoiseKeys) -> Local {
     Local {
         context: *net.context(),
-        set: net.set().clone(),
         keys: keys.clone(),
         identity: Identity::sign(signer, net.context(), &keys.public),
         limits: FrameLimits::new(net.wire()),
@@ -156,7 +155,8 @@ async fn a_multi_megabyte_proposal_crosses_many_noise_messages() {
 }
 
 /// A dialer that is not who it claims, or is on another chain, never gets a
-/// message through; nor does a validator that should have been dialed.
+/// message through. A key outside the set is admitted (D-170): the node
+/// decides what its messages count for.
 #[tokio::test]
 async fn impostors_other_chains_and_wrong_dialers_are_refused() {
     let net = TestNetwork::new(&[1, 1, 1]);
@@ -175,10 +175,14 @@ async fn impostors_other_chains_and_wrong_dialers_are_refused() {
         channel::initiate(stream, &l, expect).await
     };
 
-    // An outsider key with its own identity.
+    // An outsider key with its own identity: admitted.
     let outsider = sagittarius_testkit::signer(99);
     let k = NoiseKeys::generate().unwrap();
-    let _ = attempt(local_with(&net, &outsider, &k), net.id(top)).await;
+    assert!(
+        attempt(local_with(&net, &outsider, &k), net.id(top))
+            .await
+            .is_ok()
+    );
     // A validator's identity replayed with another Noise key.
     let stolen = NoiseKeys::generate().unwrap();
     let mut l = local(&net, bottom, &NoiseKeys::generate().unwrap());
@@ -203,14 +207,16 @@ async fn impostors_other_chains_and_wrong_dialers_are_refused() {
     ));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(target.refused(), 4, "every attempt was refused");
+    assert_eq!(target.refused(), 3, "every impostor was refused");
     assert!(inbox.try_recv().is_err(), "nothing was delivered");
     target.shutdown().await;
 }
 
-/// The higher validator may not dial the lower one (D-77).
+/// D-170: a node with no address for a peer still gets its dial, from
+/// either side and from a key outside the set; the session carries messages
+/// both ways.
 #[tokio::test]
-async fn only_the_lower_id_dials() {
+async fn a_peer_without_an_address_is_reached_by_its_dial() {
     let net = TestNetwork::new(&[1, 1]);
     let (lo, hi) = if net.id(0) < net.id(1) {
         (0, 1)
@@ -222,21 +228,158 @@ async fn only_the_lower_id_dials() {
         Transport::start(local(&net, lo, &keys), Config::new(net.id(lo), any_port()))
             .await
             .unwrap();
-    let stream = tokio::net::TcpStream::connect(low.local_addr())
+    // The higher validator dials the lower one, which has no address for
+    // it.
+    let mut config = Config::new(net.id(hi), any_port());
+    config.peers.insert(net.id(lo), low.local_addr());
+    config.backoff_max = Duration::from_millis(100);
+    let k = NoiseKeys::generate().unwrap();
+    let (high, mut high_inbox) = Transport::start(local(&net, hi, &k), config).await.unwrap();
+    high.send(&net.id(lo), &vote(&net, hi, 1)).unwrap();
+    let got = recv(&mut inbox).await;
+    assert_eq!((got.from, view_of(&got.msg)), (net.id(hi), 1));
+    low.send(&net.id(hi), &vote(&net, lo, 2)).unwrap();
+    assert_eq!(view_of(&recv(&mut high_inbox).await.msg), 2);
+    // A follower: a key outside the set, dialing in.
+    let outsider = sagittarius_testkit::signer(77);
+    let follower_id = sagittarius_types::ValidatorIdScheme::validator_id(
+        &sagittarius_crypto::Blake3IdScheme,
+        &outsider.public_key(),
+    );
+    let mut config = Config::new(follower_id, any_port());
+    config.peers.insert(net.id(lo), low.local_addr());
+    config.backoff_max = Duration::from_millis(100);
+    let k = NoiseKeys::generate().unwrap();
+    let (follower, mut follower_inbox) = Transport::start(local_with(&net, &outsider, &k), config)
         .await
         .unwrap();
-    let k = NoiseKeys::generate().unwrap();
-    let session = channel::initiate(stream, &local(&net, hi, &k), net.id(lo)).await;
-    if let Ok(mut s) = session {
-        let _ = s
-            .writer
-            .send(&sagittarius_network::frame::encode(&vote(&net, hi, 1)))
-            .await;
+    let request = ConsensusMsg::Transactions(Payload::new(vec![vec![1]]));
+    follower.send(&net.id(lo), &request).unwrap();
+    let got = recv(&mut inbox).await;
+    assert_eq!(got.from, follower_id);
+    // The low node answers it, but its broadcasts reach only its audience.
+    low.send(&follower_id, &vote(&net, lo, 3)).unwrap();
+    assert_eq!(view_of(&recv(&mut follower_inbox).await.msg), 3);
+    low.set_audience([net.id(hi), net.id(lo)]);
+    assert_eq!(low.broadcast(&vote(&net, lo, 4)), Ok(0));
+    assert_eq!(view_of(&recv(&mut high_inbox).await.msg), 4);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(follower_inbox.try_recv().is_err(), "not in the audience");
+    assert_eq!(low.connected(), {
+        let mut both = vec![net.id(hi), follower_id];
+        both.sort();
+        both
+    });
+    for t in [low, high, follower] {
+        t.shutdown().await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(low.refused(), 1);
-    assert!(inbox.try_recv().is_err());
-    low.shutdown().await;
+}
+
+/// When both nodes of a pair have each other's address, they keep one
+/// session: the one the lower ID dialed.
+#[tokio::test]
+async fn both_dialing_keep_the_lower_ids_session() {
+    let net = TestNetwork::new(&[1, 1, 1, 1, 1]);
+    let mut nodes = mesh(&net, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for n in &nodes {
+        for other in &nodes {
+            if other.id != n.id {
+                let s = n.transport.stats(&other.id).unwrap();
+                assert!(s.connected, "{s:?}");
+            }
+        }
+    }
+    // Messages flow on the kept session, in order, once each.
+    for n in &nodes {
+        for k in 1..=5 {
+            assert_eq!(n.transport.broadcast(&vote(&net, n.index, k)), Ok(0));
+        }
+    }
+    for n in &mut nodes {
+        let mut last: BTreeMap<ValidatorId, u64> = BTreeMap::new();
+        for _ in 0..20 {
+            let m = recv(&mut n.inbox).await;
+            let k = view_of(&m.msg);
+            assert_eq!(k, last.get(&m.from).copied().unwrap_or(0) + 1);
+            last.insert(m.from, k);
+        }
+    }
+    for n in nodes {
+        n.transport.shutdown().await;
+    }
+}
+
+/// Both dialing at once, with no grace before the higher one dials: the
+/// pair settles on one session instead of trading sessions for ever.
+#[tokio::test]
+async fn simultaneous_dials_settle_on_one_session() {
+    let net = TestNetwork::new(&[1, 1]);
+    let mut nodes = mesh(&net, |c| {
+        c.backoff_min = Duration::from_millis(1);
+        c.backoff_max = Duration::ZERO;
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sessions = |n: &Node, other: ValidatorId| n.transport.stats(&other).unwrap().sessions;
+    let (a, b) = (nodes[0].id, nodes[1].id);
+    let before = (sessions(&nodes[0], b), sessions(&nodes[1], a));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = (sessions(&nodes[0], b), sessions(&nodes[1], a));
+    assert_eq!(before, after, "no new sessions once settled");
+    assert!(before.0 <= 2 && before.1 <= 2, "{before:?}");
+    nodes[0].transport.send(&b, &vote(&net, 0, 1)).unwrap();
+    assert_eq!(view_of(&recv(&mut nodes[1].inbox).await.msg), 1);
+    for n in nodes {
+        n.transport.shutdown().await;
+    }
+}
+
+/// The peer table is bounded: a new node beyond `max_peers` is refused
+/// unless an idle one that only dialed in can make room.
+#[tokio::test]
+async fn the_peer_table_is_bounded() {
+    let net = TestNetwork::new(&[1]);
+    let keys = NoiseKeys::generate().unwrap();
+    let mut config = Config::new(net.id(0), any_port());
+    config.max_peers = 2;
+    let (target, mut inbox) = Transport::start(local(&net, 0, &keys), config)
+        .await
+        .unwrap();
+    let addr = target.local_addr();
+    let net = &net;
+    let dial = |seed: u8| async move {
+        let signer = sagittarius_testkit::signer(seed);
+        let k = NoiseKeys::generate().unwrap();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        channel::initiate(stream, &local_with(net, &signer, &k), net.id(0)).await
+    };
+    let a = dial(50).await.unwrap();
+    let b = dial(51).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(target.connected().len(), 2);
+    // A third while both are connected: refused.
+    let mut c = dial(52).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(target.refused(), 1);
+    assert!(
+        tokio::time::timeout(WAIT, c.reader.next())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    // One hangs up: the next newcomer takes its place.
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut d = dial(53).await.unwrap();
+    d.writer
+        .send(&sagittarius_network::frame::encode(&vote(net, 0, 9)))
+        .await
+        .unwrap();
+    assert_eq!(view_of(&recv(&mut inbox).await.msg), 9);
+    assert_eq!(target.refused(), 1);
+    drop(b);
+    target.shutdown().await;
 }
 
 #[tokio::test]

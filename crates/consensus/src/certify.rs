@@ -129,6 +129,26 @@ impl StateCertifier {
         trim(&mut self.certified);
     }
 
+    /// D-177: takes a certificate verified elsewhere (a follower's, from a
+    /// committed range) as if it had formed here: compared with this
+    /// node's own claim at its height, if any.
+    pub fn received(&mut self, cert: VerifiedStateCert) -> Certified {
+        let height = cert.claim().height;
+        if self.certified.contains_key(&height) {
+            return Certified::Nothing;
+        }
+        self.votes.remove(&height);
+        self.certified.insert(height, cert.clone());
+        trim(&mut self.certified);
+        match self.ours.get(&height) {
+            Some(ours) if ours != cert.claim() => Certified::Diverged {
+                ours: *ours,
+                certified: *cert.claim(),
+            },
+            _ => Certified::Formed(cert),
+        }
+    }
+
     /// Heights with votes waiting for a quorum.
     pub fn open(&self) -> usize {
         self.votes.len()

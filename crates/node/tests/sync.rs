@@ -133,13 +133,18 @@ async fn a_data_directory_runs_one_node() {
         start(spec).await,
         Err(NodeError::Dir(DirError::Locked(_)))
     ));
+    // D-153: a key outside the set starts, as a follower.
     let mut stranger = cluster.spec(0);
     stranger.signer = Arc::new(sagittarius_testkit::signer(99));
     stranger.data_dir = cluster.dirs[1].0.clone();
-    assert!(matches!(
-        start(stranger).await,
-        Err(NodeError::NotAValidator)
-    ));
+    stranger.listen = any_port();
+    let mut follower = start(stranger).await.expect("a follower starts");
+    let s = follower
+        .wait_for(common::WAIT, |s| s.started)
+        .await
+        .unwrap();
+    assert!(s.follower && s.proposals_sent == 0, "{s:?}");
+    follower.stop().await.unwrap();
     node.stop().await.unwrap();
 }
 
@@ -157,7 +162,6 @@ async fn sync_answers_from_peers_not_asked_are_dropped() {
     let keys = &cluster.keys[3];
     let local = Local {
         context: *net.context(),
-        set: net.set().clone(),
         keys: keys.clone(),
         identity: Identity::sign(net.signer(3), net.context(), &keys.public),
         limits: FrameLimits::new(net.wire()),
@@ -175,6 +179,7 @@ async fn sync_answers_from_peers_not_asked_are_dropped() {
                 .map(sagittarius_types::ValidatedBlock::to_block)
                 .collect(),
             tip_qc: Some(net.full_qc(chain[2].round(), chain[2].id())),
+            certificates: Vec::new(),
         };
         let _ = rogue.broadcast(&ConsensusMsg::SyncResponse(answer));
         tokio::time::sleep(Duration::from_millis(5)).await;

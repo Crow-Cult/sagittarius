@@ -240,15 +240,12 @@ impl GenesisBuilder {
         self
     }
 
-    /// Unless overridden: version 0 for the key-value application, version 1
-    /// for the exchange (version 2 is opt-in until epochs run end to end,
-    /// D-158). The epoch length is set exactly from version 2.
+    /// Unless overridden, version 2 for both applications (D-174):
+    /// block timestamps and epochs. Versions 0 and 1 stay available for
+    /// existing chains. The epoch length is set exactly from version 2.
     pub fn build(mut self) -> GenesisConfig {
         self.validators.sort_by_key(|entry| entry.id);
-        let protocol_version = self.protocol_version.unwrap_or(match self.application {
-            Application::KeyValue => PROTOCOL_VERSION,
-            Application::Exchange(_) => 1,
-        });
+        let protocol_version = self.protocol_version.unwrap_or(PROTOCOL_V2);
         let epoch_length = (protocol_version >= PROTOCOL_V2)
             .then(|| self.epoch_length.unwrap_or(DEFAULT_EPOCH_LENGTH));
         GenesisConfig {
@@ -410,12 +407,36 @@ mod tests {
         Ed25519Signer::from_seed([seed; 32]).public_key()
     }
 
+    /// A version 0 key-value genesis, as recorded before version 2 became
+    /// the default.
     fn config() -> GenesisConfig {
         (1..=4)
             .fold(GenesisConfig::builder(), |b, i| {
                 b.validator(key(i), u64::from(i))
             })
+            .protocol_version(0)
             .build()
+    }
+
+    /// D-174: new chains are version 2 with 10,000 blocks per epoch, for
+    /// either application, unless a version is asked for.
+    #[test]
+    fn the_builder_defaults_to_version_2() {
+        let validators =
+            |b: GenesisBuilder| (1..=4).fold(b, |b, i| b.validator(key(i), u64::from(i)));
+        let kv = validators(GenesisConfig::builder()).build();
+        let ex = validators(GenesisConfig::builder())
+            .exchange(exchange())
+            .build();
+        for cfg in [kv, ex] {
+            assert_eq!(cfg.protocol_version, PROTOCOL_V2);
+            assert_eq!(cfg.epoch_length, Some(DEFAULT_EPOCH_LENGTH));
+            assert!(cfg.validate().is_ok());
+        }
+        let old = validators(GenesisConfig::builder())
+            .protocol_version(0)
+            .build();
+        assert_eq!((old.protocol_version, old.epoch_length), (0, None));
     }
 
     #[test]
@@ -437,6 +458,7 @@ mod tests {
             .fold(GenesisConfig::builder(), |b, i| {
                 b.validator(key(i), u64::from(i))
             })
+            .protocol_version(0)
             .build();
         assert_eq!(reversed.chain_id(), config().chain_id());
     }
@@ -594,6 +616,7 @@ mod tests {
                 b.validator(key(i), u64::from(i))
             })
             .exchange(exchange())
+            .protocol_version(1)
             .build()
     }
 

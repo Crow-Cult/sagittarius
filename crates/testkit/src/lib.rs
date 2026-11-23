@@ -7,4 +7,4 @@
 pub mod mocks;
 mod network;
 
-pub use network::{TestNetwork, signer};
+pub use network::{EXTRA_SEED, TestNetwork, signer};

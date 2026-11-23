@@ -73,7 +73,7 @@ impl DecodeWith for BlockHeader {
             },
             proposer: ValidatorId::decode(reader)?,
             payload_hash: PayloadHash::decode(reader)?,
-            justify: ParentCertificate::decode(reader)?,
+            justify: ParentCertificate::decode_with(reader, wire)?,
         })
     }
 }
