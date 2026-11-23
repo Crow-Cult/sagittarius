@@ -10,6 +10,9 @@
 //! hashing and signature checks come through its `Hasher` and `Verifier`
 //! traits.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 pub mod body;
 mod executor;
 pub mod receipt;

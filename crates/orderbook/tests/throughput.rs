@@ -5,6 +5,10 @@
 //! Ignored by default: a debug build or a busy CI runner says nothing about
 //! the target.
 
+// A speed measurement times itself; the engine it measures still never
+// reads a clock (D-185).
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 

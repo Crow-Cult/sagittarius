@@ -55,6 +55,7 @@ compatibility or equivalent performance.
 cargo test --workspace
 cargo clippy --workspace --all-targets
 python3 scripts/check_core_deps.py               # core crates free of I/O dependencies
+python3 scripts/check_adr.py                     # decision records, references, crate graph, core determinism (D-179)
 python3 tools/vectors/gen.py --check             # independent golden vectors; pip install -r tools/vectors/requirements.txt
 cargo test -p sagittarius-orderbook --release --test throughput -- --ignored --nocapture   # order-book engine speed (D-122)
 spec/tla/run.sh        # TLC safety model check; needs Java 11+, about an hour for all configurations

@@ -1,0 +1,17 @@
+# D-185: core crates stay deterministic. No hashed collections (their
+# iteration order is random per process), no clocks, no randomness; the
+# crate root denies float arithmetic outside tests. Checked by clippy in CI
+# and for presence by scripts/check_adr.py.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "D-185: use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "D-185: use BTreeSet" },
+    { path = "std::collections::hash_map::RandomState", reason = "D-185: no randomness" },
+    { path = "std::hash::RandomState", reason = "D-185: no randomness" },
+    { path = "std::time::Instant", reason = "D-185: no clocks; time comes in through inputs" },
+    { path = "std::time::SystemTime", reason = "D-185: no clocks; time comes in through inputs" },
+]
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "D-185: no clocks" },
+    { path = "std::time::SystemTime::now", reason = "D-185: no clocks" },
+    { path = "std::thread::sleep", reason = "D-185: no clocks" },
+]

@@ -3,6 +3,9 @@
 //! This crate has no dependencies and performs no I/O. Hashing and signature
 //! schemes are supplied by `sagittarius-crypto` through the traits defined here.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 pub mod bitmap;
 pub mod block;
 pub mod cert;

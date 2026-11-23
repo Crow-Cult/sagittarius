@@ -41,11 +41,11 @@ pub fn validator_set_hash(set: &ValidatorSet) -> Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
 
     #[test]
     fn same_bytes_hash_differently_per_domain() {
-        let digests: HashSet<_> = Domain::ALL.iter().map(|d| digest(*d, b"x")).collect();
+        let digests: BTreeSet<_> = Domain::ALL.iter().map(|d| digest(*d, b"x")).collect();
         assert_eq!(digests.len(), Domain::ALL.len());
     }
 

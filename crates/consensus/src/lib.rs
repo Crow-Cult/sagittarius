@@ -15,6 +15,9 @@
 //! Depends on `sagittarius-types`, `sagittarius-safety`, and
 //! `sagittarius-pacemaker`.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 pub mod certify;
 mod orphans;
 mod reducer;

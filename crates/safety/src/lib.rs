@@ -15,6 +15,9 @@
 //! Deterministic, no I/O: the journal, the signer, and the clock belong to the
 //! runtime. Depends only on `sagittarius-types`.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 mod rules;
 mod state;
 

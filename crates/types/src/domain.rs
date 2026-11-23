@@ -75,11 +75,11 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
 
     #[test]
     fn context_strings_are_distinct() {
-        let contexts: HashSet<_> = Domain::ALL.iter().map(|d| d.context()).collect();
+        let contexts: BTreeSet<_> = Domain::ALL.iter().map(|d| d.context()).collect();
         assert_eq!(contexts.len(), Domain::ALL.len());
     }
 }

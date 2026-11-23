@@ -12,6 +12,9 @@
 //! Depends only on `sagittarius-types` and, for the accumulator,
 //! `sagittarius-execution`.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 pub mod action;
 mod book;
 pub mod config;

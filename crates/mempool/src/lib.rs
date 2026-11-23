@@ -33,6 +33,9 @@
 //! Deterministic and free of I/O and clocks (D-89): ordered maps only, and
 //! time is counted in views supplied by the caller.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 use std::collections::BTreeMap;
 use std::fmt;
 

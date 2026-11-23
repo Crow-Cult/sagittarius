@@ -1009,35 +1009,63 @@ and [D-179](adr/D-179-adr-format-and-process.md), `proposed`: front matter as a 
 by a standard-library parser, a `kind` field (`code`, `intent`, `infrastructure`), every
 `code` ADR enforced by a test, script or model, and roles as `deciders`. D-179 is accepted
 with the commit that merges it; it is then the first record through the full cycle.
+D-179 accepted (merged in f67133b). The first new decision under it is
+[D-183](adr/D-183-enforced-by-may-name-checked-configuration-files.md), `proposed`
+(configuration files that a tool enforces count in `enforced_by`), found by the migration.
 
 ### E7.2 Migrate every decision
 
-- [ ] `scripts/adr/migrate.py`: one file per `D-xx` row, `docs/adr/D-xxx-<slug>.md`, number
+- [x] `scripts/adr/migrate.py`: one file per `D-xx` row, `docs/adr/D-xxx-<slug>.md`, number
       kept; the decision column becomes the decision, the rationale column the context and
       consequences; `refines`, `replaces` and `supersedes` in the text become links, ambiguous
       ones go on a review list; status `accepted` unless a later decision replaced it.
-- [ ] A round-trip check that every word of every row is in its file.
-- [ ] `docs/decisions.md` becomes a generated index, by area and by status.
+- [x] A round-trip check that every word of every row is in its file.
+- [x] `docs/decisions.md` becomes a generated index, by area and by status.
 - [ ] Area owners review their area's records and fill in options considered and
       consequences where the old row only implied them.
 
 Done when: every `D-xx` exists as an ADR, the index is generated, and every area is reviewed.
+Done (2026-11-23) except the owners' confirmation: `scripts/adr/` (`adr.py` reads and writes
+the front matter subset; `migrate.py` with `--check`, the round trip, 178 of 178;
+`migration_data.py` holds the area review: area, kind, dates and `enforced_by` for each
+record, and the links the text states in words; `index.py` with `--check`). The records keep
+the log's decision and consequence word for word; options are only what the log's text
+states, else "Not recorded when decided". Superseded: D-02 by D-135, D-19 by D-127, D-158 by
+D-174. The three unresolved choices are `proposed` D-180 to D-182 (W1.1). Review list for
+the area owners: D-02, D-19 and D-158 superseded; D-12 and D-17 refined rather than
+superseded (by D-137 and D-139, and by D-115); D-136 `intent` until it is built; D-07 the only
+`code` decision enforced by review alone, for E7.3's crate dependency check. Every
+`enforced_by` entry resolves (tests as `check_verification.py` resolves them).
 
 ### E7.3 Deterministic checks
 
-- [ ] `scripts/check_adr.py` with `--self-test`: front matter schema, the status vocabulary,
+- [x] `scripts/check_adr.py` with `--self-test`: front matter schema, the status vocabulary,
       unique IDs, links consistent both ways, superseded records name their successor, every
       `D-xx` reference in code, tests and docs resolves to an ADR that is not rejected
       (deprecated or superseded: a warning naming the successor), the index up to date, and
       every `enforced_by` entry exists (tests resolved as `check_verification.py` does).
-- [ ] Fitness functions: attach the existing checks to their ADRs (`check_core_deps.py`,
+- [x] Fitness functions: attach the existing checks to their ADRs (`check_core_deps.py`,
       `tools/vectors/gen.py --check`, the TLC configurations, `check_verification.py`) and add
       checks for decisions code can show: dependency direction between crates; no hash maps,
       floats, clocks or randomness in core crates; no `unsafe`.
-- [ ] An enforcement report: the share of accepted ADRs enforced by tests, scripts or models,
+- [x] An enforcement report: the share of accepted ADRs enforced by tests, scripts or models,
       by area, against a target set in E7.1.
 
 Done when: `check_adr.py` is a required CI check, and the report meets its target.
+Done (2026-11-23) except making it required, which is branch protection (E7.5):
+`scripts/check_adr.py` runs in CI (job `adr`) with a 12-fault `--self-test`; it checks the
+records and their links, every `D-xx` reference in code, tests, scripts and docs (superseded
+ones are warnings), `enforced_by` (tests as `check_verification.py` resolves them, scripts,
+TLC configurations, configuration files per [D-183](adr/D-183-enforced-by-may-name-checked-configuration-files.md)),
+the index, and [`docs/adr/enforcement.md`](adr/enforcement.md): all 159 accepted `code`
+records are enforced (target met). New, `proposed`:
+[D-184](adr/D-184-workspace-crate-dependencies.md), allowed edges between workspace crates,
+each citing its decision (closes D-07); [D-185](adr/D-185-core-crates-stay-deterministic.md),
+a `clippy.toml` in each core crate disallowing hashed collections, clocks and sleeps, and float
+arithmetic denied outside tests. Two test modules moved from `HashSet` to `BTreeSet`, two speed
+tests allow the clock lints locally, and the signature cache (D-106) uses a `BTreeMap` (hit
+path about 0.5 to 0.65 µs at 262,144 entries). `unsafe` stays forbidden by the workspace
+lints (D-08, `Cargo.toml`).
 
 ### E7.4 Advisory AI review
 

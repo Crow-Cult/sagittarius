@@ -851,7 +851,9 @@ every milestone exit gate, starting with M5's, and whenever `spec/tla/` changes.
 Results go into the TLC table in [protocol](protocol.md#safety-model-check).
 
 Every routine verification run also runs `scripts/check_verification.py`
-(decided in the same review). It fails when this document cites a test or a
+(decided in the same review), and since E7.3 `scripts/check_adr.py`: the decision
+records, what enforces each, and the crate graph and determinism rules of D-184 and
+D-185. It fails when this document cites a test or a
 vector that does not exist, or a test under a path that does not lead to the
 file holding it, so a renamed or deleted test takes its citation with it;
 `--self-test` confirms it catches both.

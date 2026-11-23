@@ -14,6 +14,9 @@
 //!
 //! Depends only on `sagittarius-types`, as the architecture requires.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 mod collector;
 mod pacemaker;
 mod timer;

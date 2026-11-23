@@ -1,7 +1,7 @@
 ---
 id: D-179
 title: Decisions are ADRs with checkable front matter, one status lifecycle and fixed areas
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: process
@@ -10,7 +10,7 @@ refines: []
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - scripts/check_adr.py
 ---
 
 # D-179: Decisions are ADRs with checkable front matter, one status lifecycle and fixed areas

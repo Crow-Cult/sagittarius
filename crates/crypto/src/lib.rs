@@ -9,6 +9,9 @@
 //! [`Blake3Hasher`], [`Ed25519Verifier`], and [`Ed25519Signer`] implement the
 //! `sagittarius-types` scheme traits.
 
+// D-185: no float arithmetic in core crates (tests may use it).
+#![cfg_attr(not(test), deny(clippy::float_arithmetic))]
+
 pub mod batch;
 pub mod cache;
 pub mod ed25519;

@@ -338,6 +338,8 @@ fn a_non_canonical_s_is_refused_in_an_otherwise_valid_batch() {
 /// in release.
 #[test]
 #[ignore = "timing; run by hand"]
+// A speed measurement times itself; the verifier never reads a clock (D-185).
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 fn batch_speed() {
     let signers: Vec<_> = (0..64u8)
         .map(|i| Ed25519Signer::from_seed([i; 32]))

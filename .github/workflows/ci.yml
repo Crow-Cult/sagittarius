@@ -65,6 +65,19 @@ jobs:
           python3 scripts/check_core_deps.py --self-test
           python3 scripts/check_core_deps.py
 
+  adr:
+    name: decision records (D-179, D-184, D-185)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Records, links, references, enforcement, the index, the crate graph
+      # and the core crates' determinism configuration.
+      - run: python3 scripts/check_adr.py --self-test
+      - run: python3 scripts/check_adr.py
+
   vectors:
     name: golden vectors (independent Python implementation)
     runs-on: ubuntu-latest

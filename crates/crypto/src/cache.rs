@@ -8,12 +8,14 @@
 //! refuses exactly what [`crate::Ed25519Verifier`] does; only failures are
 //! not remembered, so invalid signatures cannot fill the cache.
 //!
-//! Both caches are bounded and forget their oldest entries first. Clones
+//! Both caches are bounded and forget their oldest entries first; they are
+//! ordered maps, as everything in core crates is (D-185), though no answer
+//! depends on their order. Clones
 //! share one cache, which a mutex guards only for lookups and insertions;
 //! the curve arithmetic runs outside it, so worker threads verify in
 //! parallel.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sagittarius_types::{
@@ -45,15 +47,15 @@ pub struct CacheStats {
 
 #[derive(Debug)]
 struct Fifo<K, V> {
-    map: HashMap<K, V>,
+    map: BTreeMap<K, V>,
     order: VecDeque<K>,
     capacity: usize,
 }
 
-impl<K: std::hash::Hash + Eq + Copy, V> Fifo<K, V> {
+impl<K: Ord + Copy, V> Fifo<K, V> {
     fn new(capacity: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: BTreeMap::new(),
             order: VecDeque::new(),
             capacity: capacity.max(1),
         }
