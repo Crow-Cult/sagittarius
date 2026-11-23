@@ -271,6 +271,26 @@ impl Cluster {
         self.finalized_in(&self.dirs[i].0)
     }
 
+    /// Node `i`'s finalized blocks from height 1, as (round, the view its
+    /// parent certificate certifies, proposer).
+    pub fn rounds(&self, i: usize) -> Vec<(u64, u64, sagittarius_types::ValidatorId)> {
+        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        let store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        let (tip, _) = store.finalized_tip().unwrap();
+        (1..=tip.get())
+            .map(|h| {
+                let id = store.finalized_at(Height::new(h)).unwrap().unwrap();
+                let block = store.get(&id).unwrap().unwrap();
+                let header = block.header();
+                (
+                    header.round.get(),
+                    header.justify.view().get(),
+                    header.proposer,
+                )
+            })
+            .collect()
+    }
+
     /// The finalized block IDs in the store under `data_dir`.
     pub fn finalized_in(&self, data_dir: &std::path::Path) -> Vec<BlockId> {
         let dir = DataDir::open(data_dir, self.net.context()).unwrap();

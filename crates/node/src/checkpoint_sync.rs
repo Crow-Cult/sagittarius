@@ -24,10 +24,10 @@ use sagittarius_network::{Inbound, Transport};
 use sagittarius_storage::{BlockDb, DataDir};
 use sagittarius_types::{
     BlockId, BlockStore, COMMITMENT_LTHASH, CommitProof, ConsensusMsg, Encode, EpochLink,
-    EpochNumber, Executor, ExecutorSnapshot, HashedIds, Height, MAX_SNAPSHOT_BYTES, ParentRef,
-    RequestId, Round, SnapshotOffer, SnapshotRequest, SnapshotResponse, StateCertificate, SyncKind,
-    SyncRequest, SyncResponse, ValidatedBlock, ValidatorEntry, ValidatorId, ValidatorSet,
-    VerifiedStateCert, decode_exact_with, entries_hash,
+    EpochNumber, Executor, ExecutorSnapshot, HashedIds, Height, MAX_EPOCH_LINKS,
+    MAX_SNAPSHOT_BYTES, ParentRef, RequestId, Round, SnapshotOffer, SnapshotRequest,
+    SnapshotResponse, StateCertificate, SyncKind, SyncRequest, SyncResponse, ValidatedBlock,
+    ValidatorEntry, ValidatorId, ValidatorSet, VerifiedStateCert, decode_exact_with, entries_hash,
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -37,18 +37,31 @@ use crate::runtime::{NodeError, NodeSpec};
 type Store = BlockDb<Blake3Hasher, Ed25519Verifier>;
 type Validator = sagittarius_types::BlockValidator<Blake3Hasher, Ed25519Verifier>;
 
+/// Why a stored checkpoint is not offered to an asker.
+enum Unlinked {
+    /// This store lacks a link on the way.
+    Missing,
+    /// More links than one offer may carry (D-171).
+    TooFar,
+}
+
 /// D-171: the links from `from` up to the checkpoint certified by `cert`
-/// (through its own epoch when it is at that epoch's boundary); `None` if
-/// this store lacks one.
+/// (through its own epoch when it is at that epoch's boundary), at most
+/// `max` of them.
 fn links(
     store: &Store,
     genesis: &ValidatedGenesis,
     from: EpochNumber,
     cert: &StateCertificate,
-) -> Option<Vec<EpochLink>> {
+    max: usize,
+) -> Result<Vec<EpochLink>, Unlinked> {
     let at_boundary =
         store.validator_of(cert.epoch).and_then(Validator::boundary) == Some(cert.claim.height);
     let end = cert.epoch.get() + u64::from(at_boundary);
+    let needed = end.saturating_sub(from.get());
+    if usize::try_from(needed).map_or(true, |n| n > max) {
+        return Err(Unlinked::TooFar);
+    }
     (from.get()..end)
         .map(|e| {
             let (bytes, validators) = store.epoch_link(EpochNumber::new(e)).ok()??;
@@ -59,15 +72,30 @@ fn links(
                 validators,
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Unlinked::Missing)
 }
 
 /// The newest stored checkpoint above `above` that has a certificate and a
-/// provable range, as an offer (D-130).
+/// provable range, as an offer (D-130); on version 2, one the asker's epoch
+/// reaches within [`MAX_EPOCH_LINKS`] links (D-171).
 pub(crate) fn offer(
     store: &Store,
     genesis: &ValidatedGenesis,
     request: &SnapshotRequest,
+) -> SnapshotResponse {
+    offer_within(store, genesis, request, MAX_EPOCH_LINKS)
+}
+
+/// [`offer`] with at most `max_links` epoch links. A checkpoint further
+/// from the asker's epoch is skipped, not offered: the asker could not
+/// decode it, and an older checkpoint may still be within reach. An asker
+/// beyond every stored one gets no offer at once and syncs by range.
+fn offer_within(
+    store: &Store,
+    genesis: &ValidatedGenesis,
+    request: &SnapshotRequest,
+    max_links: usize,
 ) -> SnapshotResponse {
     let none = SnapshotResponse {
         request_id: request.request_id,
@@ -107,9 +135,17 @@ pub(crate) fn offer(
             continue;
         };
         let epochs = match request.epoch {
-            Some(from) => match links(store, genesis, from, &cert) {
-                Some(links) => Some(links),
-                None => continue,
+            Some(from) => match links(store, genesis, from, &cert, max_links) {
+                Ok(links) => Some(links),
+                Err(Unlinked::TooFar) => {
+                    tracing::debug!(
+                        asker = from.get(),
+                        checkpoint = cert.epoch.get(),
+                        "checkpoint more than {max_links} epochs ahead of the asker: not offered"
+                    );
+                    continue;
+                }
+                Err(Unlinked::Missing) => continue,
             },
             None => None,
         };
@@ -320,6 +356,13 @@ pub(crate) async fn at_start(
             Err(why) => tracing::warn!(from = %peer, reason = why, "checkpoint offer refused"),
         }
     }
+    // No offer: nothing far enough ahead, or (D-171) every stored
+    // checkpoint more than MAX_EPOCH_LINKS epochs ahead; peers skip those
+    // at once, so this is reached without waiting out each peer.
+    tracing::info!(
+        above = above.get(),
+        "no certified checkpoint offered within reach; syncing by range"
+    );
     Ok(None)
 }
 
@@ -570,6 +613,61 @@ mod tests {
         bare.epochs = Some(Vec::new());
         assert!(check(net.genesis(), &e1, &bare).is_ok());
         assert!(check(net.genesis(), &e1, &good).is_err());
+    }
+
+    /// D-171: an offer carries at most the cap's links. A checkpoint further
+    /// from the asker's epoch is not offered at all (the asker could not
+    /// decode it), so the asker gets no offer at once and syncs by range.
+    #[test]
+    fn a_checkpoint_beyond_the_link_cap_is_not_offered() {
+        let net = TestNetwork::v2(&[1, 1, 1, 1]);
+        let (good, _) = offer_at_1500(&net);
+        let checked = check(net.genesis(), &net.block_validator(), &good).unwrap();
+        let dir = std::env::temp_dir().join(format!("sagittarius-link-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(&dir.join("blocks.redb"), net.block_validator()).unwrap();
+        store
+            .install_base(
+                &checked.epochs,
+                &checked.blocks,
+                &checked.proof,
+                checked.snapshot.height,
+                &checked.snapshot.to_bytes(),
+                &checked.cert.cert().to_canonical_bytes(),
+            )
+            .unwrap();
+        let from_epoch_0 = SnapshotRequest {
+            request_id: RequestId::new(1),
+            above: Height::new(1),
+            epoch: Some(EpochNumber::ZERO),
+        };
+        // One link from epoch 0 to the checkpoint in epoch 1.
+        let within = offer_within(&store, net.genesis(), &from_epoch_0, 1);
+        let offered = within.offer.expect("one link is within a cap of one");
+        assert_eq!(offered.epochs.map(|l| l.len()), Some(1));
+        assert_eq!(offered.certificate, good.certificate);
+        assert!(
+            offer_within(&store, net.genesis(), &from_epoch_0, 0)
+                .offer
+                .is_none(),
+            "beyond the cap, no offer"
+        );
+        // An asker already in epoch 1 needs no link, so even a cap of zero
+        // reaches it.
+        let from_epoch_1 = SnapshotRequest {
+            epoch: Some(EpochNumber::new(1)),
+            ..from_epoch_0
+        };
+        let current = offer_within(&store, net.genesis(), &from_epoch_1, 0);
+        assert_eq!(
+            current.offer.and_then(|o| o.epochs).map(|l| l.len()),
+            Some(0)
+        );
+        // The node's own cap is D-171's.
+        assert!(offer(&store, net.genesis(), &from_epoch_0).offer.is_some());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A checkpoint at a boundary: its range ends at the closing block,

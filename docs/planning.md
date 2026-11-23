@@ -132,6 +132,13 @@ In order, the work that unblocks the most:
     [M6 exit gate](verification.md#m6-exit-gate).
 32. M7 after the M6 exit gate: ADRs and team workflow (E7.1 to E7.5 below). Its CI work
     absorbs item 1, CI as a required check.
+33. ~~Hardening before W1: the findings left open at the M6 gate.~~ Done (2026-11-23):
+    a node-level test of a root that differs from its certificate (and the stopped node's
+    status now says `halted`); the benchmark measures timed-out views on views made to time
+    out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
+    more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
+    tested). See [verification](verification.md#hardening-2026-11-23).
+34. W1, the trading web app, from W1.1's decisions.
 
 ---
 

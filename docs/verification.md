@@ -788,6 +788,27 @@ without default features), every workspace test, the core-dependency rule, the i
 vectors, the M3 report check, the devnet at versions 1 and 2, and this document's
 citations (`scripts/check_verification.py`).
 
+### Hardening (2026-11-23)
+
+The findings left open at the M6 gate, closed before the web track (W1).
+
+| Finding | Fix and tests |
+| --- | --- |
+| No node-level test of a node whose own state root differs from a certificate (D-127) | `node/tests/followers::a_node_whose_root_differs_from_a_certificate_stops`: a relay replaces every certificate in the committed ranges a follower pulls with one the genesis validators sign over another root; the follower executes the same blocks, stops with "differs from its certificate", and its last status says `halted`, while the validators carry on. No test hook in the runtime. |
+| A node that stopped on an error kept publishing the status from before (found by the test above: `halted` was set but never seen) | The runtime publishes its status once more when it stops on an error. |
+| The benchmark passed "timed-out views p99, one validator down" with no sample: leader reputation (D-102) steered every view away from the killed validator | D-190: `/status` names `next_leader`, the next view's on-track proposer; `scripts/bench.py` freezes the victim while the others name it, three times, so those views must time out, and a row with no sample reads "not measured" and fails. `node/tests/leader::the_status_names_the_next_views_on_track_proposer` (with one validator down, the named proposer is the proposer of every finalized block entered on track); `scripts/bench.py --smoke` in CI runs one probe; the [baseline](m4-baseline.md) was rerun. |
+| A node more than 1,024 epochs behind waited out each peer's oversized checkpoint offer, which it could not decode (D-171) | Peers skip a checkpoint beyond the link cap and offer an older one within reach, or none at once; the asker syncs by range. `node::checkpoint_sync::tests::a_checkpoint_beyond_the_link_cap_is_not_offered` (one link within a cap of one, none beyond a cap of zero, an asker in the checkpoint's epoch needs none, and the node's cap is D-171's). |
+
+Mutants, each caught: the divergence ignored, the final status not published, the next
+view's proposer computed for the current view, from any block of the tree, or from the
+previous view's block, or not recomputed when the view changes, the link cap off by one
+either way, and the node's own cap replaced by zero. The baseline was rerun twice: the
+first run, with `next_leader` recomputed on every turn of the node's loop, failed the
+8,000 tx/s step (3,022 tx/s committed); with it computed once per view the step passes
+(7,825 tx/s) and every target is met. Two runs on a shared two-core host cannot tell that
+cost from noise; the per-view computation stays either way. Three of six probes caught
+the window before the frozen validator would have proposed.
+
 ## Simulator contract
 
 ```text

@@ -464,3 +464,108 @@ async fn a_follower_refuses_forged_certificates() {
     }
     relaying.abort();
 }
+
+/// D-127 at the node: a node whose own state root differs from a valid
+/// certificate stops, and says so. A relay hands a follower committed ranges
+/// in which every certificate is replaced by one the genesis validators
+/// signed over another root (the test holds their keys); the follower
+/// executes the same blocks, finds its root differs, and stops with the
+/// error and `halted` set, while the validators carry on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_root_differs_from_a_certificate_stops() {
+    use sagittarius_types::{CertificateProof, ConsensusMsg, Digest, StateVote};
+    let cluster = Cluster::v2(4, "diverge");
+    let mut nodes = Vec::new();
+    for i in 0..4 {
+        nodes.push(cluster.start(i).await);
+    }
+    for node in &mut nodes {
+        reach(node, 30).await;
+    }
+    let relay = sagittarius_testkit::signer(96);
+    let keys = sagittarius_network::NoiseKeys::generate().unwrap();
+    let local = sagittarius_network::Local {
+        context: *cluster.net.context(),
+        keys: keys.clone(),
+        identity: sagittarius_network::Identity::sign(&relay, cluster.net.context(), &keys.public),
+        limits: sagittarius_network::FrameLimits::new(cluster.net.wire()),
+    };
+    let relay_id = sagittarius_crypto::Blake3IdScheme.validator_id(&relay.public_key());
+    let relay_addr = common::any_port();
+    let mut config = sagittarius_network::Config::new(relay_id, relay_addr);
+    let zero = cluster.net.id(0);
+    config.peers.insert(zero, cluster.addrs[&zero]);
+    let (bare, mut inbox) = sagittarius_network::Transport::start(local, config)
+        .await
+        .unwrap();
+    let outsider = Cluster::outsider(97, "diverge-follower");
+    let follower_id =
+        sagittarius_crypto::Blake3IdScheme.validator_id(&outsider.signer.public_key());
+    let mut spec = cluster.outsider_spec(&outsider);
+    spec.peers = std::iter::once((relay_id, relay_addr)).collect();
+    let mut follower = sagittarius_node::start(spec)
+        .await
+        .expect("the follower starts");
+    let net = &cluster.net;
+    let certs = net.cert_verifier();
+    let mut replaced = 0u64;
+    let relaying = async {
+        while let Some(inbound) = inbox.recv().await {
+            match inbound.msg {
+                ConsensusMsg::SyncRequest(request) if inbound.from == follower_id => {
+                    let _ = bare.send(&zero, &ConsensusMsg::SyncRequest(request));
+                }
+                ConsensusMsg::SyncResponse(mut response) if inbound.from == zero => {
+                    for cert in &mut response.certificates {
+                        // Epoch 0 only (the genesis set signs it); a 1,000
+                        // block epoch is far longer than this test.
+                        assert_eq!(cert.epoch, EpochNumber::ZERO);
+                        let mut claim = cert.claim;
+                        claim.state_root = Digest::new([7; 32]);
+                        let votes: Vec<_> = (0..net.len())
+                            .map(|i| {
+                                certs
+                                    .verify_state_vote(&StateVote::sign(
+                                        net.signer(i),
+                                        *net.context(),
+                                        cert.epoch,
+                                        claim,
+                                        net.id(i),
+                                    ))
+                                    .unwrap()
+                            })
+                            .collect();
+                        *cert = certs.assemble_state_cert(&votes).unwrap().cert().clone();
+                        assert!(matches!(cert.proof, CertificateProof::Individual(_)));
+                        replaced += 1;
+                    }
+                    let _ = bare.send(&follower_id, &ConsensusMsg::SyncResponse(response));
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = relaying => panic!("the relay's transport closed"),
+        stopped = tokio::time::timeout(WAIT, follower.closed()) => {
+            stopped.expect("the follower stops on its own");
+        }
+    }
+    let s = follower.status();
+    assert!(s.halted, "the status says why it stopped: {s:?}");
+    assert!(replaced > 0, "certificates were replaced on the way");
+    let why = follower.stop().await.expect_err("it stopped on an error");
+    assert!(
+        why.to_string().contains("differs from its certificate"),
+        "{why}"
+    );
+    // The validators are not affected: they keep committing.
+    let target = nodes[0].status().committed.get() + 10;
+    for node in &mut nodes {
+        let s = reach(node, target).await;
+        assert!(!s.halted, "{s:?}");
+    }
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+}
