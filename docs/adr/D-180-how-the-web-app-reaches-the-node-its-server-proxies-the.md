@@ -1,6 +1,6 @@
 ---
 id: D-180
-title: How the web app reaches the node: its server proxies the node's API on localhost
+title: The web app reaches the node through its own server, and the node's API stays on localhost
 status: proposed
 date: 2026-11-23
 deciders: [maintainer]
@@ -13,27 +13,46 @@ enforced_by:
   - review
 ---
 
-# D-180: How the web app reaches the node: its server proxies the node's API on localhost
+# D-180: The web app reaches the node through its own server, and the node's API stays on localhost
 
 ## Context and problem
 
-How the web app reaches the node (W1.1); deadline: before W1.4. One of the three "Unresolved choices" of the [decision log](../decisions.md),
-moved here as a `proposed` record in E7.2 (D-179). The web track (W1) decides it
-in W1.1; until then this record holds the leaning, not a decision.
+The browser app (W1) reads books, trades, accounts and transaction status
+from a node and submits signed transactions to it. The node's HTTP API binds
+to localhost by default and has no cross-origin policy (D-88), because it
+was written for operators and the devnet scripts. One of the three
+"Unresolved choices" of the decision log, moved here in E7.2. Decided in W1.1 (2026-11-23); `proposed` until the pull request that builds it, which accepts it and names its tests (D-187).
 
 ## Options considered
 
-1. **The app's server proxies the node's API**, which stays on localhost (D-88), so the node needs no CORS setting.
-2. **The browser calls the node's API directly**, which needs the API bound beyond localhost and a CORS policy on the node.
+1. **The app's server proxies the node's API.** Next.js route handlers
+   forward an allowlist of endpoints to the node on localhost, with request
+   limits. The node stays as it is; one more hop per request.
+2. **The browser calls the node directly.** The API binds beyond
+   localhost and gains a CORS policy and its own limits. Fewer parts, but the
+   node's operator API faces the internet, reversing D-88's posture.
 
 ## Decision
 
-Proposed, from the log: Open. Leaning: the app's server proxies the node's API, which stays on localhost (D-88), so the node needs no CORS setting.
+Option 1. `web/app` serves, under its own origin, route handlers that
+forward to one node's API (address from the app's server configuration,
+default `127.0.0.1:26700`): the read endpoints the screens use (`/status`,
+`/markets`, `/book/{market}`, `/trades/{market}`, `/account/{id}` with its
+`/orders` and `/trades`, `/order/{height}/{tx}/{action}`, `/block/{height}`,
+`/certificate/{height}`, `/tx/{id}`) and `POST /tx`. Nothing else is
+forwarded: not `/txs`, `/set-change`, `/validators`, `/samples` or
+`/metrics`. Each handler bounds the request body and the time
+it waits, and passes the node's status code and body through. The browser
+never learns the node's address.
 
 ## Consequences
 
-Not recorded yet; W1.1 fills them in when the record is accepted or rejected.
+- Good: no node change; the operator API stays private; the proxy is the
+  one place for rate limits and, later, caching.
+- Bad: one more hop per request and a server process to run beside the
+  node; the proxy must track the node's endpoints.
 
 ## Confirmation
 
-Review until W1 builds it; the record names its tests when it is accepted.
+The pull request that builds it (W1.3) names its tests: an allowlist test
+(forwarded and refused paths) and request limits.

@@ -55,6 +55,10 @@ who owns what, and how to land a change with its decision record.
 | `sagittarius-orderbook` | The spot order-book engine (M5, core): markets and assets from genesis, balances and supply, books in price-time priority, the in-block phases, matching with fees and self-trade prevention, mint and transfer, state elements with a per-block `LtHash16` commit, and the version 2 snapshot; specified in [`docs/orderbook.md`](docs/orderbook.md) |
 | `sagittarius-testkit` | Test-only: deterministic keys, weighted networks, fixtures, in-memory mocks, golden-vector tests |
 
+The web track (W1, D-191) is a bun workspace under `web/`: `web/app`, the trading app
+(Next.js, shadcn/ui), and `web/sdk`, `@sagittarius/sdk`, the TypeScript encodings, digests and
+signing, held to the golden vectors (D-192).
+
 ```sh
 cargo test --workspace --locked                  # the toolchain is pinned in rust-toolchain.toml (D-189)
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -73,6 +77,8 @@ python3 scripts/devnet.py                          # four validator processes on
                                                    # on version 2 (the default) a fifth process joins and v3 leaves at the boundary
 python3 scripts/devnet.py --keep                   # the same, left running (endpoints are printed)
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
+(cd web && bun install && bun run --cwd sdk test)  # the web track (D-191): the TypeScript SDK against the golden vectors
+(cd web && bun run --cwd app dev)                  # the trading web app (W1), on localhost:3000
 ```
 
 Running a validator by hand:

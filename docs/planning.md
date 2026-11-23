@@ -33,7 +33,7 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
-| W1 | Trading web app, frontend track (parallel to M6) | Not started | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 decided; W1.2 SDK encodings and signing done | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -138,7 +138,8 @@ In order, the work that unblocks the most:
     out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
     more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
     tested). See [verification](verification.md#hardening-2026-11-23).
-34. W1, the trading web app, from W1.1's decisions.
+34. W1, the trading web app. W1.1 decided and W1.2's encodings done (2026-11-23); next
+    W1.3, the app's proxy to the node (D-180).
 
 ---
 
@@ -936,24 +937,42 @@ D-134). Owner: frontend. Lives in this repository under `web/` (Next.js, TypeScr
 
 ### W1.1 Decisions
 
-- [ ] Workspace layout: `web/sdk` (the TypeScript SDK) and `web/app` (the Next.js app), with
+- [x] Workspace layout: `web/sdk` (the TypeScript SDK) and `web/app` (the Next.js app), with
       their own CI job beside the Rust one.
-- [ ] API access: the app's server proxies the node's API, which stays on localhost (D-88),
+- [x] API access: the app's server proxies the node's API, which stays on localhost (D-88),
       or the node gains a CORS setting.
-- [ ] Key custody on the devnet: an Ed25519 key generated in the browser, kept in IndexedDB,
+- [x] Key custody on the devnet: an Ed25519 key generated in the browser, kept in IndexedDB,
       exportable, never sent to a server.
-- [ ] Funding: a devnet faucet service that holds the genesis faucet key (D-116) and mints to
+- [x] Funding: a devnet faucet service that holds the genesis faucet key (D-116) and mints to
       new accounts, rate limited.
-- [ ] Updates: polling the D-134 cursors first, or a push stream from the node (W1.3).
+- [x] Updates: polling the D-134 cursors first, or a push stream from the node (W1.3).
+
+Done (2026-11-23): [D-191](adr/D-191-web-track-is-one-bun-workspace-in-this-repository.md),
+one bun workspace in this repository (the `next-app` template moved to `web/app`, Next.js 16
+with shadcn/ui; `web/sdk`; `web/bun.lock`; `.github/workflows/web.yml`, a required check);
+[D-180](adr/D-180-how-the-web-app-reaches-the-node-its-server-proxies-the.md), the app's server
+proxies an allowlist of the node's endpoints, which stay on localhost;
+[D-181](adr/D-181-key-custody-and-funding-on-the-devnet-keys-stay-in-the.md), keys made and
+kept in the browser, exportable encrypted, and a faucet route in the app's server, rate
+limited; [D-182](adr/D-182-polling-or-a-push-stream-for-the-web-app-poll-the-d-134.md),
+polling first. D-180 to D-182 stay `proposed` until the pull requests that build them
+(W1.3 to W1.5) accept them.
 
 ### W1.2 TypeScript SDK (`web/sdk`)
 
-- [ ] Canonical encodings: the transaction envelope (D-17), order bodies and actions
+- [x] Canonical encodings: the transaction envelope (D-17), order bodies and actions
       (D-113), receipts and action results (D-124); BLAKE3 domain digests with the context
       strings of `types::domain`; account IDs; Ed25519 signing.
-- [ ] The SDK reproduces every entry it covers in `crates/testkit/tests/vectors/v0.txt` and
+- [x] The SDK reproduces every entry it covers in `crates/testkit/tests/vectors/v0.txt` and
       `crates/orderbook/tests/vectors/orderbook.txt`, checked in CI, so it cannot drift from
       the node.
+
+Done (2026-11-23): [D-192](adr/D-192-the-typescript-sdk-is-noble-and-a-hand-written-codec.md),
+`@sagittarius/sdk`: a hand-written codec (exact decoding, bounded lengths, `bigint` amounts)
+over `@noble/hashes` and `@noble/curves`; transactions signed, identified and verified; order
+book actions, results, receipts, assets and markets. `web/sdk/test/vectors.test.ts` rebuilds
+the 28 client entries of `v0.txt`, `v2.txt` and `orderbook.txt` and lists the other 97 with
+why a client does not need them, so a new vector fails until decided; 19 mutants caught.
 
 ### W1.3 Node API for the browser (backend sub-task)
 

@@ -810,6 +810,23 @@ first run, with `next_leader` recomputed on every turn of the node's loop, faile
 cost from noise; the per-view computation stays either way. Three of six probes caught
 the window before the frozen validator would have proposed.
 
+## W1 coverage
+
+### TypeScript SDK (W1.2)
+
+| Requirement | Evidence |
+| --- | --- |
+| The SDK signs, identifies and encodes exactly what the node does (D-192) | `web/sdk/test/vectors.test.ts`: the 28 client entries of `v0.txt`, `v2.txt` and `orderbook.txt` rebuilt from `gen.py`'s inputs and decoded back (chain IDs, contexts, the signed transaction, its ID, account and version 2 payload entry, receipts of every kind, assets, the market, a body with every action, results with every reason, the scenario block's results and receipt); a signature refused under another context, nonce, body or bit; trailing bytes, unknown tags and lists over their bound refused. |
+| No vector goes unnoticed | The same file lists the other 97 entries with the reason a client does not need them; an entry in neither list, or a listed one that no longer exists, fails it. |
+| Run on every pull request | `.github/workflows/web.yml` (D-191), a required check. |
+
+Mutants of the SDK, each caught: the three domain strings, little-endian u16 and u64, a
+`Bytes` without its length, trailing bytes and oversized lists accepted, a transaction
+preimage without its context, a version 2 entry without its tag, the side and time-in-force
+orders, a transfer tagged as a mint, two reasons swapped, the fees and the order ID's fields
+reordered, more than 16 actions encoded, a stale receipt read as gapped, and any signature
+accepted.
+
 ## Simulator contract
 
 ```text
