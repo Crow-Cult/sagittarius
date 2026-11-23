@@ -511,6 +511,7 @@ repeated runs.
 | `node.toml` parses with paths resolved against its directory; unknown fields and bad values are refused | `node/config::a_full_file_parses_and_resolves_paths`, `defaults_and_errors` |
 | `keygen`, `genesis`, and `tx` compose; the same validators give the same chain ID and file | `node/tests/cli::keygen_genesis_and_tx_compose` |
 | Bad usage exits with 2, runtime errors with 1 | `node/tests/cli::bad_usage_exits_with_two` |
+| A single-value flag given twice is bad usage on every command and writes nothing; flags marked `...` still repeat (D-188) | `node/tests/cli::a_repeated_single_value_flag_is_refused` |
 | `/metrics` is valid Prometheus text | `node/api::metrics_are_prometheus_text` |
 | Four validator processes finalize; 30 transactions commit with `applied` receipts on every node; a validator killed with SIGKILL restarts, replays its store, catches up, and reports every transaction; all four agree on finalized blocks; survivors exit 0 on SIGTERM; the restarted node logged two starts | CI: `scripts/devnet.py` (about 3 s after the build) |
 
