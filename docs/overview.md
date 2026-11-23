@@ -141,7 +141,7 @@ flowchart TD
 | mempool | `crates/mempool/` | @Crow-Cult/maintainers | [6 of 6](decisions.md#mempool-6) |
 | execution | `crates/execution/`, `crates/config/` | @Crow-Cult/maintainers | [12 of 12](decisions.md#execution-12) |
 | orderbook | `crates/orderbook/`, `docs/orderbook.md` | @Crow-Cult/maintainers | [15 of 15](decisions.md#orderbook-15) |
-| node | `crates/node/`, `scripts/devnet.py`, `scripts/bench.py` | @Crow-Cult/maintainers | [27 of 27](decisions.md#node-27) |
+| node | `crates/node/`, `scripts/devnet.py`, `scripts/bench.py` | @Crow-Cult/maintainers | [27 of 28](decisions.md#node-28) |
 | simulator | `crates/sim/`, `crates/testkit/` | @Crow-Cult/maintainers | [21 of 21](decisions.md#simulator-21) |
 | tooling | `scripts/`, `tools/`, `.github/`, `Cargo.toml`, `deny.toml` | @Crow-Cult/maintainers | [5 of 6](decisions.md#tooling-6) |
 | process | `docs/`, `CONTRIBUTING.md` | @Crow-Cult/maintainers | [7 of 8](decisions.md#process-8) |

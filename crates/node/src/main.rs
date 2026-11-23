@@ -20,6 +20,9 @@
 //! sagittarius-node version
 //! ```
 //!
+//! `--validator`, `--fund`, `--fund-key`, `--signature` and the `tx` actions
+//! may be repeated; any other flag given twice is bad usage (D-188).
+//!
 //! Exit status: 0 on success, 1 on a runtime error, 2 on bad usage.
 
 use std::path::{Path, PathBuf};
@@ -50,7 +53,8 @@ const USAGE: &str = "usage:
   sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE... --api ADDR[,ADDR...]
   sagittarius-node run --config FILE
   sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS [--accounts N] [--seed N] [--batch-ms N]
-  sagittarius-node version";
+  sagittarius-node version
+--validator, --fund, --fund-key, --signature and the tx actions may be repeated; any other flag at most once";
 
 enum Failure {
     Usage(String),
@@ -81,15 +85,13 @@ fn flags(args: &[String]) -> Result<Vec<(String, String)>, Failure> {
     Ok(out)
 }
 
+/// A required single-value flag; [`only`] has already refused a repeat.
 fn one<'a>(flags: &'a [(String, String)], name: &str) -> Result<&'a str, Failure> {
-    let mut found = flags.iter().filter(|(n, _)| n == name);
-    let value = found
-        .next()
-        .ok_or_else(|| usage(format!("missing --{name}")))?;
-    if found.next().is_some() {
-        return Err(usage(format!("--{name} given twice")));
-    }
-    Ok(&value.1)
+    flags
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| usage(format!("missing --{name}")))
 }
 
 fn optional<T: std::str::FromStr>(
@@ -103,11 +105,22 @@ fn optional<T: std::str::FromStr>(
         .transpose()
 }
 
-fn only(flags: &[(String, String)], allowed: &[&str]) -> Result<(), Failure> {
-    match flags.iter().find(|(n, _)| !allowed.contains(&n.as_str())) {
-        Some((n, _)) => Err(usage(format!("unknown flag --{n}"))),
-        None => Ok(()),
+/// D-188: every flag is one of `allowed` or `repeatable`, and only the
+/// `repeatable` ones may be given more than once; a repeated single-value
+/// flag is bad usage, not an override.
+fn only(flags: &[(String, String)], allowed: &[&str], repeatable: &[&str]) -> Result<(), Failure> {
+    for (i, (n, _)) in flags.iter().enumerate() {
+        if repeatable.contains(&n.as_str()) {
+            continue;
+        }
+        if !allowed.contains(&n.as_str()) {
+            return Err(usage(format!("unknown flag --{n}")));
+        }
+        if flags[..i].iter().any(|(earlier, _)| earlier == n) {
+            return Err(usage(format!("--{n} given twice")));
+        }
     }
+    Ok(())
 }
 
 fn validator_id_of(key: &PublicKeyBytes) -> ValidatorId {
@@ -117,7 +130,7 @@ fn validator_id_of(key: &PublicKeyBytes) -> ValidatorId {
 
 fn keygen(args: &[String]) -> Result<(), Failure> {
     let f = flags(args)?;
-    only(&f, &["out"])?;
+    only(&f, &["out"], &[])?;
     let dir = PathBuf::from(one(&f, "out")?);
     let public = keys::generate(&dir).map_err(run_err)?;
     let key = PublicKeyBytes::new(public.consensus);
@@ -139,19 +152,17 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         &f,
         &[
             "out",
-            "validator",
             "delta-ms",
             "base-ms",
             "cap-ms",
             "max-sync-blocks",
             "app",
-            "fund",
-            "fund-key",
             "fund-amount",
             "faucet",
             "protocol-version",
             "epoch-length",
         ],
+        &["validator", "fund", "fund-key"],
     )?;
     let out = PathBuf::from(one(&f, "out")?);
     let d = Timing::DEFAULT;
@@ -331,9 +342,8 @@ fn tx(args: &[String]) -> Result<(), Failure> {
     let f = flags(args)?;
     only(
         &f,
-        &[
-            "genesis", "key", "nonce", "put", "delete", "place", "cancel", "transfer", "mint",
-        ],
+        &["genesis", "key", "nonce"],
+        &["put", "delete", "place", "cancel", "transfer", "mint"],
     )?;
     let genesis = load_genesis(Path::new(one(&f, "genesis")?)).map_err(run_err)?;
     let signer = keys::consensus(Path::new(one(&f, "key")?)).map_err(run_err)?;
@@ -396,6 +406,7 @@ fn load(args: &[String]) -> Result<(), Failure> {
         &[
             "genesis", "api", "rate", "duration", "accounts", "seed", "batch-ms",
         ],
+        &[],
     )?;
     let genesis = load_genesis(Path::new(one(&f, "genesis")?)).map_err(run_err)?;
     let apis: Vec<std::net::SocketAddr> = one(&f, "api")?
@@ -755,7 +766,7 @@ fn set_change(args: &[String]) -> Result<(), Failure> {
     };
     match step.as_str() {
         "propose" => {
-            only(&f, &["genesis", "api", "validator", "out"])?;
+            only(&f, &["genesis", "api", "out"], &["validator"])?;
             let genesis = genesis(&f)?;
             let api: std::net::SocketAddr =
                 one(&f, "api")?.parse().map_err(|_| usage("bad --api"))?;
@@ -776,7 +787,7 @@ fn set_change(args: &[String]) -> Result<(), Failure> {
             write(None, &proposal.to_json(&genesis))
         }
         "sign" => {
-            only(&f, &["genesis", "change", "key", "out"])?;
+            only(&f, &["genesis", "change", "key", "out"], &[])?;
             let genesis = genesis(&f)?;
             let proposal =
                 Proposal::from_json(&read_json(one(&f, "change")?)?, &genesis).map_err(run_err)?;
@@ -786,7 +797,7 @@ fn set_change(args: &[String]) -> Result<(), Failure> {
             write(out, &signature)
         }
         "submit" => {
-            only(&f, &["genesis", "change", "signature", "api"])?;
+            only(&f, &["genesis", "change", "api"], &["signature"])?;
             let genesis = genesis(&f)?;
             let proposal =
                 Proposal::from_json(&read_json(one(&f, "change")?)?, &genesis).map_err(run_err)?;
@@ -846,7 +857,7 @@ async fn post_set_change(
 
 fn run(args: &[String]) -> Result<(), Failure> {
     let f = flags(args)?;
-    only(&f, &["config"])?;
+    only(&f, &["config"], &[])?;
     let config = NodeConfig::load(Path::new(one(&f, "config")?)).map_err(run_err)?;
     init_logs(&config);
     let runtime = tokio::runtime::Builder::new_multi_thread()
