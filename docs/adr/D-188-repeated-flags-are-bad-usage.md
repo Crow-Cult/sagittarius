@@ -1,7 +1,7 @@
 ---
 id: D-188
 title: A sagittarius-node flag given twice is bad usage unless the usage marks it as repeatable
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: node
