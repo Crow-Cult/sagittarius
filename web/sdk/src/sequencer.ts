@@ -6,9 +6,16 @@
  * stale or gapped receipt: D-145, D-148) is sent again, never one that might
  * still execute. When one fails that way, the sequencer stops handing out
  * nonces until nothing is in flight, then takes the node's nonce afresh and
- * re-signs the failed ones, in their first order, before anything newer. A
- * transaction the node forgets without a receipt is `lost`: it may still
- * execute later, so it is not resent; the user decides.
+ * re-signs the failed ones, in their first order, before anything newer.
+ *
+ * A transaction the node forgets without a receipt is `lost`: it may still
+ * execute later, so it is never resent. Its nonce is filled instead (W1.6,
+ * D-195): an empty transaction (the caller's `filler`) is signed with the
+ * same nonce and sent. Whichever of the two runs uses the nonce, so the
+ * transactions after it, which would otherwise wait behind the gap, go
+ * through. The filler's receipt settles the lost one: applied means it did
+ * not run; stale means its nonce was used first, by it or another sender of
+ * this account's transactions.
  *
  * Pure: the caller signs, submits, polls receipts and reads the node's nonce,
  * and reports back.
@@ -40,6 +47,8 @@ export interface Entry<P> {
   readonly txId: string | undefined
   readonly receipt: Receipt | undefined
   readonly error: string | undefined
+  /** For an empty transaction filling a lost one's nonce: the lost one's id. */
+  readonly fills: number | undefined
 }
 
 export interface ToSend<P> {
@@ -86,6 +95,7 @@ export class Sequencer<P> {
       txId: undefined,
       receipt: undefined,
       error: undefined,
+      fills: undefined,
     })
     return id
   }
@@ -109,11 +119,21 @@ export class Sequencer<P> {
       for (const id of this.retry) {
         const e = this.entries.get(id)
         if (!e) continue
+        if (e.fills !== undefined && e.nonce !== undefined && nonce > e.nonce) {
+          // Something used the nonce meanwhile: nothing left to fill.
+          this.settle(e, false)
+          continue
+        }
         if (e.attempts >= this.maxAttempts) {
           this.update(id, {
             state: "failed",
             error: `${e.error}; gave up after ${e.attempts} attempts`,
           })
+          if (e.fills !== undefined) {
+            this.update(e.fills, { error: "the node forgot it, and its nonce could not be filled" })
+          }
+        } else if (e.fills !== undefined) {
+          this.update(id, { state: "queued", txId: undefined }) // the same nonce
         } else {
           this.update(id, { state: "queued", nonce: undefined, txId: undefined })
         }
@@ -122,18 +142,36 @@ export class Sequencer<P> {
     }
   }
 
-  /** Queued entries given nonces, in order, to sign and submit now. */
+  /** Queued entries given nonces, in order, to sign and submit now: fillers
+   * with the nonce they fill, then the rest with the next ones. */
   take(): ToSend<P>[] {
     if (this.next === undefined || this.resyncing) return []
     const queued = this.list()
       .filter((e) => e.state === "queued")
       .sort((a, b) => a.id - b.id)
-    return queued.map((e) => {
-      const nonce = this.next as bigint
-      this.next = nonce + 1n
-      this.update(e.id, { state: "sending", nonce, attempts: e.attempts + 1 })
+    const fillers = queued.filter((e) => e.fills !== undefined)
+    const sent = fillers.map((e) => {
+      const nonce = e.nonce as bigint
+      this.update(e.id, { state: "sending", attempts: e.attempts + 1 })
       return { id: e.id, nonce, payload: e.payload }
     })
+    // Nonces a filler holds are not given to anything else.
+    const held = new Set(
+      this.list()
+        .filter((e) => e.fills !== undefined && ["queued", "sending", "admitted"].includes(e.state))
+        .map((e) => e.nonce as bigint)
+    )
+    return sent.concat(
+      queued
+        .filter((e) => e.fills === undefined)
+        .map((e) => {
+          let nonce = this.next as bigint
+          while (held.has(nonce)) nonce += 1n
+          this.next = nonce + 1n
+          this.update(e.id, { state: "sending", nonce, attempts: e.attempts + 1 })
+          return { id: e.id, nonce, payload: e.payload }
+        })
+    )
   }
 
   submitted(id: number, txId: string): void {
@@ -153,9 +191,45 @@ export class Sequencer<P> {
     this.failedForNow(id, `refused: ${error}`)
   }
 
+  /** A filler's outcome, and through it the lost transaction's. */
+  private settle(filler: Entry<P>, tookIt: boolean): void {
+    this.update(filler.id, {
+      state: "done",
+      error: tookIt ? undefined : "not needed: the nonce was already used",
+    })
+    if (filler.fills === undefined) return
+    if (tookIt) {
+      this.update(filler.fills, {
+        state: "failed",
+        error: "did not run: the node forgot it and an empty transaction took its nonce",
+      })
+    } else {
+      this.update(filler.fills, {
+        state: "done",
+        error: "its nonce was used before the filler: it ran, unless another tab used the nonce",
+      })
+    }
+  }
+
   /** Its receipt, from `/tx/{id}`. */
   receipt(id: number, receipt: Receipt): void {
-    this.update(id, { receipt })
+    const e = this.update(id, { receipt })
+    if (e.fills !== undefined) {
+      switch (receipt.kind) {
+        case "stale":
+          return this.settle(e, false)
+        case "gapped":
+          // An earlier nonce is missing; after a resync it is sent again.
+          return this.failedForNow(id, `gapped nonce (expected ${receipt.expected})`)
+        case "bad-signature":
+        case "malformed":
+          this.update(id, { state: "failed", error: receipt.kind })
+          this.update(e.fills, { error: "the node forgot it, and its nonce could not be filled" })
+          return
+        default:
+          return this.settle(e, true)
+      }
+    }
     switch (receipt.kind) {
       case "stale":
         // Its nonce was used by another transaction: this one did not run.
@@ -174,8 +248,38 @@ export class Sequencer<P> {
     }
   }
 
-  /** The node no longer knows it and gave no receipt. */
-  lost(id: number): void {
-    this.update(id, { state: "lost", error: "the node forgot it; it may still execute" })
+  /** The node no longer knows it and gave no receipt: it may still
+   * execute, so it is not resent; `filler` (an empty body) is sent with its
+   * nonce instead. A lost filler is replaced by another, within the
+   * attempt limit. */
+  lost(id: number, filler: P): void {
+    const e = this.get(id)
+    if (!e) throw new RangeError(`no entry ${id}`)
+    const target = e.fills ?? id
+    if (e.fills !== undefined && e.attempts >= this.maxAttempts) {
+      this.update(id, { state: "failed", error: `lost; gave up after ${e.attempts} attempts` })
+      this.update(target, { error: "the node forgot it, and its nonce could not be filled" })
+      return
+    }
+    this.update(id, {
+      state: "lost",
+      error:
+        e.fills === undefined
+          ? "the node forgot it; an empty transaction is taking its nonce"
+          : "the node forgot it; sending another",
+    })
+    if (e.nonce === undefined) return
+    const fid = ++this.ids
+    this.entries.set(fid, {
+      id: fid,
+      payload: filler,
+      nonce: e.nonce,
+      state: "queued",
+      attempts: e.fills !== undefined ? e.attempts : 0,
+      txId: undefined,
+      receipt: undefined,
+      error: undefined,
+      fills: target,
+    })
   }
 }

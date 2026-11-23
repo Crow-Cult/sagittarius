@@ -100,14 +100,24 @@ export function MyOrders({
               {recent.map((e) => {
                 const a = e.payload[0]
                 const what =
-                  a?.kind === "place"
-                    ? `${a.side === "bid" ? "Buy" : "Sell"} ${units.size(a.size)} at ${units.price(a.price)} (${a.tif})`
-                    : a?.kind === "cancel"
-                      ? `Cancel order ${a.order.height}.${a.order.txIndex}.${a.order.actionIndex}`
-                      : (a?.kind ?? "")
-                const outcome = e.receipt
-                  ? receiptText(e.receipt)
-                  : (e.error ?? STATE_TEXT[e.state])
+                  e.fills !== undefined
+                    ? `Empty transaction for nonce ${e.nonce}`
+                    : a?.kind === "place"
+                      ? `${a.side === "bid" ? "Buy" : "Sell"} ${units.size(a.size)} at ${units.price(a.price)} (${a.tif})`
+                      : a?.kind === "cancel"
+                        ? `Cancel order ${a.order.height}.${a.order.txIndex}.${a.order.actionIndex}`
+                        : (a?.kind ?? "")
+                // A filler says whether it took the nonce; a lost order
+                // settled by one has no receipt and says what became of it.
+                const outcome =
+                  e.fills !== undefined
+                    ? (e.error ??
+                      (e.state === "done"
+                        ? "took the nonce"
+                        : STATE_TEXT[e.state]))
+                    : e.receipt
+                      ? receiptText(e.receipt)
+                      : (e.error ?? STATE_TEXT[e.state])
                 return (
                   <li key={e.id} className="flex justify-between gap-2">
                     <span className="truncate">{what}</span>

@@ -24,7 +24,8 @@ Checked (D-179, D-183 to D-185):
 - each core crate's determinism configuration (D-185);
 - every test docs/verification.md cites (scripts/check_verification.py), so
   CI checks the verification document too;
-- the toolchain in rust-toolchain.toml equal to RUST_TOOLCHAIN in ci.yml (D-189);
+- the toolchain in rust-toolchain.toml equal to RUST_TOOLCHAIN in ci.yml, and in any
+  other workflow that sets it (D-189);
 - the team files (D-187): `.github/CODEOWNERS` and the generated part of
   docs/overview.md up to date, every `SENSITIVE` path of the review gate
   present, the pull request template's sections, and the required checks of
@@ -62,8 +63,9 @@ CONFIG_FILES = re.compile(
 SCRIPT = re.compile(r"^(scripts|tools)/[\w./-]+\.(py|sh)$")
 TLC = re.compile(r"^spec/tla/[\w-]+\.cfg$")
 # D-191: a web test file counts in `enforced_by` by its path, and so does a
-# web check script that CI runs (D-181's bundle check).
-WEB_TEST = re.compile(r"^web/(app|sdk)/([\w./-]+\.test\.tsx?|scripts/[\w.-]+\.ts)$")
+# web check script that CI runs (D-181's bundle check) and an end-to-end
+# spec (D-196).
+WEB_TEST = re.compile(r"^web/(app|sdk|e2e)/([\w./-]+\.(test|spec)\.tsx?|scripts/[\w.-]+\.ts)$")
 SKIPPED_DIRS = {"target", "node_modules", ".next"}
 SCANNED = ("crates/**/*.rs", "scripts/**/*.py", "tools/**/*.py", "docs/**/*.md", "spec/**/*.tla",
            "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml",
@@ -359,6 +361,14 @@ def check_toolchain(root, out):
         out.error(".github/workflows/ci.yml", "no `RUST_TOOLCHAIN:` in `env` (D-08, D-189)")
     elif channel[1] != used[1]:
         out.error("rust-toolchain.toml", f"channel {channel[1]} differs from CI's RUST_TOOLCHAIN {used[1]} (D-189)")
+    # Other workflows that build Rust (web.yml's end-to-end job) pin the same.
+    for wf in sorted((root / ".github/workflows").glob("*.y*ml")):
+        if wf.name == "ci.yml":
+            continue
+        for other in CI_TOOLCHAIN.findall(wf.read_text()):
+            if channel and other != channel[1]:
+                out.error(f".github/workflows/{wf.name}",
+                          f"RUST_TOOLCHAIN {other} differs from rust-toolchain.toml's {channel[1]} (D-189)")
 
 
 def check_team(root, records, out, allowed):
@@ -567,6 +577,9 @@ def self_test():
          f"web/sdk/src/index.ts:"),
         ("toolchain drift", lambda t: edit(t / "rust-toolchain.toml", 'channel = "', 'channel = "9'),
          "differs from CI's RUST_TOOLCHAIN"),
+        ("toolchain drift in another workflow", lambda t: edit(t / ".github/workflows/web.yml",
+                                                                "RUST_TOOLCHAIN: 1", "RUST_TOOLCHAIN: 9"),
+         "web.yml: RUST_TOOLCHAIN 9"),
         ("template without evidence", lambda t: edit(t / TEMPLATE, "## Evidence", "## Proof"),
          "no `## Evidence` section"),
     ]

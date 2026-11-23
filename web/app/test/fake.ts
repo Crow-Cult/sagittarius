@@ -1,0 +1,69 @@
+/** What the component tests' hooks return; reset by `resetFake`. */
+import {
+  type AccountView,
+  type Action,
+  type Asset,
+  type Market,
+  type OrdersPage,
+  marketUnits,
+} from "@sagittarius/sdk"
+import { mock } from "bun:test"
+
+import type { Wallet } from "@/lib/wallet"
+
+export const BTC: Asset = { id: 0, symbol: "BTC", decimals: 8 }
+export const USDC: Asset = { id: 1, symbol: "USDC", decimals: 6 }
+/** The devnet market: lots of 0.0001 BTC, ticks of 0.01 USDC per BTC. */
+export const MARKET: Market = {
+  id: 0,
+  base: 0,
+  quote: 1,
+  lotSize: 10_000n,
+  tickValue: 1n,
+  minLots: 1n,
+  makerFeeBps: 10,
+  takerFeeBps: 20,
+}
+export const UNITS = marketUnits(MARKET, [BTC, USDC])
+export const ACCOUNT = "ab".repeat(32)
+const STAMP = { height: 120n, stateRoot: null, certified: 118n }
+
+function wallet(): Wallet & { submitted: Action[][] } {
+  const submitted: Action[][] = []
+  return {
+    account: ACCOUNT,
+    context: { chainId: new Uint8Array(32), version: 2 },
+    contextError: null,
+    entries: [],
+    create: mock(async () => {}),
+    import: mock(async () => {}),
+    export: mock(async () => "{}"),
+    forget: mock(async () => {}),
+    fund: mock(async () => "cd".repeat(32)),
+    submit: mock((actions: Action[]) => void submitted.push(actions)),
+    submitted,
+  }
+}
+
+export const fake = {
+  wallet: wallet(),
+  account: undefined as AccountView | undefined,
+  orders: undefined as OrdersPage | undefined,
+  markets: undefined as { assets: Asset[]; markets: Market[] } | undefined,
+}
+
+export function resetFake() {
+  fake.wallet = wallet()
+  fake.account = {
+    ...STAMP,
+    account: ACCOUNT,
+    nonce: 3n,
+    openOrders: 0,
+    balances: [
+      { asset: 0, available: 100_000_000n, locked: 0n },
+      { asset: 1, available: 99_957_498_913n, locked: 6_300_000n },
+    ],
+  }
+  fake.orders = { ...STAMP, orders: [], next: null }
+  fake.markets = { assets: [BTC, USDC], markets: [MARKET] }
+}

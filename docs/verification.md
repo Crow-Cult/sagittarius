@@ -874,6 +874,28 @@ accepted; the faucet's nonce not counted, no retry, a stale nonce retried, each 
 dropped or off by one, a failed mint keeping the account's slot, short accounts accepted,
 mints not serialized, too many decimals accepted.
 
+### Web end to end, accessibility and components (W1.6)
+
+| Requirement | Evidence |
+| --- | --- |
+| On the devnet a user creates a key, gets funds, places and cancels orders, and sees fills and balances agree with every node (W1's done-when) | `web/e2e/tests/trade.spec.ts`: two browsers, two keys funded by the faucet; a resting ask taken by an IOC buy; both see the fill on the tape and the maker's order leave its list; every node holds the same fill (maker, taker, size, fees 40 base units and 12,800 quote units) and the same balances, to the unit, which the account pages show; the maker cancels an ask from the browser and no node keeps it. |
+| A validator restarting mid-session: the app's own node (D-196) | `web/e2e/tests/restart.spec.ts`: killed with SIGKILL right after an order is sent; the screens say the node is not answering and pass axe while it is down; it is started again, the screens recover, the order ends placed (or settled as below) on every node, the next order goes through, the nonce is 2. Then two of four validators are paused while the node restarts, so it forgets an order: lost after 20 s, an empty transaction fills its nonce, and on resuming either it took the nonce (the order did not run) or the order ran; both outcomes occurred in repeated runs and both are checked on every node; the account trades on. |
+| A lost transaction's nonce is filled (D-195, amended) | `web/sdk/test/sequencer.test.ts`: a filler takes the nonce and the order did not run; a stale filler means the order ran; a lost filler is replaced, three times at most; a refused filler is sent again with its nonce, or settled if the node's nonce passed it; a filler keeps its nonce through a resync and others skip it. 9 mutants of the filling, each caught. |
+| Every screen passes WCAG 2.0 and 2.1 A and AA (axe) | `web/e2e/tests/a11y.spec.ts`: markets, a market, the account and an unknown market, light and dark, without and with a key, and the order form with sell chosen and an entry refused; `trade.spec.ts` with a book, a tape, a chart and orders, light and dark; `restart.spec.ts` with the node down. The first runs failed four colour pairs (destructive text on its tint, 4.0 and 4.48; the primary button's hover, 3.55; emerald-600 and red-600 prices, 3.67 and 4.13), now 4.7 or more. |
+| The keyboard alone is enough | `a11y.spec.ts`: Tab, Enter, typing and the arrow keys create a key, fund it, open the market and place a post-only order. |
+| The components behave (D-196) | `web/app/components/trade/order-form.test.tsx`, `my-orders.test.tsx`, `web/app/components/wallet/account-panel.test.tsx`: totals and the taker fee rounded up, exact units sent with side and time in force, every refusal in a sentence with nothing sent, no signing without the chain context; this market's orders, cancel by ID, each sent entry's outcome including fillers; balances in whole units, faucet and import refusals as alerts, forgetting only after a yes. 16 mutants, each caught. |
+| The W1.3 smoke test keeps passing | `web/e2e/tests/smoke.spec.ts`: `devnet-smoke.ts` in process and through the app; it signs with the faucet's key, so the trade test after it exercises the faucet's retry on a real node. |
+| It runs on every pull request | `.github/workflows/web.yml`, job *web end-to-end and accessibility (W1.6, D-196)*, a required check (`.github/rulesets/main-checks.json`); `scripts/check_adr.py` fails if it is not required or its `RUST_TOOLCHAIN` differs from `rust-toolchain.toml`. |
+
+The whole suite passed three times in a row before the final changes and three times after
+them, and the restart test nine times after the fix, the forced loss ending both ways (the
+order ran four times, did not run five) (2026-11-24). Faults put into the built app, each caught by the suite: the
+node error not shown (restart), a console error on the market page (trade), the faucet
+minting 1,000 USDC instead of 100,000 (trade, to the unit), the old destructive colour and
+the old up colour (axe); the tape not polled is refused earlier, by the build's type check
+of `market-data.test.ts`. The missing redraw was found by the forced loss when the order
+ran (two runs in six), not by a planted fault.
+
 ## Simulator contract
 
 ```text

@@ -6,12 +6,13 @@ date: 2026-11-23
 deciders: [maintainer]
 area: web
 kind: code
-refines: [D-181, D-193, D-124]
+refines: [D-181, D-193, D-124, D-143]
 supersedes: []
 superseded_by: []
 enforced_by:
   - web/sdk/test/sequencer.test.ts
   - web/sdk/test/units.test.ts
+  - web/e2e/tests/restart.spec.ts
 ---
 
 # D-195: The app serves the chain context, and the browser pipelines its transactions and resends only those that did not run
@@ -52,6 +53,19 @@ anything newer. After three attempts an entry fails. `bad-signature` and
 transaction `lost` when the node has forgotten it and given no receipt for
 20 seconds, and never resends a lost one: it may still execute.
 
+**A lost transaction's nonce is filled** (W1.6, amended 2026-11-24). Left
+alone, the next transactions take later nonces and wait behind the gap
+until the mempool expires them (D-143), so the account stops trading. The
+sequencer sends an empty transaction (a body with no actions, which is
+valid and applies with no results) with the lost one's nonce; other
+entries skip a nonce a filler holds, also after a resync. Whichever of the
+two runs uses the nonce, and what was pipelined behind it goes through. The
+filler's outcome settles the lost one: applied means it did not run; a
+stale receipt, or a nonce read past it, means its nonce was used first, by
+it or by another tab with the same key. A lost filler is replaced, within
+the three attempts. The wallet redraws its list whenever a send round ends,
+since a resync can settle entries without sending anything.
+
 **Entry.** Prices and sizes are typed in whole units and parsed exactly
 (`parsePrice`, `parseSize`); a value that is not a whole number of ticks or
 lots is refused with the step it must be a multiple of, never rounded. A
@@ -62,8 +76,10 @@ refused action shows its D-124 reason in words.
 - Good: several orders go out in one round trip, and an order runs at most
   once: only a receipt that says it did not run causes a resend.
 - Good: the sequencer is a plain state machine, tested without a node.
-- Bad: a `lost` transaction needs the trader's judgement; the screen says it
-  may still execute.
+- Good: a forgotten transaction does not wedge the account, and its fate is
+  shown once known.
+- Bad: each lost transaction costs one more, empty transaction; and "it ran"
+  cannot tell it from another tab's transaction with the same nonce.
 - Bad: one browser tab is one sequencer; two tabs on one key race for nonces
   and recover through `stale` receipts.
 
@@ -75,4 +91,9 @@ limit, and final receipts. `web/sdk/test/units.test.ts`: exact parsing and
 its refusals. Run in a browser against a four-validator devnet under load:
 a resting bid, three pipelined orders, a post-only rejection with its
 reason, an IOC fill and a cancel (2026-11-23). 29 deliberate mutants of the
-sequencer, the key file, parsing and the faucet are all killed.
+sequencer, the key file, parsing and the faucet are all killed. Filling:
+the sequencer tests for a filler that takes the nonce, a stale one, a lost
+one replaced three times at most, a refused one, and a filler's nonce kept
+through a resync (9 more mutants killed); `web/e2e/tests/restart.spec.ts`
+makes a loss certain (two of four validators paused while the app's node
+restarts) and checks both outcomes against every node (2026-11-24).

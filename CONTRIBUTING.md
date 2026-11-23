@@ -104,7 +104,12 @@ skip there is caught; the benchmark, TLC and mutants are yours.
    the faucet and orders, start the app with `SAGITTARIUS_GENESIS=/tmp/devnet/genesis.hex`
    and `SAGITTARIUS_FAUCET_KEY_FILE=/tmp/devnet/client/consensus.key`. After
    `bun run build`, `bun run --cwd app check-bundle` checks that no faucet
-   code reached the browser (D-181).
+   code reached the browser (D-181). A change to the app or the SDK also
+   runs the end-to-end and accessibility suite (D-196), as CI's `e2e` job
+   does: `cargo build --release -p sagittarius-node`, `bun run --cwd app
+   build`, `bunx playwright install chromium` once in `web/e2e`, then
+   `bun run --cwd e2e e2e` from `web/` (about two minutes; it starts its own
+   devnet and app; `SAGITTARIUS_E2E_KEEP=1` keeps their logs).
 6. **Consensus, sync or the node's runtime** (not its command line alone):
    `python3 scripts/devnet.py` (four validators with a killed and restarted
    node, a few minutes), and `python3 scripts/bench.py` when performance

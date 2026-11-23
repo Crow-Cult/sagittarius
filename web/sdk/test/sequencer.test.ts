@@ -50,16 +50,18 @@ describe("the sequencer", () => {
     s.add("d")
     expect(s.take()).toEqual([])
     expect(s.needsNonce()).toBe(false) // a and c are still in flight
-    s.lost(1)
+    s.lost(1, "")
     s.receipt(3, gapped(5n))
     expect(s.needsNonce()).toBe(true)
     s.nonceIs(5n)
     // Re-queued: the old nonce and transaction no longer describe it.
     expect(s.get(2)).toMatchObject({ state: "queued", nonce: undefined, txId: undefined })
+    // a's filler keeps nonce 5; the others skip it.
     expect(s.take()).toEqual([
-      { id: 2, nonce: 5n, payload: "b" },
-      { id: 3, nonce: 6n, payload: "c" },
-      { id: 4, nonce: 7n, payload: "d" },
+      { id: 5, nonce: 5n, payload: "" },
+      { id: 2, nonce: 6n, payload: "b" },
+      { id: 3, nonce: 7n, payload: "c" },
+      { id: 4, nonce: 8n, payload: "d" },
     ])
     expect(s.get(1)?.state).toBe("lost")
     expect(s.get(2)?.attempts).toBe(2)
@@ -123,5 +125,90 @@ describe("the sequencer", () => {
     s.nonceIs(0n)
     s.add("b")
     expect(s.take()[0]?.nonce).toBe(4n)
+  })
+
+  test("a lost one is never resent; an empty transaction fills its nonce", () => {
+    const s = new Sequencer<string>()
+    s.nonceIs(5n)
+    for (const p of ["a", "b"]) s.add(p)
+    s.take()
+    s.submitted(1, "t1")
+    s.submitted(2, "t2")
+    s.lost(1, "")
+    expect(s.get(1)).toMatchObject({ state: "lost", nonce: 5n })
+    s.add("c")
+    // The filler takes 5; b keeps 6, waiting behind it; c gets 7.
+    expect(s.take()).toEqual([
+      { id: 3, nonce: 5n, payload: "" },
+      { id: 4, nonce: 7n, payload: "c" },
+    ])
+    expect(s.get(3)?.fills).toBe(1)
+    expect(s.needsNonce()).toBe(false) // no resync: nothing failed
+    s.submitted(3, "t3")
+    s.receipt(3, { kind: "applied", results: [] })
+    expect(s.get(3)?.state).toBe("done")
+    expect(s.get(1)).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("did not run"),
+    })
+    expect(s.list().filter((e) => e.payload === "a")).toHaveLength(1) // never resent
+  })
+
+  test("a stale filler means the lost one's nonce was used: it ran", () => {
+    const s = new Sequencer<string>()
+    s.nonceIs(0n)
+    s.add("a")
+    s.take()
+    s.submitted(1, "t1")
+    s.lost(1, "")
+    s.take()
+    s.submitted(2, "t2")
+    s.receipt(2, stale(1n))
+    expect(s.get(2)).toMatchObject({ state: "done", error: expect.stringContaining("not needed") })
+    expect(s.get(1)).toMatchObject({ state: "done", error: expect.stringContaining("it ran") })
+    expect(s.needsNonce()).toBe(false)
+  })
+
+  test("a lost filler is replaced, three times at most", () => {
+    const s = new Sequencer<string>()
+    s.nonceIs(0n)
+    s.add("a")
+    s.take()
+    s.submitted(1, "t1")
+    s.lost(1, "")
+    for (let i = 0; i < 3; i++) {
+      const [filler] = s.take()
+      expect(filler?.nonce).toBe(0n)
+      s.submitted(filler?.id as number, `f${i}`)
+      s.lost(filler?.id as number, "")
+    }
+    expect(s.take()).toEqual([])
+    expect(
+      s
+        .list()
+        .filter((e) => e.fills === 1)
+        .map((e) => e.state)
+    ).toEqual(["lost", "lost", "failed"])
+    expect(s.get(1)?.error).toBe("the node forgot it, and its nonce could not be filled")
+  })
+
+  test("a refused filler is sent again with its nonce, unless the nonce was used", () => {
+    const s = new Sequencer<string>()
+    s.nonceIs(0n)
+    s.add("a")
+    s.take()
+    s.submitted(1, "t1")
+    s.lost(1, "")
+    s.take()
+    s.refused(2, "node down")
+    expect(s.take()).toEqual([])
+    expect(s.needsNonce()).toBe(true)
+    s.nonceIs(0n)
+    expect(s.take()).toEqual([{ id: 2, nonce: 0n, payload: "" }])
+    s.refused(2, "node down")
+    s.nonceIs(1n) // meanwhile a ran after all
+    expect(s.take()).toEqual([])
+    expect(s.get(2)?.state).toBe("done")
+    expect(s.get(1)).toMatchObject({ state: "done", error: expect.stringContaining("it ran") })
   })
 })

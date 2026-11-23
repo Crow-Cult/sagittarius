@@ -33,7 +33,7 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
-| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 to W1.5 done; next verification (W1.6) | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -138,10 +138,10 @@ In order, the work that unblocks the most:
     out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
     more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
     tested). See [verification](verification.md#hardening-2026-11-23).
-34. W1, the trading web app. W1.1 decided; W1.2's encodings, W1.3's proxy and client,
-    W1.4's market screens and W1.5's keys, faucet and order entry done (2026-11-23); next
-    W1.6, end-to-end tests against the devnet, an accessibility check, and the smoke test
-    in CI.
+34. ~~W1, the trading web app.~~ Done (2026-11-24): W1.1 decided; W1.2's encodings, W1.3's
+    proxy and client, W1.4's market screens, W1.5's keys, faucet and order entry, and W1.6's
+    end-to-end, accessibility and component tests, the end-to-end suite a required check
+    (D-196). See [verification](verification.md#web-end-to-end-accessibility-and-components-w16).
 
 ---
 
@@ -1029,9 +1029,23 @@ resent. `/account` (key, funds, balances) and an order form and the account's or
 
 ### W1.6 Verification
 
-- [ ] SDK vector tests, component tests, and end-to-end tests against `scripts/devnet.py`: two
+- [x] SDK vector tests, component tests, and end-to-end tests against `scripts/devnet.py`: two
       browsers trade and both see the fill; a validator restarts mid-session.
-- [ ] Accessibility check of every screen.
+- [x] Accessibility check of every screen.
+
+Done (2026-11-24): [D-196](adr/D-196-web-end-to-end-accessibility-and-component-tests.md).
+`web/e2e` (`@playwright/test`) starts four validators with `scripts/devnet.py --serve` and the
+built app, and checks: two browsers trade, both see the fill, and the fill, its fees and both
+balances agree to the unit on every node and on the account pages, and an order is cancelled
+from the browser; the app's node is killed with an order in flight and restarted, then a loss
+is made certain with two validators paused, and the lost order's nonce is filled (D-195,
+amended); the W1.3 smoke test on the same devnet. `@axe-core/playwright` holds every screen to
+WCAG 2.0 and 2.1 A and AA, light and dark, with and without data and while the node is down,
+and a keyboard-only test places an order. Component tests (Testing Library, happy-dom) for the
+order form, the account's orders and the account panel. CI runs the suite as a required check.
+What it found: a lost transaction wedged the account (fixed by filling its nonce), entries a
+resync settled were not redrawn, four colour pairs failed contrast (theme changed), and the
+order form's refusals were ungrammatical.
 
 Done when: on the devnet, a user creates a key, gets funds, places and cancels orders, and
 sees fills and balances agree with every node, and the SDK matches every golden vector it

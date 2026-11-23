@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # D-189: the toolchain ci.yml builds with (scripts/check_adr.py compares them).
+  RUST_TOOLCHAIN: 1.89.0
+
 jobs:
   web:
     name: web app and SDK (D-191, D-192)
@@ -29,10 +33,45 @@ jobs:
       - name: SDK against the golden vectors
         run: bun run --cwd sdk test
       - run: bun run --cwd sdk typecheck
-      - name: The app's proxy, faucet and screens (D-180, D-181, D-194)
+      - name: The app's proxy, faucet, screens and components (D-180, D-181, D-194, D-196)
         run: bun run --cwd app test
       - run: bun run --cwd app typecheck
+      - run: bun run --cwd e2e typecheck
       - run: bun run --cwd app lint
       - run: bun run --cwd app build
       - name: The faucet stays on the server (D-181)
         run: bun run --cwd app check-bundle
+
+  e2e:
+    name: web end-to-end and accessibility (W1.6, D-196)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: The node, in release (scripts/devnet.py --serve runs it)
+        run: cargo build --release --locked -p sagittarius-node --bin sagittarius-node
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+        working-directory: web
+      - name: Chromium for Playwright
+        run: bunx playwright install --with-deps chromium
+        working-directory: web/e2e
+      - run: bun run --cwd app build
+        working-directory: web
+      - name: Two browsers trade, the app's node restarts, axe on every screen
+        run: bun run --cwd e2e e2e
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright
+          path: |
+            web/e2e/test-results/
+            web/e2e/playwright-report/
+          retention-days: 14

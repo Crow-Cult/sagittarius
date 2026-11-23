@@ -84,6 +84,8 @@ python3 scripts/bench.py                           # performance baseline into d
                                                    # SAGITTARIUS_FAUCET_KEY_FILE (the devnet's client/consensus.key) funds keys (D-181)
 (cd web/app && bun scripts/devnet-smoke.ts --node HOST:PORT --dir DEVNET_DIR)   # sign, submit, cancel through the proxy
 (cd web/app && bun scripts/devnet-activity.ts --node HOST:PORT --dir DEVNET_DIR) # two accounts trading, for the screens
+(cd web && bun run --cwd app build && bun run --cwd e2e e2e)  # end to end and axe against its own devnet (D-196);
+                                                   # needs cargo build --release -p sagittarius-node
 ```
 
 Running a validator by hand:

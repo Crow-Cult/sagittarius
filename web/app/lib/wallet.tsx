@@ -148,6 +148,8 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       // The node did not answer; the next poll tries again.
     } finally {
       busy.current = false
+      // A resync can settle entries without sending anything (W1.6).
+      refresh()
     }
   }, [secret, context, refresh])
 
@@ -176,7 +178,8 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
               Date.now() - (admittedAt.current.get(e.id) ?? Date.now()) >
                 LOST_AFTER_MS
             ) {
-              s.lost(e.id)
+              // Never resent: an empty body fills its nonce (D-195).
+              s.lost(e.id, [])
               changed = true
             }
           } catch {

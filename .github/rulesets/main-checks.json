@@ -31,7 +31,8 @@
           {"context": "decision records (D-179, D-184, D-185)", "integration_id": 15368},
           {"context": "golden vectors (independent Python implementation)", "integration_id": 15368},
           {"context": "pull request form (D-187)", "integration_id": 15368},
-          {"context": "web app and SDK (D-191, D-192)", "integration_id": 15368}
+          {"context": "web app and SDK (D-191, D-192)", "integration_id": 15368},
+          {"context": "web end-to-end and accessibility (W1.6, D-196)", "integration_id": 15368}
         ]
       }
     }

@@ -31,11 +31,13 @@ function parse(
   try {
     const p = units.parsePrice(price)
     const s = units.parseSize(size)
-    if (p === 0n) return { error: "a price above zero" }
-    if (s === 0n) return { error: "a size above zero" }
+    if (p === 0n) return { error: "Enter a price above zero" }
+    if (s === 0n) return { error: "Enter a size above zero" }
     return { price: p, size: s }
   } catch (error) {
-    return { error: error instanceof UnitError ? error.message : String(error) }
+    // "a price is a multiple of 0.01" → "A price is a multiple of 0.01"
+    const text = error instanceof UnitError ? error.message : String(error)
+    return { error: text.charAt(0).toUpperCase() + text.slice(1) }
   }
 }
 
@@ -193,7 +195,7 @@ export function OrderForm({
           </dl>
           {parsed && "error" in parsed ? (
             <p role="alert" className="text-xs text-destructive">
-              Enter {parsed.error}.
+              {parsed.error}.
             </p>
           ) : tooSmall ? (
             <p role="alert" className="text-xs text-destructive">
