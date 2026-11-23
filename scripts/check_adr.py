@@ -20,11 +20,16 @@ Checked (D-179, D-183 to D-185):
   that is not rejected (a superseded or deprecated one is a warning);
 - the generated index in docs/decisions.md and docs/adr/enforcement.md;
 - the workspace crate graph against the allowed edges (D-184);
-- each core crate's determinism configuration (D-185).
+- each core crate's determinism configuration (D-185);
+- the team files (D-187): `.github/CODEOWNERS` and the generated part of
+  docs/overview.md up to date, every `SENSITIVE` path of the review gate
+  present, the pull request template's sections, and the required checks of
+  `.github/rulesets/` naming exactly the jobs that run on every pull request.
 
 Standard library only; manifests are read line by line, so any Python 3.8+.
 """
 
+import json
 import re
 import shutil
 import sys
@@ -38,6 +43,7 @@ sys.path.insert(0, str(HERE / "adr"))
 import adr  # noqa: E402
 import check_verification  # noqa: E402
 import index  # noqa: E402
+import team  # noqa: E402
 
 ROOT = HERE.parent
 REPORT = Path("docs/adr/enforcement.md")
@@ -51,7 +57,7 @@ CONFIG_FILES = re.compile(
 SCRIPT = re.compile(r"^(scripts|tools)/[\w./-]+\.(py|sh)$")
 TLC = re.compile(r"^spec/tla/[\w-]+\.cfg$")
 SCANNED = ("crates/**/*.rs", "scripts/**/*.py", "tools/**/*.py", "docs/**/*.md", "spec/**/*.tla",
-           "spec/**/*.cfg", "spec/**/*.sh", "README.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml")
+           "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml")
 HISTORY = ("docs/adr/", "docs/decisions.md", "scripts/adr/", "scripts/check_adr.py")
 
 CORE = ("types", "crypto", "safety", "pacemaker", "consensus", "execution", "mempool", "orderbook")
@@ -60,6 +66,16 @@ DISALLOWED = ("std::collections::HashMap", "std::collections::HashSet",
               "std::time::Instant", "std::time::SystemTime", "std::time::Instant::now",
               "std::time::SystemTime::now", "std::thread::sleep")
 FLOATS = "#![cfg_attr(not(test), deny(clippy::float_arithmetic))]"
+
+# D-187: workflows whose jobs are not required checks, and why. Every other job
+# of a workflow is a required check in one ruleset of .github/rulesets/.
+NOT_REQUIRED = {
+    "tla.yml": "runs only when spec/tla changes; a path-filtered check cannot be required",
+    "adr-review.yml": "advisory (D-186)",
+}
+ACTIONS_APP = 15368  # GitHub Actions: a required check must come from a workflow
+TEMPLATE = Path(".github/pull_request_template.md")
+TEMPLATE_SECTIONS = ("## What and why", "## Verification", "## Evidence", "## Decisions")
 
 # D-184: allowed normal and build dependencies between workspace crates, each
 # with the decisions that allow it. Dev-dependencies are not checked.
@@ -274,6 +290,77 @@ def check_core(root, out):
             out.error(f"crates/{crate}/src/lib.rs", f"missing `{FLOATS}` (D-185)")
 
 
+JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
+JOB_NAME = re.compile(r"^    name:\s*(.+?)\s*$")
+
+
+def job_names(path):
+    """The check names of a workflow's jobs: each job's `name`, else its key."""
+    names, current, in_jobs = [], None, False
+    for line in path.read_text().splitlines():
+        if re.match(r"^\S", line):
+            in_jobs = line.rstrip() == "jobs:"
+            continue
+        if not in_jobs:
+            continue
+        job = JOB.match(line)
+        if job:
+            current = job[1]
+            names.append(current)
+            continue
+        named = JOB_NAME.match(line)
+        if named and current and names and names[-1] == current:
+            value = named[1]
+            if value[:1] in "\"'" and value[-1:] == value[:1]:
+                value = value[1:-1]
+            names[-1] = value
+            current = None
+    return names
+
+
+def check_team(root, records, out, allowed):
+    for path, message in team.stale(root, records, allowed):
+        out.error(path, message)
+    for prefix, kind in adr.SENSITIVE:
+        if not (root / prefix).exists():
+            out.error("scripts/adr/adr.py", f"SENSITIVE path `{prefix}` ({kind}) does not exist: "
+                      "the review gate would not see changes there")
+    template = root / TEMPLATE
+    text = template.read_text() if template.is_file() else ""
+    for heading in TEMPLATE_SECTIONS:
+        if not re.search(rf"^{re.escape(heading)}\s*$", text, re.M):
+            out.error(TEMPLATE.as_posix(), f"no `{heading}` section (scripts/review_gate.py reads it)")
+    jobs = {}
+    for wf in sorted((root / ".github/workflows").glob("*.y*ml")):
+        if wf.name not in NOT_REQUIRED:
+            for name in job_names(wf):
+                jobs[name] = wf.name
+    required = {}
+    for rs in sorted((root / ".github/rulesets").glob("main-*.json")):
+        try:
+            data = json.loads(rs.read_text())
+        except ValueError as e:
+            out.error(rs.relative_to(root), f"not JSON: {e}")
+            continue
+        for rule in data.get("rules", []):
+            if rule.get("type") != "required_status_checks":
+                continue
+            for c in rule.get("parameters", {}).get("required_status_checks", []):
+                if c.get("context") in required:
+                    out.error(rs.relative_to(root), f"`{c.get('context')}` is required twice")
+                required[c.get("context")] = rs.name
+                if c.get("integration_id") != ACTIONS_APP:
+                    out.error(rs.relative_to(root), f"`{c.get('context')}` must come from GitHub Actions "
+                              f"(integration_id {ACTIONS_APP})")
+    for name, rs in sorted(required.items()):
+        if name not in jobs:
+            out.error(f".github/rulesets/{rs}", f"required check `{name}` names no job of a pull request workflow")
+    for name, wf in sorted(jobs.items()):
+        if name not in required:
+            out.error(f".github/workflows/{wf}", f"job `{name}` is not a required check in .github/rulesets/ "
+                      "(or list the workflow in NOT_REQUIRED with its reason)")
+
+
 def report(records):
     accepted = [r for r in records if r.meta["status"] == "accepted"]
     lines = [
@@ -348,6 +435,7 @@ def run(root, write_report=False, allowed=None):
         out.error(REPORT.as_posix(), "out of date: run scripts/check_adr.py --report")
     check_graph(root, by_id, out, allowed)
     check_core(root, out)
+    check_team(root, records, out, allowed if allowed is not None else ALLOWED)
     return out, records
 
 
@@ -361,7 +449,7 @@ def self_test():
         for part in ("docs", "scripts", "tools", "spec", ".github"):
             if (ROOT / part).exists():
                 shutil.copytree(ROOT / part, tmp / part)
-        for f in ("README.md", "Cargo.toml", "deny.toml"):
+        for f in ("README.md", "Cargo.toml", "deny.toml", "CONTRIBUTING.md"):
             if (ROOT / f).exists():
                 shutil.copy(ROOT / f, tmp / f)
         shutil.copytree(ROOT / "crates", tmp / "crates",
@@ -397,6 +485,23 @@ def self_test():
          "core crate without clippy.toml"),
         ("missing float lint", lambda t: edit(t / "crates/safety/src/lib.rs", FLOATS, ""),
          "missing `#![cfg_attr(not(test), deny(clippy::float_arithmetic))]`"),
+        ("stale CODEOWNERS", lambda t: append(t / ".github/CODEOWNERS", "/crates/ @someone\n"),
+         "out of date: run scripts/adr/team.py"),
+        ("stale overview", lambda t: edit(t / "docs/overview.md", "| consensus |", "| consensus (old) |"),
+         "the generated part is out of date"),
+        ("renamed job", lambda t: edit(t / ".github/workflows/ci.yml", "name: dependency policy",
+                                       "name: dependencies"),
+         "required check `dependency policy` names no job"),
+        ("job not required", lambda t: edit(t / ".github/rulesets/main-checks.json",
+                                            '{"context": "dependency policy", "integration_id": 15368},', ""),
+         "job `dependency policy` is not a required check"),
+        ("check from any app", lambda t: edit(t / ".github/rulesets/main-reviews.json",
+                                              '"integration_id": 15368', '"integration_id": 1'),
+         "must come from GitHub Actions"),
+        ("sensitive path moved", lambda t: (t / "crates/orderbook/src/element.rs").unlink(),
+         "SENSITIVE path `crates/orderbook/src/element.rs`"),
+        ("template without evidence", lambda t: edit(t / TEMPLATE, "## Evidence", "## Proof"),
+         "no `## Evidence` section"),
     ]
     baseline, _ = run(ROOT)
     if baseline.errors:
@@ -454,7 +559,7 @@ def main(argv):
         print(f"{len(out.errors)} errors in {len(records)} records and the code they decide")
         return 1
     print(f"ok: {len(records)} records, their links, references, enforcement, the index, "
-          "the crate graph and the core crates' configuration")
+          "the crate graph, the core crates' configuration and the team files")
     return 0
 
 

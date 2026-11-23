@@ -858,6 +858,12 @@ vector that does not exist, or a test under a path that does not lead to the
 file holding it, so a renamed or deleted test takes its citation with it;
 `--self-test` confirms it catches both.
 
+Since E7.5 ([D-187](adr/D-187-team-workflow.md)) the review gate checks every pull
+request (`scripts/review_gate.py`): a change to consensus, safety, crypto, encodings or
+storage formats names its evidence (a TLC configuration, the vectors, or a test cited as
+this document cites them, each of which must exist) and needs two approvals of its last
+commit. The routine list for contributors is in [CONTRIBUTING](../CONTRIBUTING.md#routine-verification).
+
 ## Performance evidence
 
 After correctness gates pass, measure proposal-to-finality, submission-to-applied

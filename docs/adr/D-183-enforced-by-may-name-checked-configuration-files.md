@@ -1,7 +1,7 @@
 ---
 id: D-183
 title: enforced_by may also name configuration files that a tool enforces
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: process

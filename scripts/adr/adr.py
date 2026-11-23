@@ -165,3 +165,64 @@ def slug(title, limit=60):
             break
         out = candidate
     return out or "decision"
+
+
+# D-179: what each area owns, as path prefixes (most specific first wins).
+AREA_PATHS = (
+    ("docs/protocol.md", "protocol"), ("spec/tla/", "protocol"),
+    ("crates/consensus/", "consensus"), ("crates/safety/", "safety"),
+    ("crates/pacemaker/", "pacemaker"), ("crates/crypto/", "crypto"),
+    ("crates/types/", "types"), ("tools/vectors/", "types"),
+    ("crates/storage/", "storage"), ("crates/network/", "network"),
+    ("crates/mempool/", "mempool"), ("crates/execution/", "execution"),
+    ("crates/config/", "execution"), ("crates/orderbook/", "orderbook"),
+    ("docs/orderbook.md", "orderbook"), ("crates/node/", "node"),
+    ("scripts/devnet.py", "node"), ("scripts/bench.py", "node"),
+    ("crates/sim/", "simulator"), ("crates/testkit/", "simulator"),
+    ("scripts/", "tooling"), ("tools/", "tooling"), (".github/", "tooling"),
+    ("Cargo.toml", "tooling"), ("deny.toml", "tooling"),
+    ("docs/", "process"), ("CONTRIBUTING.md", "process"), ("web/", "web"),
+)
+
+
+def area_of(path):
+    """The D-179 area that owns `path` (a repository-relative POSIX path)."""
+    for prefix, area in AREA_PATHS:
+        if path == prefix or path.startswith(prefix):
+            return area
+    return None
+
+
+def crate_of(path):
+    """The workspace crate a path lies in (`consensus` for crates/consensus/...)."""
+    parts = path.split("/")
+    return parts[1] if len(parts) > 2 and parts[0] == "crates" else None
+
+
+# D-187: who approves changes to each area (CODEOWNERS is generated from this
+# and AREA_PATHS by scripts/adr/team.py). One team while the project has one
+# maintainer; splitting an area is a change to this table, not to CODEOWNERS.
+MAINTAINERS = "@Crow-Cult/maintainers"
+OWNERS = {area: (MAINTAINERS,) for area in AREAS}
+
+# D-187: changes to consensus, safety, crypto, encodings or storage formats need
+# two approvals and evidence (a TLC configuration, the vectors, or a test);
+# `scripts/review_gate.py` enforces it. Source files only: a change to tests
+# alone adds evidence, it does not alter what the evidence is about.
+SENSITIVE = (
+    ("crates/consensus/src/", "consensus"), ("crates/pacemaker/src/", "consensus"),
+    ("crates/safety/src/", "safety"), ("docs/protocol.md", "consensus"),
+    ("spec/tla/", "consensus"), ("crates/crypto/src/", "crypto"),
+    ("crates/types/src/", "encodings"), ("crates/config/src/genesis.rs", "encodings"),
+    ("tools/vectors/", "encodings"), ("crates/testkit/tests/vectors/", "encodings"),
+    ("crates/storage/src/", "storage formats"), ("crates/execution/src/state.rs", "storage formats"),
+    ("crates/orderbook/src/element.rs", "storage formats"),
+)
+
+
+def sensitive_kind(path):
+    """Why `path` needs two approvals (D-187), or None."""
+    for prefix, kind in SENSITIVE:
+        if path == prefix or path.startswith(prefix):
+            return kind
+    return None

@@ -1,7 +1,7 @@
 ---
 id: D-185
 title: Core crates use no hashed collections, clocks, randomness or float arithmetic
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: tooling

@@ -1,7 +1,7 @@
 ---
 id: D-184
 title: Workspace crates depend only along allowed edges, each tied to a decision
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: tooling

@@ -1,0 +1,58 @@
+name: Review gate
+
+# D-187: the pull request's form (title, decision trailers, evidence for
+# sensitive changes) and two approvals for changes to consensus, safety,
+# crypto, encodings or storage formats. Both are required checks, in the
+# rulesets of .github/rulesets/; scripts/review_gate.py has the rules.
+# Reviews re-run the gate, so an approval clears it without a new push.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  form:
+    name: pull request form (D-187)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the changed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: >
+          gh api --paginate "repos/$REPO/pulls/$PR/files"
+          --jq '.[] | {filename, previous_filename, status}' > "$RUNNER_TEMP/files.jsonl"
+      - run: python3 scripts/review_gate.py form --event "$GITHUB_EVENT_PATH" --files "$RUNNER_TEMP/files.jsonl"
+
+  approvals:
+    name: two approvals for sensitive changes (D-187)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the changed files and the reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | {filename, previous_filename, status}' > "$RUNNER_TEMP/files.jsonl"
+          gh api --paginate "repos/$REPO/pulls/$PR/reviews" \
+            --jq '.[] | {user: .user.login, type: .user.type, state, commit_id}' > "$RUNNER_TEMP/reviews.jsonl"
+      - run: >
+          python3 scripts/review_gate.py approvals --event "$GITHUB_EVENT_PATH"
+          --files "$RUNNER_TEMP/files.jsonl" --reviews "$RUNNER_TEMP/reviews.jsonl"

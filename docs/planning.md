@@ -988,20 +988,20 @@ and tooling.
 
 ### E7.1 ADR format and process
 
-- [ ] Template `docs/adr/template.md`: the MADR sections (context and problem, options
+- [x] Template `docs/adr/template.md`: the MADR sections (context and problem, options
       considered, decision, consequences good and bad, confirmation) and front matter a script
       can check: `id`, `title`, `status`, `date`, `deciders`, `area`, `refines`, `supersedes`,
       `superseded_by`, and `enforced_by` (test paths, scripts, TLC configurations, or `review`).
-- [ ] One status vocabulary: `proposed` (pull request open) → `accepted` (merged with the
+- [x] One status vocabulary: `proposed` (pull request open) → `accepted` (merged with the
       area's approvals) or `rejected`; `accepted` → `superseded` (by a new ADR, linked both
       ways) or `deprecated`. An accepted ADR's text never changes; only status and links do.
-- [ ] Areas, each mapped to crates and docs: protocol, consensus, safety, pacemaker, crypto,
+- [x] Areas, each mapped to crates and docs: protocol, consensus, safety, pacemaker, crypto,
       types and encodings, storage, network, mempool, execution, order book, node and
       operations, simulator, tooling, process, web.
-- [ ] When an ADR is required: signed or hashed bytes, encodings and protocol versions,
+- [x] When an ADR is required: signed or hashed bytes, encodings and protocol versions,
       consensus, safety or commit rules, storage formats, public APIs, new dependencies, crate
       boundaries, performance targets, and anything a reviewer asks to be recorded.
-- [ ] The "Unresolved choices" table becomes `proposed` ADRs.
+- [x] The "Unresolved choices" table becomes `proposed` ADRs.
 
 Done when: the format and process are themselves an accepted ADR, and one new decision has
 gone through the full cycle. In progress (2026-11-23): `docs/adr/template.md`, `docs/adr/README.md`
@@ -1012,6 +1012,8 @@ with the commit that merges it; it is then the first record through the full cyc
 D-179 accepted (merged in f67133b). The first new decision under it is
 [D-183](adr/D-183-enforced-by-may-name-checked-configuration-files.md), `proposed`
 (configuration files that a tool enforces count in `enforced_by`), found by the migration.
+Done (2026-11-23): D-183 to D-185 were merged in f102836 and are `accepted`, the first
+new decisions through the full cycle.
 
 ### E7.2 Migrate every decision
 
@@ -1069,10 +1071,10 @@ lints (D-08, `Cargo.toml`).
 
 ### E7.4 Advisory AI review
 
-- [ ] On each pull request: changed files → areas → the accepted ADRs of those areas; a
+- [x] On each pull request: changed files → areas → the accepted ADRs of those areas; a
       model reviews the diff against each and answers compliant, possible violation, or cannot
       tell from the code, with its reason, as a comment; never a required check.
-- [ ] Scope, from Su et al., "Evaluating LLMs for Detecting Architectural Decision
+- [x] Scope, from Su et al., "Evaluating LLMs for Detecting Architectural Decision
       Violations" (arXiv 2602.07609, [local copy](articles/adr.pdf)): models were above
       90 % accurate on decisions visible in code and weakest on infrastructure and
       deployment, intent-level and cross-module decisions, and on telling missing evidence
@@ -1082,22 +1084,58 @@ lints (D-08, `Cargo.toml`).
       and mutants, real fixes such as D-146 and D-148, clean pull requests), with precision
       and recall reported; flag only when two independent reviews agree, and send
       disagreements to a person.
-- [ ] No keys or data directories in prompts; a cost limit per pull request.
+- [x] No keys or data directories in prompts; a cost limit per pull request.
 
 Done when: the calibration report is published and the review runs on pull requests.
+Built (2026-11-23), [D-186](adr/D-186-advisory-ai-review.md) `proposed`; waiting for the
+calibration run, which needs an API key: `scripts/adr_review.py` (standard library) selects
+the accepted `code` decisions a change touches (a file the record names, then its crates,
+then its area), sends the model each decision with the diff of the files it governs twice
+(comply, then find the violation, parts in the other order) and flags only when both find a
+violation; at most 12 decisions and about 60,000 input tokens per pull request; files that
+look like keys, secrets or data never reach the model; the model ID is the repository
+variable `ADR_REVIEW_MODEL`, with no default. `.github/workflows/adr-review.yml` posts one
+comment, never fails, skips forks, and runs only once `ADR_REVIEW_ENABLED` is `true`. The
+labelled sample, `tools/adr_review/cases.py`, is 12 violations (E6.5 and E7.3 mutants, the
+D-176 to D-178 fixes reverted, the M5 negative controls on fees and bid order) and 12
+compliant changes to the same lines (renames, comments, logging, and rewrites that compute
+the same thing); the `--self-test` in CI checks that every case still applies. The D-146 and
+D-148 fixes are not in the sample: their pre-fix code is not in the tree to diff against.
+To calibrate: `ANTHROPIC_API_KEY=… ADR_REVIEW_MODEL=… scripts/adr_review.py --calibrate`
+writes `docs/adr/review-calibration.md` (48 model calls, about 150,000 input tokens).
 
 ### E7.5 Team workflow
 
-- [ ] `CONTRIBUTING.md`: branches, pull request size, commit messages, the routine
+- [x] `CONTRIBUTING.md`: branches, pull request size, commit messages, the routine
       verification list, and how to write an ADR.
-- [ ] `CODEOWNERS` by area; changes to consensus, safety, crypto, encodings or storage formats
+- [x] `CODEOWNERS` by area; changes to consensus, safety, crypto, encodings or storage formats
       need two approvals plus model, vector or crash-test evidence.
-- [ ] A pull request template: ADRs touched, new or superseded, and the verification run.
+- [x] A pull request template: ADRs touched, new or superseded, and the verification run.
 - [ ] CI as a required check with branch protection on main (Next up item 1, open since E1.1).
-- [ ] An architecture overview for onboarding: crates, data flow, and the ADR index by area.
+      Built as code; applied when a maintainer runs `scripts/rulesets.py --apply`.
+- [x] An architecture overview for onboarding: crates, data flow, and the ADR index by area.
 
 Done when: a contributor new to the codebase opens and merges a pull request with a new ADR
 using only these documents.
+Built (2026-11-23), [D-187](adr/D-187-team-workflow.md) `proposed`:
+[`CONTRIBUTING.md`](../CONTRIBUTING.md) (setup, `<area>/<topic>` branches, one task per pull
+request and about 400 lines, squash commits titled `<area>: <summary>` with `Decision: D-xxx`
+trailers, the routine verification list, and writing and accepting a record);
+[`docs/overview.md`](overview.md) (reading order, the two rules that shape the code, a
+transaction's path to a trade, and a generated map: the crate graph, areas with paths, owners
+and decisions, and the paths that need two approvals); `.github/CODEOWNERS`, generated by
+`scripts/adr/team.py` from `AREA_PATHS` and `OWNERS` (every area `@Crow-Cult/maintainers`
+for now); `.github/pull_request_template.md`. The review gate (`scripts/review_gate.py`,
+`.github/workflows/review-gate.yml`) checks the title, the trailers, and for `SENSITIVE`
+paths evidence that exists, and two approvals of the head commit from people other than the
+author. Branch protection is two rulesets in `.github/rulesets/`: *main: checks* (no bypass:
+every CI job and the form required, linear history, squash only, no force push) and *main:
+reviews* (one code-owner approval of the last push and the two-approvals check; an
+administrator may bypass it, which is how a sole maintainer merges). `scripts/rulesets.py`
+applies and compares them; `scripts/check_adr.py` fails when a required check names no job,
+a pull request job is not required, a sensitive path is gone, or a generated file is stale
+(19 faults in its self-test). Waiting for: `scripts/rulesets.py --apply` with the
+`@Crow-Cult/maintainers` team created, then the exit gate's newcomer pull request.
 
 M7 exit gate: every decision is an ADR with valid front matter and links; `check_adr.py` is a
 required CI check and passes; every `D-xx` reference resolves; every accepted ADR names what
