@@ -33,7 +33,7 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
-| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 decided; W1.2 SDK and W1.3 proxy and client done | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| W1 | Trading web app, frontend track (parallel to M6) | In progress: W1.1 to W1.4 done; next order entry (W1.5) | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
@@ -138,8 +138,9 @@ In order, the work that unblocks the most:
     out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
     more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
     tested). See [verification](verification.md#hardening-2026-11-23).
-34. W1, the trading web app. W1.1 decided, W1.2's encodings and W1.3's proxy and client
-    done (2026-11-23); next W1.4, the market screens (D-182).
+34. W1, the trading web app. W1.1 decided; W1.2's encodings, W1.3's proxy and client and
+    W1.4's market screens done (2026-11-23); next W1.5, keys, funding and order entry
+    (D-181).
 
 ---
 
@@ -994,8 +995,16 @@ ES2022 (`bigint` literals) and it transpiles the SDK.
 
 ### W1.4 Market screens
 
-- [ ] Markets, depth ladder, trade tape, and a price chart drawn from fills; each view shows
+- [x] Markets, depth ladder, trade tape, and a price chart drawn from fills; each view shows
       the height it reflects and the highest certified height (D-131).
+
+Done (2026-11-23): [D-182](adr/D-182-polling-or-a-push-stream-for-the-web-app-poll-the-d-134.md)
+accepted and [D-194](adr/D-194-market-screens-stack-and-display.md): `/` (every market's last
+price, bid, ask, spread, lot and fees) and `/markets/[id]` (candles from fills with
+lightweight-charts, a depth ladder with cumulative bars, the trade tape), each stamped with
+its height and certified height; TanStack Query polling every 500 ms, not in a hidden tab;
+the tape follows the D-134 cursor; prices and sizes in whole units, exact (`marketUnits` in the
+SDK). `web/app/scripts/devnet-activity.ts` trades on a devnet for working on the screens.
 
 ### W1.5 Account and order entry
 

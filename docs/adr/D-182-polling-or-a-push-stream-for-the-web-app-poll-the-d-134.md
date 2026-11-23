@@ -1,7 +1,7 @@
 ---
 id: D-182
 title: The web app polls the node's read cursors first; a push stream waits until a screen needs it
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: web
@@ -10,7 +10,7 @@ refines: [D-134]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - web/app/lib/market-data.test.ts
 ---
 
 # D-182: The web app polls the node's read cursors first; a push stream waits until a screen needs it
@@ -20,7 +20,8 @@ enforced_by:
 The market screens show the book, the trade tape and the user's orders as
 blocks commit (about 100 to 150 a second on the baseline host). The node's
 reads carry cursors (D-134) but there is no push stream. One of the three
-"Unresolved choices" of the decision log. Decided in W1.1 (2026-11-23); `proposed` until the pull request that builds it, which accepts it and names its tests (D-187).
+"Unresolved choices" of the decision log; decided in W1.1 and built in
+W1.4 (2026-11-23).
 
 ## Options considered
 
@@ -36,6 +37,15 @@ and pause while the tab is hidden. Server-sent events (W1.3) are built only
 when a screen measurably needs lower latency or the polling load matters,
 with that measurement in their record.
 
+As built (W1.4, D-194): every polled read uses `polled` from
+`web/app/lib/market-data.ts`, TanStack Query's `refetchInterval` of
+`POLL_MS` (500) with `refetchIntervalInBackground: false`, so a hidden tab
+stops polling. The trade tape asks for the newest fills once, then only for
+fills after the last cursor it holds (D-134), merging pages without repeats
+and noting a gap when the node reports one. A market page polls four reads
+(book, top of book, tape, markets rarely), well inside the proxy's
+per-client limit (D-180).
+
 ## Consequences
 
 - Good: no node change; simple to reason about and to test.
@@ -44,4 +54,5 @@ with that measurement in their record.
 
 ## Confirmation
 
-The pull request that builds the screens (W1.4) names its tests.
+`web/app/lib/market-data.test.ts`: the interval and the hidden-tab rule,
+the tape's cursor merge (order, repeats, bound, gaps).

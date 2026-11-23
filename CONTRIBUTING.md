@@ -99,6 +99,8 @@ skip there is caught; the benchmark, TLC and mutants are yours.
    or the SDK's client also runs the devnet smoke test:
    `python3 scripts/devnet.py --keep --dir /tmp/devnet`, then from
    `web/app`, `bun scripts/devnet-smoke.ts --node HOST:PORT --dir /tmp/devnet`.
+   For the screens, `bun scripts/devnet-activity.ts --node HOST:PORT --dir
+   /tmp/devnet` trades on the devnet while `bun run dev` shows it.
 6. **Consensus, sync or the node's runtime** (not its command line alone):
    `python3 scripts/devnet.py` (four validators with a killed and restarted
    node, a few minutes), and `python3 scripts/bench.py` when performance

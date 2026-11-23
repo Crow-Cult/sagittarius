@@ -81,6 +81,7 @@ python3 scripts/bench.py                           # performance baseline into d
 (cd web && bun run --cwd app dev)                  # the trading web app (W1), on localhost:3000; it reaches the node
                                                    # at SAGITTARIUS_NODE_API (default http://127.0.0.1:26700) through /api/node (D-180)
 (cd web/app && bun scripts/devnet-smoke.ts --node HOST:PORT --dir DEVNET_DIR)   # sign, submit, cancel through the proxy
+(cd web/app && bun scripts/devnet-activity.ts --node HOST:PORT --dir DEVNET_DIR) # two accounts trading, for the screens
 ```
 
 Running a validator by hand:

@@ -845,6 +845,15 @@ not read from its bytes, a 400 treated as absent, u32 fields unbounded, and a fi
 genesis version. A declared-length check before reading the body survived as
 equivalent to the streamed cap and was removed.
 
+### Market screens (W1.4)
+
+| Requirement | Evidence |
+| --- | --- |
+| Polling per D-182, and the tape follows the cursor | `web/app/lib/market-data.test.ts`: 500 ms, no refetch in a hidden tab; pages merged newest first without repeats, bounded, following `next`, keeping a gap the node reports. |
+| Candles, top of book and depth from the node's data | The same file: open, high, low, close and volume per interval, self-trade cancels and untimed fills left out; spread and cumulative depth; how far certified trails (D-131). |
+| Prices and sizes shown exactly (D-194) | `web/sdk/test/units.test.ts`: the vector market's prices (65,000.00 USDC per BTC) and sizes (0.0002 BTC), amounts up to 2^64 - 1, half-up rounding past a tick's precision, an unknown asset refused. |
+| The screens work against a node | Screenshots of `/` and `/markets/0`, light, dark and 390 px wide, and of an unknown market, against a devnet with `web/app/scripts/devnet-activity.ts` trading (2026-11-23), with no console errors; the chart and the tape show the same local times. |
+
 ## Simulator contract
 
 ```text
