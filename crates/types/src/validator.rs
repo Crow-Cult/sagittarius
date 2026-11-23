@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::num::NonZeroU128;
+use std::sync::Arc;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::primitives::{EpochNumber, PublicKeyBytes, ValidatorId, VotingPower};
@@ -116,12 +117,14 @@ impl std::error::Error for PowerError {}
 ///
 /// A validator's index in this order is its position in certificate signer
 /// bitmaps.
+/// Cheap to clone: the validators are shared, so every epoch's verifiers can
+/// own their set (D-165).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatorSet {
     epoch: EpochNumber,
-    validators: Vec<Validator>,
+    validators: Arc<[Validator]>,
     /// `cumulative_power[i]` is the summed power of validators `0..=i`.
-    cumulative_power: Vec<u128>,
+    cumulative_power: Arc<[u128]>,
     total_power: NonZeroU128,
 }
 
@@ -177,8 +180,8 @@ impl ValidatorSet {
         let total_power = NonZeroU128::new(total).ok_or(ValidatorSetError::Empty)?;
         Ok(Self {
             epoch,
-            validators,
-            cumulative_power,
+            validators: validators.into(),
+            cumulative_power: cumulative_power.into(),
             total_power,
         })
     }
@@ -262,6 +265,20 @@ impl Encode for ValidatorSet {
     }
 }
 
+/// Validator IDs derived with a [`Hasher`](crate::scheme::Hasher), as
+/// genesis derives them: `BLAKE3(ValidatorId domain, key)` (D-163). For
+/// code that builds sets at run time without the crypto crate.
+pub struct HashedIds<'a, H>(pub &'a H);
+
+impl<H: crate::scheme::Hasher> ValidatorIdScheme for HashedIds<'_, H> {
+    fn validator_id(&self, key: &PublicKeyBytes) -> ValidatorId {
+        ValidatorId::new(
+            self.0
+                .digest(crate::domain::Domain::ValidatorId, key.as_bytes()),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +347,32 @@ mod tests {
                 max: 128
             })
         );
+    }
+
+    /// The largest set: 128 validators at the largest power. The sum
+    /// cannot overflow its u128 (128 · (2^64 − 1) < 2^71), and the
+    /// thresholds and stake intervals hold at both ends.
+    #[test]
+    fn the_largest_set_at_the_largest_power_does_not_overflow() {
+        let s = set((1..=128).map(|b| entry(b, u64::MAX)).collect()).unwrap();
+        let max = u128::from(u64::MAX);
+        assert_eq!(s.total_power(), 128 * max);
+        assert_eq!(s.quorum(), 128 * max * 2 / 3 + 1);
+        assert_eq!(s.weak_quorum(), 128 * max / 3 + 1);
+        let first = s.validator_at_power(0).unwrap().id();
+        assert_eq!(first, s.validators()[0].id());
+        assert_eq!(s.validator_at_power(max - 1).unwrap().id(), first);
+        assert_eq!(
+            s.validator_at_power(max).unwrap().id(),
+            s.validators()[1].id()
+        );
+        let last = s.validator_at_power(128 * max - 1).unwrap().id();
+        assert_eq!(last, s.validators()[127].id());
+        assert!(s.validator_at_power(128 * max).is_none());
+        let all: Vec<_> = s.validators().iter().map(Validator::id).collect();
+        assert_eq!(s.power_of(&all), Ok(128 * max));
+        assert_eq!(s.has_quorum(&all[..86]), Ok(true));
+        assert_eq!(s.has_quorum(&all[..85]), Ok(false));
     }
 
     #[test]

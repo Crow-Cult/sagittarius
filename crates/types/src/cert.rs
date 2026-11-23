@@ -11,7 +11,7 @@ use crate::bitmap::{BitmapError, SignerBitmap};
 use crate::codec::{Decode, DecodeError, Encode, Reader};
 use crate::context::ProtocolContext;
 use crate::primitives::{BlockId, EpochNumber, Round, SignatureBytes, ValidatorId};
-use crate::scheme::Verifier;
+use crate::scheme::{SignatureCheck, Verifier};
 use crate::statement::{Statement, TimeoutStatement, VoteStatement};
 use crate::validator::ValidatorSet;
 
@@ -25,7 +25,7 @@ pub enum CertificateProof {
 impl CertificateProof {
     const INDIVIDUAL: u8 = 0;
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Self::Individual(signatures) => {
                 out.push(Self::INDIVIDUAL);
@@ -37,7 +37,10 @@ impl CertificateProof {
     }
 
     /// The signature count is not on the wire: it is the bitmap's popcount.
-    fn decode(reader: &mut Reader<'_>, signers: SignerBitmap) -> Result<Self, DecodeError> {
+    pub(crate) fn decode(
+        reader: &mut Reader<'_>,
+        signers: SignerBitmap,
+    ) -> Result<Self, DecodeError> {
         match u8::decode(reader)? {
             Self::INDIVIDUAL => {
                 let count = signers.count() as usize;
@@ -74,18 +77,21 @@ pub struct TimeoutCertificate {
     pub proof: CertificateProof,
 }
 
-/// A block's `justify`: tag `0x00` for the genesis certificate, `0x01` for a QC.
+/// A block's `justify`: tag `0x00` for the genesis certificate, `0x01` for a
+/// QC, `0x02 ‖ epoch` for the start of epoch `epoch > 0` (D-166), pinned like
+/// genesis to that epoch's root, the closing block of the epoch before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParentCertificate {
     Genesis,
     Quorum(QuorumCertificate),
+    EpochStart(EpochNumber),
 }
 
 impl ParentCertificate {
-    /// View of the certificate; genesis is view 0.
+    /// View of the certificate; genesis and epoch starts are view 0.
     pub fn view(&self) -> Round {
         match self {
-            Self::Genesis => Round::ZERO,
+            Self::Genesis | Self::EpochStart(_) => Round::ZERO,
             Self::Quorum(qc) => qc.view,
         }
     }
@@ -150,6 +156,10 @@ impl Encode for ParentCertificate {
                 out.push(1);
                 qc.encode(out);
             }
+            Self::EpochStart(epoch) => {
+                out.push(2);
+                epoch.encode(out);
+            }
         }
     }
 }
@@ -159,10 +169,32 @@ impl Decode for ParentCertificate {
         match u8::decode(reader)? {
             0 => Ok(Self::Genesis),
             1 => QuorumCertificate::decode(reader).map(Self::Quorum),
+            // Epoch 0 starts with the genesis certificate: one encoding each.
+            2 => match EpochNumber::decode(reader)? {
+                EpochNumber::ZERO => Err(DecodeError::Invalid("epoch start of epoch 0")),
+                epoch => Ok(Self::EpochStart(epoch)),
+            },
             tag => Err(DecodeError::InvalidTag {
                 type_name: "ParentCertificate",
                 tag,
             }),
+        }
+    }
+}
+
+/// On the wire, `EpochStart` (tag 2) exists from version 2 only: earlier
+/// versions refuse the tag, as they have no epochs to start.
+impl crate::params::DecodeWith for ParentCertificate {
+    fn decode_with(
+        reader: &mut Reader<'_>,
+        wire: &crate::params::Wire,
+    ) -> Result<Self, DecodeError> {
+        match Self::decode(reader)? {
+            Self::EpochStart(_) if !wire.is_v2() => Err(DecodeError::InvalidTag {
+                type_name: "ParentCertificate",
+                tag: 2,
+            }),
+            cert => Ok(cert),
         }
     }
 }
@@ -250,13 +282,21 @@ pub enum CertError {
         index: usize,
     },
     UnknownValidator(ValidatorId),
-    /// The genesis certificate justifies only a child of the genesis block.
+    /// The genesis certificate justifies only a child of the genesis block,
+    /// an epoch start only a child of its epoch's root (D-166), and each only
+    /// in its own epoch.
     GenesisMismatch,
     /// The certificate is for a different block than the one it must certify.
     WrongBlock {
         expected: BlockId,
         found: BlockId,
     },
+    /// Statements being assembled into one certificate differ in context,
+    /// epoch, or view.
+    MixedStatements,
+    /// A state vote or certificate for a height that is not certified
+    /// (zero, or not a multiple of `CERTIFY_EVERY`, D-128).
+    UncertifiedHeight(u64),
 }
 
 impl fmt::Display for CertError {
@@ -276,10 +316,14 @@ impl fmt::Display for CertError {
             }
             Self::BadSignature { index } => write!(f, "bad signature from validator {index}"),
             Self::UnknownValidator(id) => write!(f, "unknown validator {id}"),
-            Self::GenesisMismatch => write!(f, "genesis certificate for a non-genesis parent"),
+            Self::GenesisMismatch => {
+                write!(f, "root certificate for another parent or epoch")
+            }
             Self::WrongBlock { expected, found } => {
                 write!(f, "certificate for block {found}, expected {expected}")
             }
+            Self::MixedStatements => write!(f, "statements differ in context, epoch, or view"),
+            Self::UncertifiedHeight(h) => write!(f, "height {h} is not a certified height"),
         }
     }
 }
@@ -357,14 +401,21 @@ impl VerifiedTc {
 /// A verified `justify`. The genesis variant is pinned to the genesis block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifiedParent {
-    Genesis { genesis_id: BlockId },
+    Genesis {
+        genesis_id: BlockId,
+    },
     Quorum(VerifiedQc),
+    /// The start of `epoch` on its root (D-166).
+    EpochStart {
+        root: BlockId,
+        epoch: EpochNumber,
+    },
 }
 
 impl VerifiedParent {
     pub fn view(&self) -> Round {
         match self {
-            Self::Genesis { .. } => Round::ZERO,
+            Self::Genesis { .. } | Self::EpochStart { .. } => Round::ZERO,
             Self::Quorum(qc) => qc.view(),
         }
     }
@@ -372,6 +423,7 @@ impl VerifiedParent {
     pub fn block_id(&self) -> BlockId {
         match self {
             Self::Genesis { genesis_id } => *genesis_id,
+            Self::EpochStart { root, .. } => *root,
             Self::Quorum(qc) => qc.block_id(),
         }
     }
@@ -379,20 +431,40 @@ impl VerifiedParent {
     pub fn to_raw(&self) -> ParentCertificate {
         match self {
             Self::Genesis { .. } => ParentCertificate::Genesis,
+            Self::EpochStart { epoch, .. } => ParentCertificate::EpochStart(*epoch),
             Self::Quorum(qc) => ParentCertificate::Quorum(qc.qc.clone()),
         }
+    }
+
+    /// Whether this is an epoch's root certificate (genesis or an epoch
+    /// start), view 0.
+    pub fn is_root(&self) -> bool {
+        !matches!(self, Self::Quorum(_))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedVote {
     vote: Vote,
+    context: ProtocolContext,
     index: usize,
 }
 
 impl VerifiedVote {
     pub fn vote(&self) -> &Vote {
         &self.vote
+    }
+
+    pub fn context(&self) -> &ProtocolContext {
+        &self.context
+    }
+
+    pub fn view(&self) -> Round {
+        self.vote.view
+    }
+
+    pub fn block_id(&self) -> BlockId {
+        self.vote.block_id
     }
 
     /// The voter's canonical index, its bit in a signer bitmap.
@@ -404,6 +476,7 @@ impl VerifiedVote {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedTimeout {
     timeout: Timeout,
+    context: ProtocolContext,
     index: usize,
 }
 
@@ -412,48 +485,112 @@ impl VerifiedTimeout {
         &self.timeout
     }
 
+    pub fn context(&self) -> &ProtocolContext {
+        &self.context
+    }
+
+    pub fn epoch(&self) -> EpochNumber {
+        self.timeout.epoch
+    }
+
+    pub fn view(&self) -> Round {
+        self.timeout.view
+    }
+
+    /// The sender's canonical index, its bit in a signer bitmap.
     pub fn index(&self) -> usize {
         self.index
     }
 }
 
 /// Verifies certificates and signed messages for one epoch.
-pub struct CertVerifier<'a, V> {
+/// Owns its set and verifier (D-165): cheap clones, so a runtime can hold
+/// one per epoch.
+#[derive(Clone, Debug)]
+pub struct CertVerifier<V> {
     context: ProtocolContext,
-    set: &'a ValidatorSet,
+    set: ValidatorSet,
     genesis_id: BlockId,
-    verifier: &'a V,
+    /// The epoch's root: genesis for epoch 0, else the closing block of the
+    /// epoch before (D-166).
+    root: BlockId,
+    verifier: V,
 }
 
-impl<'a, V: Verifier> CertVerifier<'a, V> {
+impl<V: Verifier> CertVerifier<V> {
     pub fn new(
         context: ProtocolContext,
-        set: &'a ValidatorSet,
+        set: &ValidatorSet,
         genesis_id: BlockId,
-        verifier: &'a V,
+        verifier: &V,
     ) -> Self {
         Self {
             context,
-            set,
+            set: set.clone(),
             genesis_id,
-            verifier,
+            root: genesis_id,
+            verifier: verifier.clone(),
         }
+    }
+
+    /// The verifier of the epoch `set` runs, rooted at `root` (D-165,
+    /// D-166): same chain, context and verifier.
+    #[must_use]
+    pub fn for_epoch(&self, set: &ValidatorSet, root: BlockId) -> Self {
+        Self {
+            context: self.context,
+            set: set.clone(),
+            genesis_id: self.genesis_id,
+            root: if set.epoch() == EpochNumber::ZERO {
+                self.genesis_id
+            } else {
+                root
+            },
+            verifier: self.verifier.clone(),
+        }
+    }
+
+    /// The epoch's root block: genesis for epoch 0.
+    pub fn root(&self) -> BlockId {
+        self.root
+    }
+
+    /// The certificate that justifies the epoch's first block (D-166).
+    pub fn root_certificate(&self) -> VerifiedParent {
+        if self.set.epoch() == EpochNumber::ZERO {
+            VerifiedParent::Genesis {
+                genesis_id: self.genesis_id,
+            }
+        } else {
+            VerifiedParent::EpochStart {
+                root: self.root,
+                epoch: self.set.epoch(),
+            }
+        }
+    }
+
+    /// `cert` as this epoch's root certificate, if it is one.
+    fn root_cert(&self, cert: &ParentCertificate) -> Option<VerifiedParent> {
+        (cert.view() == Round::ZERO
+            && !matches!(cert, ParentCertificate::Quorum(_))
+            && *cert == self.root_certificate().to_raw())
+        .then(|| self.root_certificate())
     }
 
     pub fn context(&self) -> &ProtocolContext {
         &self.context
     }
 
-    pub fn set(&self) -> &'a ValidatorSet {
-        self.set
+    pub fn set(&self) -> &ValidatorSet {
+        &self.set
     }
 
     pub fn genesis_id(&self) -> BlockId {
         self.genesis_id
     }
 
-    pub fn verifier(&self) -> &'a V {
-        self.verifier
+    pub fn verifier(&self) -> &V {
+        &self.verifier
     }
 
     pub fn verify_qc(&self, qc: &QuorumCertificate) -> Result<VerifiedQc, CertError> {
@@ -493,9 +630,9 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         cert: &ParentCertificate,
     ) -> Result<VerifiedParent, CertError> {
         match cert {
-            ParentCertificate::Genesis => Ok(VerifiedParent::Genesis {
-                genesis_id: self.genesis_id,
-            }),
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_) => {
+                self.root_cert(cert).ok_or(CertError::GenesisMismatch)
+            }
             ParentCertificate::Quorum(qc) => self.verify_qc(qc).map(VerifiedParent::Quorum),
         }
     }
@@ -507,7 +644,9 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         parent_id: &BlockId,
     ) -> Result<VerifiedParent, CertError> {
         match cert {
-            ParentCertificate::Genesis if *parent_id != self.genesis_id => {
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_)
+                if *parent_id != self.root =>
+            {
                 Err(CertError::GenesisMismatch)
             }
             ParentCertificate::Quorum(qc) if qc.block_id != *parent_id => {
@@ -530,7 +669,11 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
             block_id: vote.block_id,
         };
         self.check_signature(index, &statement, &vote.signature)?;
-        Ok(VerifiedVote { vote: *vote, index })
+        Ok(VerifiedVote {
+            vote: *vote,
+            context: self.context,
+            index,
+        })
     }
 
     pub fn verify_timeout(&self, timeout: &Timeout) -> Result<VerifiedTimeout, CertError> {
@@ -544,11 +687,117 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         self.check_signature(index, &statement, &timeout.signature)?;
         Ok(VerifiedTimeout {
             timeout: *timeout,
+            context: self.context,
             index,
         })
     }
 
-    fn check_slot(&self, epoch: EpochNumber, view: Round) -> Result<(), CertError> {
+    /// Forms a quorum certificate from individually verified votes (Q1), with
+    /// the same rules as [`Self::assemble_tc`]: one context, epoch, view, and
+    /// block; distinct voters; quorum power; signatures in index order.
+    pub fn assemble_qc(&self, votes: &[VerifiedVote]) -> Result<VerifiedQc, CertError> {
+        let Some(first) = votes.first() else {
+            return Err(CertError::BelowQuorum {
+                power: 0,
+                quorum: self.set.quorum(),
+            });
+        };
+        let (epoch, view, block_id) = (first.vote.epoch, first.view(), first.block_id());
+        self.check_slot(epoch, view)?;
+        if votes.iter().any(|v| {
+            v.context != self.context
+                || v.vote.epoch != epoch
+                || v.view() != view
+                || v.block_id() != block_id
+        }) {
+            return Err(CertError::MixedStatements);
+        }
+        let signers = SignerBitmap::from_indices(votes.iter().map(|v| v.index), self.set.len())
+            .map_err(CertError::Signers)?;
+        let power = self.power_of(signers);
+        if power < self.set.quorum() {
+            return Err(CertError::BelowQuorum {
+                power,
+                quorum: self.set.quorum(),
+            });
+        }
+        let mut ordered: Vec<&VerifiedVote> = votes.iter().collect();
+        ordered.sort_by_key(|v| v.index);
+        Ok(VerifiedQc {
+            qc: QuorumCertificate {
+                epoch,
+                view,
+                block_id,
+                signers,
+                proof: CertificateProof::Individual(
+                    ordered.iter().map(|v| v.vote.signature).collect(),
+                ),
+            },
+            context: self.context,
+            power,
+        })
+    }
+
+    pub(crate) fn power_of(&self, signers: SignerBitmap) -> u128 {
+        let validators = self.set.validators();
+        signers
+            .iter()
+            .map(|i| u128::from(validators[i].voting_power().get()))
+            .sum()
+    }
+
+    /// Forms a timeout certificate from individually verified timeouts (O2).
+    ///
+    /// Signatures are not checked again: each [`VerifiedTimeout`] was checked
+    /// when it was constructed. The context and epoch, which together fix the
+    /// validator set, must match this verifier's, all timeouts must be for one
+    /// view, senders must be distinct, and their power must reach quorum.
+    /// Signatures are placed in ascending index order regardless of input order.
+    pub fn assemble_tc(&self, timeouts: &[VerifiedTimeout]) -> Result<VerifiedTc, CertError> {
+        let Some(first) = timeouts.first() else {
+            return Err(CertError::BelowQuorum {
+                power: 0,
+                quorum: self.set.quorum(),
+            });
+        };
+        let view = first.view();
+        self.check_slot(first.epoch(), view)?;
+        if timeouts
+            .iter()
+            .any(|t| t.context != self.context || t.epoch() != first.epoch() || t.view() != view)
+        {
+            return Err(CertError::MixedStatements);
+        }
+        let signers = SignerBitmap::from_indices(timeouts.iter().map(|t| t.index), self.set.len())
+            .map_err(CertError::Signers)?;
+        let validators = self.set.validators();
+        let power: u128 = signers
+            .iter()
+            .map(|i| u128::from(validators[i].voting_power().get()))
+            .sum();
+        if power < self.set.quorum() {
+            return Err(CertError::BelowQuorum {
+                power,
+                quorum: self.set.quorum(),
+            });
+        }
+        let mut ordered: Vec<&VerifiedTimeout> = timeouts.iter().collect();
+        ordered.sort_by_key(|t| t.index);
+        Ok(VerifiedTc {
+            tc: TimeoutCertificate {
+                epoch: first.epoch(),
+                view,
+                signers,
+                proof: CertificateProof::Individual(
+                    ordered.iter().map(|t| t.timeout.signature).collect(),
+                ),
+            },
+            context: self.context,
+            power,
+        })
+    }
+
+    pub(crate) fn check_slot(&self, epoch: EpochNumber, view: Round) -> Result<(), CertError> {
         if epoch != self.set.epoch() {
             return Err(CertError::WrongEpoch {
                 expected: self.set.epoch(),
@@ -561,19 +810,88 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
         Ok(())
     }
 
-    fn member(&self, id: &ValidatorId) -> Result<usize, CertError> {
+    pub(crate) fn member(&self, id: &ValidatorId) -> Result<usize, CertError> {
         self.set
             .index_of(id)
             .ok_or(CertError::UnknownValidator(*id))
     }
 
+    /// Like [`Self::verify_parent`] without the signature checks: slot, signer
+    /// bitmap, signature count, and quorum power. Only for a certificate whose
+    /// bytes are authenticated by a hash chain to a verified anchor (D-80);
+    /// see [`crate::BlockValidator::validate_anchored`].
+    pub(crate) fn vouch_parent(
+        &self,
+        cert: &ParentCertificate,
+        parent_id: &BlockId,
+    ) -> Result<VerifiedParent, CertError> {
+        match cert {
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_)
+                if *parent_id != self.root =>
+            {
+                Err(CertError::GenesisMismatch)
+            }
+            ParentCertificate::Genesis | ParentCertificate::EpochStart(_) => {
+                self.root_cert(cert).ok_or(CertError::GenesisMismatch)
+            }
+            ParentCertificate::Quorum(qc) if qc.block_id != *parent_id => {
+                Err(CertError::WrongBlock {
+                    expected: *parent_id,
+                    found: qc.block_id,
+                })
+            }
+            ParentCertificate::Quorum(qc) => {
+                self.check_slot(qc.epoch, qc.view)?;
+                let power = self.check_shape(qc.signers, &qc.proof)?;
+                Ok(VerifiedParent::Quorum(VerifiedQc {
+                    qc: qc.clone(),
+                    context: self.context,
+                    power,
+                }))
+            }
+        }
+    }
+
     /// Checks the bitmap range, the quorum power, and every signature, in that
-    /// order, so cheap rejections come before signature work.
-    fn check_signers(
+    /// order, so cheap rejections come before signature work. The signatures
+    /// are checked as one batch (D-141); a failure names the lowest signer
+    /// whose signature does not verify, as one-by-one checks would.
+    pub(crate) fn check_signers<S: Statement>(
         &self,
         signers: SignerBitmap,
         proof: &CertificateProof,
-        statement: &impl Statement,
+        statement: &S,
+    ) -> Result<u128, CertError> {
+        let power = self.check_shape(signers, proof)?;
+        let CertificateProof::Individual(signatures) = proof;
+        let bytes = statement.to_canonical_bytes();
+        let validators = self.set.validators();
+        let checks: Vec<SignatureCheck<'_>> = signers
+            .iter()
+            .zip(signatures)
+            .map(|(index, signature)| SignatureCheck {
+                key: validators[index].public_key(),
+                domain: S::DOMAIN,
+                statement: &bytes,
+                signature,
+            })
+            .collect();
+        let results = self.verifier.verify_batch(&checks);
+        if let Some((index, _)) = signers
+            .iter()
+            .zip(&results)
+            .find(|(_, result)| result.is_err())
+        {
+            return Err(CertError::BadSignature { index });
+        }
+        Ok(power)
+    }
+
+    /// The bitmap range, one signature per signer, and quorum power.
+    pub(crate) fn check_shape(
+        &self,
+        signers: SignerBitmap,
+        proof: &CertificateProof,
     ) -> Result<u128, CertError> {
         signers
             .check_len(self.set.len())
@@ -596,13 +914,10 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
                 quorum: self.set.quorum(),
             });
         }
-        for (index, signature) in signers.iter().zip(signatures) {
-            self.check_signature(index, statement, signature)?;
-        }
         Ok(power)
     }
 
-    fn check_signature(
+    pub(crate) fn check_signature(
         &self,
         index: usize,
         statement: &impl Statement,
@@ -610,7 +925,7 @@ impl<'a, V: Verifier> CertVerifier<'a, V> {
     ) -> Result<(), CertError> {
         statement
             .verify_with(
-                self.verifier,
+                &self.verifier,
                 self.set.validators()[index].public_key(),
                 signature,
             )
@@ -833,12 +1148,184 @@ mod tests {
         let vote_qc = qc(&signers, &[1, 2, 3], 5, block(1));
         let forged = TimeoutCertificate {
             proof: vote_qc.proof,
-            ..good
+            ..good.clone()
         };
         assert_eq!(
             verifier.verify_tc(&forged),
             Err(CertError::BadSignature { index: 1 })
         );
+
+        // Another chain's verifier refuses the whole certificate, and another
+        // epoch's label is refused for a certificate and a single timeout.
+        let other_chain = CertVerifier::new(context(2), &set, genesis(), &FakeScheme);
+        assert_eq!(
+            other_chain.verify_tc(&good),
+            Err(CertError::BadSignature { index: 1 })
+        );
+        let wrong_epoch = CertError::WrongEpoch {
+            expected: EpochNumber::ZERO,
+            found: EpochNumber::new(1),
+        };
+        let mut other_epoch = good;
+        other_epoch.epoch = EpochNumber::new(1);
+        assert_eq!(verifier.verify_tc(&other_epoch), Err(wrong_epoch.clone()));
+        let timeout = Timeout {
+            epoch: EpochNumber::new(1),
+            ..signed_timeout(&signers, &set, 1, 5)
+        };
+        assert_eq!(verifier.verify_timeout(&timeout), Err(wrong_epoch));
+    }
+
+    fn signed_timeout(
+        signers: &[FakeSigner],
+        set: &ValidatorSet,
+        index: usize,
+        view: u64,
+    ) -> Timeout {
+        Timeout {
+            epoch: EpochNumber::ZERO,
+            view: Round::new(view),
+            sender: set.validators()[index].id(),
+            signature: TimeoutStatement {
+                context: context(1),
+                epoch: EpochNumber::ZERO,
+                view: Round::new(view),
+            }
+            .sign_with(&signers[index]),
+        }
+    }
+
+    #[test]
+    fn assembled_timeout_certificate_matches_the_signed_one() {
+        let (set, signers) = fake_set(&[1, 2, 3, 4]);
+        let verifier = CertVerifier::new(context(1), &set, genesis(), &FakeScheme);
+        let timeout_at = |index, view| {
+            verifier
+                .verify_timeout(&signed_timeout(&signers, &set, index, view))
+                .unwrap()
+        };
+        // Input order does not matter; the result is the canonical certificate.
+        let senders = [3, 0, 2];
+        let timeouts: Vec<_> = senders.iter().map(|&i| timeout_at(i, 7)).collect();
+        let assembled = verifier.assemble_tc(&timeouts).unwrap();
+        let expected = verifier.verify_tc(&tc(&signers, &[0, 2, 3], 7)).unwrap();
+        assert_eq!(assembled, expected);
+
+        let power_of = |indices: &[usize]| -> u128 {
+            indices
+                .iter()
+                .map(|&i| u128::from(set.validators()[i].voting_power().get()))
+                .sum()
+        };
+        let quorum = set.quorum();
+        let mut below: Vec<usize> = (0..set.len()).collect();
+        below.sort_by_key(|&i| set.validators()[i].voting_power());
+        while power_of(&below) >= quorum {
+            below.pop();
+        }
+        let below_timeouts: Vec<_> = below.iter().map(|&i| timeout_at(i, 7)).collect();
+        assert_eq!(
+            verifier.assemble_tc(&below_timeouts),
+            Err(CertError::BelowQuorum {
+                power: power_of(&below),
+                quorum
+            })
+        );
+        assert_eq!(
+            verifier.assemble_tc(&[]),
+            Err(CertError::BelowQuorum { power: 0, quorum })
+        );
+
+        let all: Vec<usize> = (0..set.len()).collect();
+        let mut mixed: Vec<_> = all.iter().map(|&i| timeout_at(i, 7)).collect();
+        mixed[1] = timeout_at(1, 8);
+        assert_eq!(
+            verifier.assemble_tc(&mixed),
+            Err(CertError::MixedStatements)
+        );
+
+        let mut duplicated: Vec<_> = all.iter().map(|&i| timeout_at(i, 7)).collect();
+        duplicated.push(timeout_at(0, 7));
+        assert!(matches!(
+            verifier.assemble_tc(&duplicated),
+            Err(CertError::Signers(_))
+        ));
+
+        // A timeout verified under another chain cannot join this certificate.
+        let other = CertVerifier::new(context(2), &set, genesis(), &FakeScheme);
+        let foreign = other.verify_timeout(&Timeout {
+            signature: TimeoutStatement {
+                context: context(2),
+                epoch: EpochNumber::ZERO,
+                view: Round::new(7),
+            }
+            .sign_with(&signers[0]),
+            ..signed_timeout(&signers, &set, 0, 7)
+        });
+        let mut cross_chain: Vec<_> = all.iter().skip(1).map(|&i| timeout_at(i, 7)).collect();
+        cross_chain.push(foreign.unwrap());
+        assert_eq!(
+            verifier.assemble_tc(&cross_chain),
+            Err(CertError::MixedStatements)
+        );
+    }
+
+    #[test]
+    fn assembled_quorum_certificate_matches_the_signed_one() {
+        let (set, signers) = fake_set(&[1, 2, 3, 4]);
+        let verifier = CertVerifier::new(context(1), &set, genesis(), &FakeScheme);
+        let vote_at = |index: usize, view: u64, block_id: BlockId| {
+            let statement = VoteStatement {
+                context: context(1),
+                epoch: EpochNumber::ZERO,
+                view: Round::new(view),
+                block_id,
+            };
+            verifier
+                .verify_vote(&Vote {
+                    epoch: EpochNumber::ZERO,
+                    view: Round::new(view),
+                    block_id,
+                    voter: set.validators()[index].id(),
+                    signature: statement.sign_with(&signers[index]),
+                })
+                .unwrap()
+        };
+        let votes: Vec<_> = [3, 0, 2].iter().map(|&i| vote_at(i, 4, block(1))).collect();
+        let expected = verifier
+            .verify_qc(&qc(&signers, &[0, 2, 3], 4, block(1)))
+            .unwrap();
+        assert_eq!(verifier.assemble_qc(&votes), Ok(expected));
+
+        let mut other_block = votes.clone();
+        other_block[1] = vote_at(0, 4, block(2));
+        assert_eq!(
+            verifier.assemble_qc(&other_block),
+            Err(CertError::MixedStatements)
+        );
+        let mut other_view = votes.clone();
+        other_view[1] = vote_at(0, 5, block(1));
+        assert_eq!(
+            verifier.assemble_qc(&other_view),
+            Err(CertError::MixedStatements)
+        );
+        let mut duplicated = votes.clone();
+        duplicated.push(vote_at(3, 4, block(1)));
+        assert!(matches!(
+            verifier.assemble_qc(&duplicated),
+            Err(CertError::Signers(_))
+        ));
+        let light: Vec<_> = set
+            .validators()
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.voting_power().get() <= 2)
+            .map(|(i, _)| vote_at(i, 4, block(1)))
+            .collect();
+        assert!(matches!(
+            verifier.assemble_qc(&light),
+            Err(CertError::BelowQuorum { power: 3, .. })
+        ));
     }
 
     #[test]
@@ -907,6 +1394,16 @@ mod tests {
                 ..vote
             }),
             Err(CertError::ZeroView)
+        );
+        assert_eq!(
+            verifier.verify_vote(&Vote {
+                epoch: EpochNumber::new(1),
+                ..vote
+            }),
+            Err(CertError::WrongEpoch {
+                expected: EpochNumber::ZERO,
+                found: EpochNumber::new(1)
+            })
         );
 
         let timeout = Timeout {
@@ -988,11 +1485,18 @@ mod tests {
             decode_exact::<ParentCertificate>(&[0], LIMITS),
             Ok(ParentCertificate::Genesis)
         );
+        // D-166: tag 2 is an epoch start, for an epoch above 0.
+        let start = ParentCertificate::EpochStart(EpochNumber::new(3));
+        let bytes = start.to_canonical_bytes();
+        assert_eq!(bytes, [2, 0, 0, 0, 0, 0, 0, 0, 3]);
+        assert_eq!(decode_exact::<ParentCertificate>(&bytes, LIMITS), Ok(start));
+        assert!(decode_exact::<ParentCertificate>(&[2], LIMITS).is_err());
+        assert!(decode_exact::<ParentCertificate>(&[2, 0, 0, 0, 0, 0, 0, 0, 0], LIMITS).is_err());
         assert_eq!(
-            decode_exact::<ParentCertificate>(&[2], LIMITS),
+            decode_exact::<ParentCertificate>(&[3], LIMITS),
             Err(DecodeError::InvalidTag {
                 type_name: "ParentCertificate",
-                tag: 2
+                tag: 3
             })
         );
 

@@ -50,7 +50,8 @@ RPC/indexing, snapshots for untrusted fast sync, and production deployment.
 ## Modules and dependency direction
 
 Names below are logical modules. Each becomes a Rust workspace crate named
-`sagittarius-<name>` when its milestone starts; `types` and `crypto` exist.
+`sagittarius-<name>` when its milestone starts; `types`, `crypto`, `config`,
+`pacemaker`, `safety`, and `consensus` exist.
 
 | Module | Responsibility | Interface dependencies |
 | --- | --- | --- |
@@ -60,7 +61,7 @@ Names below are logical modules. Each becomes a Rust workspace crate named
 | safety | Vote authorization, durable signing intents, lock state | types, crypto contracts |
 | pacemaker | Logical view progression and timer intents | types |
 | consensus | Pure event reducer; proposal, certificate, commit orchestration | types, crypto contracts, safety, pacemaker |
-| mempool | Bounded admission, deduplication, transaction selection | types, execution validation contract |
+| mempool | Bounded admission, deduplication, transaction selection (`sagittarius-mempool`, D-86) | types (nonces read from execution through a callback) |
 | storage | Safety journal, block tree, committed ledger, recovery contracts | types |
 | network | Bounded wire decoding, routing, peer transport adapters | types, crypto contracts |
 | execution | Application validation, deterministic execution, replay contracts | types |

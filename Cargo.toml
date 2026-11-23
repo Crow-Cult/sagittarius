@@ -1,6 +1,21 @@
 [workspace]
 resolver = "3"
-members = ["crates/types", "crates/crypto", "crates/config", "crates/testkit"]
+members = [
+    "crates/types",
+    "crates/crypto",
+    "crates/config",
+    "crates/consensus",
+    "crates/execution",
+    "crates/mempool",
+    "crates/network",
+    "crates/orderbook",
+    "crates/node",
+    "crates/pacemaker",
+    "crates/safety",
+    "crates/sim",
+    "crates/storage",
+    "crates/testkit",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,11 +28,47 @@ publish = false
 sagittarius-types = { path = "crates/types" }
 sagittarius-crypto = { path = "crates/crypto" }
 sagittarius-config = { path = "crates/config" }
+sagittarius-consensus = { path = "crates/consensus" }
+sagittarius-execution = { path = "crates/execution" }
+sagittarius-mempool = { path = "crates/mempool" }
+sagittarius-network = { path = "crates/network" }
+sagittarius-orderbook = { path = "crates/orderbook" }
+sagittarius-node = { path = "crates/node" }
+sagittarius-pacemaker = { path = "crates/pacemaker" }
+sagittarius-safety = { path = "crates/safety" }
+sagittarius-sim = { path = "crates/sim" }
+sagittarius-storage = { path = "crates/storage" }
 sagittarius-testkit = { path = "crates/testkit" }
 
 blake3 = "1.8"
 ed25519-dalek = "2.2"
+# D-137, D-139: ZIP-215 validity. Signing stays on ed25519-dalek; checks use the
+# Zcash Foundation's reference, on the same curve25519-dalek 4.
+ed25519-zebra = { version = "4.2", default-features = false }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "precomputed-tables"] }
+sha2 = { version = "0.10", default-features = false }
 proptest = "1.7"
+# D-88: the devnet submission endpoint (HTTP/1.1, JSON); node runtime only.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
+serde_json = "1.0"
+# D-90 to D-92: node binary configuration, key generation, and logs (node only).
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+getrandom = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+# D-78: the block store engine (pure Rust, ACID); never a dependency of a core crate.
+redb = "4.1"
+# D-74: the M4 runtime; never a dependency of a core crate (CI checks).
+tokio = { version = "1.54", default-features = false }
+# D-75: Noise XX with X25519, ChaCha20-Poly1305, and BLAKE2s only (no `std`
+# feature, which would pull in `ring`).
+snow = { version = "0.10", default-features = false, features = [
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-curve25519",
+    "use-getrandom",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -29,3 +80,8 @@ pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+# D-54: build third-party crates (Ed25519, BLAKE3) optimized in dev and test
+# profiles; workspace crates keep debug assertions and overflow checks.
+[profile.dev.package."*"]
+opt-level = 3

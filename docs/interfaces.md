@@ -117,7 +117,7 @@ enum Effect {
     Send(ValidatorId, ConsensusMsg),
     Broadcast(ConsensusMsg),
     FetchAncestors(FetchId, BlockId),
-    RequestBatch(RequestId, BatchLimits),
+    RequestBatch(RequestId, BlockId, BatchLimits), // the parent to extend (D-144)
     ArmTimer(TimerId, DurationUnits),
     CancelTimer(TimerId),
     PersistSafety(SignIntent),

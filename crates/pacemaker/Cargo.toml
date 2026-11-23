@@ -1,0 +1,19 @@
+[package]
+name = "sagittarius-pacemaker"
+description = "Logical pacemaker for Sagittarius: view entry, view timers, leader wait, and timeout certificates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+sagittarius-types.workspace = true
+
+[dev-dependencies]
+sagittarius-crypto.workspace = true
+sagittarius-testkit.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -4,6 +4,10 @@
 #   spec/tla/run.sh                 all configurations
 #   spec/tla/run.sh nolock broken   selected configurations
 #
+# Negative controls and witnesses (each a few seconds): nolock broken
+# witness_commit witness_fork epochs_nocommit epochs_notruncate
+# witness_epoch_commit witness_suffix.
+#
 # Needs Java 11 or later; set JAVA to override the java binary.
 set -euo pipefail
 
@@ -23,7 +27,20 @@ expected() {
     nolock | broken) echo Safety ;;
     witness_commit) echo NoCommitAboveView2 ;;
     witness_fork) echo NoCertifiedFork ;;
+    epochs) echo pass ;;
+    epochs_nocommit | epochs_notruncate) echo Safety ;;
+    witness_epoch_commit) echo NoEpochOneCommit ;;
+    witness_suffix) echo NoCertifiedSuffix ;;
     *) return 1 ;;
+  esac
+}
+
+# The model each configuration checks: the epoch handoff (E6.1) or the
+# single-epoch protocol.
+module() {
+  case "$1" in
+    epochs* | witness_epoch_commit | witness_suffix) echo MCEpochs.tla ;;
+    *) echo MC.tla ;;
   esac
 }
 
@@ -43,7 +60,7 @@ fi
 
 configs=("$@")
 if [[ ${#configs[@]} -eq 0 ]]; then
-  configs=(nolock broken witness_commit witness_fork heavy weighted equal)
+  configs=(nolock broken witness_commit witness_fork epochs_nocommit epochs_notruncate witness_epoch_commit witness_suffix heavy epochs weighted equal)
 fi
 
 work=$(mktemp -d)
@@ -55,7 +72,7 @@ for cfg in "${configs[@]}"; do
   log="$work/$cfg.log"
   echo "== $cfg (expect: $want)"
   "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto \
-    -metadir "$work/$cfg.states" -config "$cfg.cfg" MC.tla >"$log" 2>&1 || true
+    -metadir "$work/$cfg.states" -config "$cfg.cfg" "$(module "$cfg")" >"$log" 2>&1 || true
   grep -E "distinct states found|^Finished in" "$log" || true
 
   if [[ $want == pass ]]; then

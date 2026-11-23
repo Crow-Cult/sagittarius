@@ -16,6 +16,12 @@ impl Hasher for Blake3Hasher {
     fn digest(&self, domain: Domain, bytes: &[u8]) -> Digest {
         digest(domain, bytes)
     }
+
+    fn expand(&self, domain: Domain, bytes: &[u8], out: &mut [u8]) {
+        let mut hasher = blake3::Hasher::new_derive_key(domain.context());
+        hasher.update(bytes);
+        hasher.finalize_xof().fill(out);
+    }
 }
 
 /// `ValidatorId = BLAKE3(ValidatorId domain, public key bytes)`.
@@ -35,11 +41,11 @@ pub fn validator_set_hash(set: &ValidatorSet) -> Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
 
     #[test]
     fn same_bytes_hash_differently_per_domain() {
-        let digests: HashSet<_> = Domain::ALL.iter().map(|d| digest(*d, b"x")).collect();
+        let digests: BTreeSet<_> = Domain::ALL.iter().map(|d| digest(*d, b"x")).collect();
         assert_eq!(digests.len(), Domain::ALL.len());
     }
 

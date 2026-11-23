@@ -21,14 +21,19 @@ CORE_CRATES = [
     "sagittarius-safety",
     "sagittarius-pacemaker",
     "sagittarius-consensus",
+    "sagittarius-execution",
+    "sagittarius-mempool",
+    "sagittarius-orderbook",
 ]
 
 DENIED = {
     "async-std",
+    "axum",
     "getrandom",
     "hyper",
     "mio",
     "rand",
+    "redb",
     "reqwest",
     "rocksdb",
     "rusqlite",

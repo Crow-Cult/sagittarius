@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::codec::{Decode, DecodeError, Encode, Reader, encode_bytes};
 use crate::domain::Domain;
-use crate::params::{DecodeWith, ProtocolLimits, bounded_len};
+use crate::params::{DecodeWith, ProtocolLimits, Wire, bounded_len};
 use crate::primitives::PayloadHash;
 use crate::scheme::Hasher;
 
@@ -95,7 +95,8 @@ impl Encode for Payload {
 impl DecodeWith for Payload {
     /// Checks the count, each entry, and the running total against `limits`
     /// before copying any entry.
-    fn decode_with(reader: &mut Reader<'_>, limits: &ProtocolLimits) -> Result<Self, DecodeError> {
+    fn decode_with(reader: &mut Reader<'_>, wire: &Wire) -> Result<Self, DecodeError> {
+        let limits = wire.limits();
         let count = bounded_len(reader, limits.max_block_txs)?;
         let mut transactions = Vec::with_capacity(count);
         let mut total: u64 = 0;
@@ -157,7 +158,10 @@ mod tests {
             [0, 0, 0, 2, 0, 0, 0, 2, 1, 2, 0, 0, 0, 0]
         );
         assert_eq!(
-            decode_exact_with::<Payload>(&payload.to_canonical_bytes(), &limits(2, 2, 2)),
+            decode_exact_with::<Payload>(
+                &payload.to_canonical_bytes(),
+                &Wire::new(0, limits(2, 2, 2))
+            ),
             Ok(payload)
         );
     }
@@ -188,7 +192,7 @@ mod tests {
     #[test]
     fn decoding_rejects_oversized_input_before_copying() {
         let l = limits(4, 2, 6);
-        let decode = |bytes: &[u8]| decode_exact_with::<Payload>(bytes, &l);
+        let decode = |bytes: &[u8]| decode_exact_with::<Payload>(bytes, &Wire::new(0, l));
 
         // Claimed count above max_block_txs; no entry bytes present.
         assert_eq!(

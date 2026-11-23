@@ -1,0 +1,10 @@
+# sagittarius-sim fixture v0
+# Unequal stake, fixed 10 ms links: every node must reach height 20.
+scenario = healthy
+seed = 1
+delay_ms = 10
+expect = pass
+height = 20
+limit_ms = 30000
+validators = 1,2,3,4
+trace = 1193713595d9cc45be2514b29afbe398e4a19e5e762a500ce5e1e8fc3984330c

@@ -16,10 +16,20 @@ pub enum Domain {
     LeaderElection,
     AccountId,
     TransactionSignature,
+    /// The toy executor's local state root (D-52); not certified (D-19).
+    StateRoot,
+    /// A validator's binding of its transport key (D-75).
+    NetworkIdentity,
+    /// One element of the state root's multiset hash (D-99).
+    StateElement,
+    /// A validator's vote for the state root at a certified height (D-127).
+    StateSignature,
+    /// A validator's signature on a set change for the next epoch (D-149).
+    SetChangeSignature,
 }
 
 impl Domain {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -32,6 +42,11 @@ impl Domain {
         Self::LeaderElection,
         Self::AccountId,
         Self::TransactionSignature,
+        Self::StateRoot,
+        Self::NetworkIdentity,
+        Self::StateElement,
+        Self::StateSignature,
+        Self::SetChangeSignature,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -48,6 +63,11 @@ impl Domain {
             Self::LeaderElection => "sagittarius 2026-10-30 v0 leader-election",
             Self::AccountId => "sagittarius 2026-10-31 v0 account-id",
             Self::TransactionSignature => "sagittarius 2026-10-31 v0 transaction-signature",
+            Self::StateRoot => "sagittarius 2026-11-04 v0 state-root",
+            Self::NetworkIdentity => "sagittarius 2026-11-04 v0 network-identity",
+            Self::StateElement => "sagittarius 2026-11-04 v0 state-element",
+            Self::StateSignature => "sagittarius 2026-11-07 v0 state-signature",
+            Self::SetChangeSignature => "sagittarius 2026-11-13 v0 set-change-signature",
         }
     }
 }
@@ -55,11 +75,11 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
 
     #[test]
     fn context_strings_are_distinct() {
-        let contexts: HashSet<_> = Domain::ALL.iter().map(|d| d.context()).collect();
+        let contexts: BTreeSet<_> = Domain::ALL.iter().map(|d| d.context()).collect();
         assert_eq!(contexts.len(), Domain::ALL.len());
     }
 }

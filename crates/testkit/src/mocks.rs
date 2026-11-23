@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use sagittarius_types::{
-    BlockId, BlockStore, CommitId, Digest, ExecutionResult, Executor, Height, JournalSequence,
-    SafetyJournal, ValidatedBlock, VerifiedQc,
+    BlockId, BlockStore, CommitId, CommitProof, Digest, ExecutionResult, Executor,
+    ExecutorSnapshot, Height, JournalSequence, SafetyJournal, ValidatedBlock, VerifiedQc,
 };
 
 /// Where an injected journal failure strikes relative to the durable write.
@@ -114,6 +114,10 @@ pub enum StoreError {
         retain_from: Height,
         tip: Height,
     },
+    /// The commit proof does not prove the batch's last block.
+    BadProof {
+        tip: BlockId,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -127,6 +131,7 @@ impl fmt::Display for StoreError {
             Self::PruneAboveFinalized { retain_from, tip } => {
                 write!(f, "cannot prune to {retain_from} above finalized tip {tip}")
             }
+            Self::BadProof { tip } => write!(f, "commit proof does not prove {tip}"),
         }
     }
 }
@@ -139,6 +144,8 @@ pub struct MemoryBlockStore {
     blocks: HashMap<BlockId, ValidatedBlock>,
     qcs: HashMap<BlockId, VerifiedQc>,
     finalized: BTreeMap<Height, BlockId>,
+    /// Commit proofs by batch tip height (D-65).
+    proofs: BTreeMap<Height, CommitProof>,
     commits: Vec<CommitId>,
 }
 
@@ -149,6 +156,7 @@ impl MemoryBlockStore {
             blocks: HashMap::new(),
             qcs: HashMap::new(),
             finalized: BTreeMap::new(),
+            proofs: BTreeMap::new(),
             commits: Vec::new(),
         }
     }
@@ -207,7 +215,12 @@ impl BlockStore for MemoryBlockStore {
         Ok(self.qcs.get(id).cloned())
     }
 
-    fn finalize(&mut self, commit: CommitId, blocks: &[BlockId]) -> Result<(), StoreError> {
+    fn finalize(
+        &mut self,
+        commit: CommitId,
+        blocks: &[BlockId],
+        proof: CommitProof,
+    ) -> Result<(), StoreError> {
         let (mut height, mut tip) = self.tip();
         let mut batch = Vec::with_capacity(blocks.len());
         for id in blocks {
@@ -220,9 +233,19 @@ impl BlockStore for MemoryBlockStore {
             tip = *id;
             batch.push((height, tip));
         }
+        if !blocks.is_empty() && !proof.proves(&tip) {
+            return Err(StoreError::BadProof { tip });
+        }
         self.finalized.extend(batch);
+        if !blocks.is_empty() {
+            self.proofs.insert(height, proof);
+        }
         self.commits.push(commit);
         Ok(())
+    }
+
+    fn commit_proof(&self, height: Height) -> Result<Option<CommitProof>, StoreError> {
+        Ok(self.proofs.get(&height).cloned())
     }
 
     fn finalized_tip(&self) -> Result<(Height, BlockId), StoreError> {
@@ -252,6 +275,7 @@ impl BlockStore for MemoryBlockStore {
         });
         self.qcs.retain(|id, _| self.blocks.contains_key(id));
         self.finalized = self.finalized.split_off(&retain_from);
+        self.proofs = self.proofs.split_off(&retain_from);
         Ok(before - self.blocks.len())
     }
 }
@@ -266,6 +290,7 @@ pub enum ExecutionError {
     Conflict {
         height: Height,
     },
+    BadSnapshot,
 }
 
 impl fmt::Display for ExecutionError {
@@ -275,6 +300,7 @@ impl fmt::Display for ExecutionError {
                 write!(f, "block at height {found}, expected {expected}")
             }
             Self::Conflict { height } => write!(f, "a different block is applied at {height}"),
+            Self::BadSnapshot => write!(f, "bad snapshot"),
         }
     }
 }
@@ -356,5 +382,29 @@ impl Executor for MockExecutor {
 
     fn applied_height(&self) -> Height {
         self.last.as_ref().map_or(Height::ZERO, |r| r.height)
+    }
+
+    /// The state is the root itself.
+    fn snapshot(&self) -> Option<ExecutorSnapshot> {
+        self.last.as_ref().map(|last| ExecutorSnapshot {
+            height: last.height,
+            block_id: last.block_id,
+            state_root: self.root,
+            state: self.root.as_bytes().to_vec(),
+        })
+    }
+
+    fn restore(&mut self, snapshot: &ExecutorSnapshot) -> Result<(), ExecutionError> {
+        if snapshot.height == Height::ZERO || snapshot.state != snapshot.state_root.as_bytes() {
+            return Err(ExecutionError::BadSnapshot);
+        }
+        self.root = snapshot.state_root;
+        self.last = Some(ExecutionResult {
+            block_id: snapshot.block_id,
+            height: snapshot.height,
+            state_root: snapshot.state_root,
+            receipts: Vec::new(),
+        });
+        Ok(())
     }
 }

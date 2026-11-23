@@ -30,11 +30,23 @@ fn fake_digest(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FakeHasher;
 
 impl Hasher for FakeHasher {
     fn digest(&self, domain: Domain, bytes: &[u8]) -> Digest {
         Digest::new(fake_digest(&[domain.context().as_bytes(), bytes]))
+    }
+
+    fn expand(&self, domain: Domain, bytes: &[u8], out: &mut [u8]) {
+        for (i, chunk) in out.chunks_mut(32).enumerate() {
+            let block = if i == 0 {
+                fake_digest(&[domain.context().as_bytes(), bytes])
+            } else {
+                fake_digest(&[domain.context().as_bytes(), bytes, &i.to_be_bytes()])
+            };
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
     }
 }
 
@@ -45,6 +57,7 @@ impl ValidatorIdScheme for FakeHasher {
 }
 
 /// Signature = key ‖ first half of a keyed digest of the domain digest.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct FakeScheme;
 
 pub(crate) struct FakeSigner {
@@ -78,6 +91,10 @@ impl Signer for FakeSigner {
 }
 
 impl Verifier for FakeScheme {
+    fn check_key(&self, _key: &PublicKeyBytes) -> Result<(), SignatureError> {
+        Ok(())
+    }
+
     fn verify(
         &self,
         key: &PublicKeyBytes,
