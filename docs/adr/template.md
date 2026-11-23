@@ -17,12 +17,13 @@ enforced_by:
 
 <!--
 Copy this file to docs/adr/D-NNN-short-slug.md, taking the next free number
-(D-179 onward), and fill in every section. The front matter follows the rules
-of D-179: keys in this order, one per line, no quotes and no comments; lists
-inline ([a, b]) or as indented "- item" lines. While the pull request is open
-the status is `proposed`; it becomes `accepted` or `rejected` when the pull
-request is merged or closed. After that only `status`, `superseded_by` and
-`enforced_by` may change.
+(the highest in docs/decisions.md plus one), and fill in every section
+(CONTRIBUTING.md, "Decision records"). The front matter follows the rules of
+D-179: keys in this order, one per line, no quotes and no comments; lists
+inline ([a, b]) or as indented "- item" lines. Status (D-187): `accepted`
+when this pull request implements the decision, `proposed` when it is left
+open on purpose. Once merged, only `status`, `superseded_by` and
+`enforced_by` may change. Then run scripts/adr/regen.py.
 -->
 
 ## Context and problem

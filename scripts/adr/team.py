@@ -47,15 +47,15 @@ def overview_block(records, allowed):
         for dep in sorted(allowed[crate]):
             lines.append(f"    {crate} --> {dep}")
     lines += ["```", "", "### Areas, owners and decisions", "",
-              "| Area | Paths | Owners | Decisions (accepted of all) |", "| --- | --- | --- | --- |"]
+              "| Area | Paths | Owners | Decisions |", "| --- | --- | --- | --- |"]
     paths = {}
     for prefix, area in adr.AREA_PATHS:
         paths.setdefault(area, []).append(f"`{prefix}`")
+    # No counts: a new record must not change this file (only areas, owners
+    # and crate edges do), so record pull requests do not conflict here.
+    present = {r.meta["area"] for r in records}
     for area in adr.AREAS:
-        group = [r for r in records if r.meta["area"] == area]
-        accepted = sum(r.meta["status"] == "accepted" for r in group)
-        anchor = f"{area}-{len(group)}"
-        decisions = f"[{accepted} of {len(group)}](decisions.md#{anchor})" if group else "none"
+        decisions = f"[{area}](decisions.md#{area})" if area in present else "none yet"
         lines.append(f"| {area} | {', '.join(paths.get(area, [])) or '(none yet)'} | "
                      f"{', '.join(adr.OWNERS[area])} | {decisions} |")
     lines += ["", "### Two approvals and evidence", "",
@@ -83,7 +83,7 @@ def stale(root, records, allowed):
     out = []
     owners = root / CODEOWNERS
     if not owners.is_file() or owners.read_text() != codeowners():
-        out.append((CODEOWNERS.as_posix(), "out of date: run scripts/adr/team.py"))
+        out.append((CODEOWNERS.as_posix(), "out of date: run scripts/adr/regen.py"))
     doc = root / OVERVIEW
     if not doc.is_file():
         out.append((OVERVIEW.as_posix(), "missing"))
@@ -91,7 +91,7 @@ def stale(root, records, allowed):
         text = doc.read_text()
         try:
             if overview(text, records, allowed) != text:
-                out.append((OVERVIEW.as_posix(), "the generated part is out of date: run scripts/adr/team.py"))
+                out.append((OVERVIEW.as_posix(), "the generated part is out of date: run scripts/adr/regen.py"))
         except ValueError as e:
             out.append((OVERVIEW.as_posix(), str(e)))
     return out

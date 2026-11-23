@@ -128,24 +128,24 @@ flowchart TD
 
 ### Areas, owners and decisions
 
-| Area | Paths | Owners | Decisions (accepted of all) |
+| Area | Paths | Owners | Decisions |
 | --- | --- | --- | --- |
-| protocol | `docs/protocol.md`, `spec/tla/` | @Crow-Cult/maintainers | [18 of 20](decisions.md#protocol-20) |
-| consensus | `crates/consensus/` | @Crow-Cult/maintainers | [26 of 26](decisions.md#consensus-26) |
-| safety | `crates/safety/` | @Crow-Cult/maintainers | [7 of 7](decisions.md#safety-7) |
-| pacemaker | `crates/pacemaker/` | @Crow-Cult/maintainers | [6 of 6](decisions.md#pacemaker-6) |
-| crypto | `crates/crypto/` | @Crow-Cult/maintainers | [8 of 8](decisions.md#crypto-8) |
-| types | `crates/types/`, `tools/vectors/` | @Crow-Cult/maintainers | [11 of 12](decisions.md#types-12) |
-| storage | `crates/storage/` | @Crow-Cult/maintainers | [6 of 6](decisions.md#storage-6) |
-| network | `crates/network/` | @Crow-Cult/maintainers | [4 of 4](decisions.md#network-4) |
-| mempool | `crates/mempool/` | @Crow-Cult/maintainers | [6 of 6](decisions.md#mempool-6) |
-| execution | `crates/execution/`, `crates/config/` | @Crow-Cult/maintainers | [12 of 12](decisions.md#execution-12) |
-| orderbook | `crates/orderbook/`, `docs/orderbook.md` | @Crow-Cult/maintainers | [15 of 15](decisions.md#orderbook-15) |
-| node | `crates/node/`, `scripts/devnet.py`, `scripts/bench.py` | @Crow-Cult/maintainers | [27 of 27](decisions.md#node-27) |
-| simulator | `crates/sim/`, `crates/testkit/` | @Crow-Cult/maintainers | [21 of 21](decisions.md#simulator-21) |
-| tooling | `scripts/`, `tools/`, `.github/`, `Cargo.toml`, `deny.toml` | @Crow-Cult/maintainers | [5 of 6](decisions.md#tooling-6) |
-| process | `docs/`, `CONTRIBUTING.md` | @Crow-Cult/maintainers | [7 of 8](decisions.md#process-8) |
-| web | `web/` | @Crow-Cult/maintainers | [0 of 3](decisions.md#web-3) |
+| protocol | `docs/protocol.md`, `spec/tla/` | @Crow-Cult/maintainers | [protocol](decisions.md#protocol) |
+| consensus | `crates/consensus/` | @Crow-Cult/maintainers | [consensus](decisions.md#consensus) |
+| safety | `crates/safety/` | @Crow-Cult/maintainers | [safety](decisions.md#safety) |
+| pacemaker | `crates/pacemaker/` | @Crow-Cult/maintainers | [pacemaker](decisions.md#pacemaker) |
+| crypto | `crates/crypto/` | @Crow-Cult/maintainers | [crypto](decisions.md#crypto) |
+| types | `crates/types/`, `tools/vectors/` | @Crow-Cult/maintainers | [types](decisions.md#types) |
+| storage | `crates/storage/` | @Crow-Cult/maintainers | [storage](decisions.md#storage) |
+| network | `crates/network/` | @Crow-Cult/maintainers | [network](decisions.md#network) |
+| mempool | `crates/mempool/` | @Crow-Cult/maintainers | [mempool](decisions.md#mempool) |
+| execution | `crates/execution/`, `crates/config/` | @Crow-Cult/maintainers | [execution](decisions.md#execution) |
+| orderbook | `crates/orderbook/`, `docs/orderbook.md` | @Crow-Cult/maintainers | [orderbook](decisions.md#orderbook) |
+| node | `crates/node/`, `scripts/devnet.py`, `scripts/bench.py` | @Crow-Cult/maintainers | [node](decisions.md#node) |
+| simulator | `crates/sim/`, `crates/testkit/` | @Crow-Cult/maintainers | [simulator](decisions.md#simulator) |
+| tooling | `scripts/`, `tools/`, `.github/`, `Cargo.toml`, `deny.toml` | @Crow-Cult/maintainers | [tooling](decisions.md#tooling) |
+| process | `docs/`, `CONTRIBUTING.md` | @Crow-Cult/maintainers | [process](decisions.md#process) |
+| web | `web/` | @Crow-Cult/maintainers | [web](decisions.md#web) |
 
 ### Two approvals and evidence
 

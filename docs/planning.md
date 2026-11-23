@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-23. M0 to M6 are complete (M6 closed at its exit gate on 2026-11-22). Next is M7, decision records and team workflow, and in parallel W1, a trading web app owned by the frontend side. This document
+Status: updated 2026-11-23. M0 to M6 are complete (M6 closed at its exit gate on 2026-11-22). M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built), and in parallel W1, a trading web app owned by the frontend side. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -34,7 +34,7 @@ decisions log.
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
 | W1 | Trading web app, frontend track (parallel to M6) | Not started | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
-| M7 | Architecture decision records and team workflow (after M6) | Not started | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
+| M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
@@ -1023,7 +1023,7 @@ new decisions through the full cycle.
       ones go on a review list; status `accepted` unless a later decision replaced it.
 - [x] A round-trip check that every word of every row is in its file.
 - [x] `docs/decisions.md` becomes a generated index, by area and by status.
-- [ ] Area owners review their area's records and fill in options considered and
+- [x] Area owners review their area's records and fill in options considered and
       consequences where the old row only implied them.
 
 Done when: every `D-xx` exists as an ADR, the index is generated, and every area is reviewed.
@@ -1038,6 +1038,8 @@ the area owners: D-02, D-19 and D-158 superseded; D-12 and D-17 refined rather t
 superseded (by D-137 and D-139, and by D-115); D-136 `intent` until it is built; D-07 the only
 `code` decision enforced by review alone, for E7.3's crate dependency check. Every
 `enforced_by` entry resolves (tests as `check_verification.py` resolves them).
+Done (2026-11-23): the maintainer, owner of every area, confirmed the review list as it
+stands (D-07's check came with E7.3).
 
 ### E7.3 Deterministic checks
 
@@ -1136,6 +1138,22 @@ applies and compares them; `scripts/check_adr.py` fails when a required check na
 a pull request job is not required, a sensitive path is gone, or a generated file is stale
 (19 faults in its self-test). Waiting for: `scripts/rulesets.py --apply` with the
 `@Crow-Cult/maintainers` team created, then the exit gate's newcomer pull request.
+Bootstrap (2026-11-23): `feat/m7` merged into `main` (433fc0a, M2 to M7; the committed TLC
+jar dropped, `spec/tla/run.sh` downloads it) before the rulesets, since the M2 to M7 change
+could not pass the form check; `Claude outputs/` is no longer tracked.
+Newcomer dry run (2026-11-23): an agent given only the repository and its documents took an
+issue (repeated command-line flags) to a branch, a decision record, tests and a pull request
+description (the branch `node/repeated-flags`, the first pull request under the new rules). Its findings, fixed under D-187 (accepted) and D-189: records in `main` tell the
+truth (`accepted` in the pull request that implements the decision; `proposed` only for
+decisions left open); generated files carry no counts in headings or anchors and
+`scripts/adr/regen.py` rewrites them all (a conflict is resolved by regenerating);
+`scripts/review_gate.py local` checks the form before a pull request exists; the template's
+verification is "ran" and "skipped, and why", with the list only in CONTRIBUTING; the command
+line, the HTTP endpoints and the configuration files count as public APIs; one citation form
+for tests; a slug rule; `rust-toolchain.toml` pins CI's toolchain (D-189, checked against
+`ci.yml`); `cargo-mutants` pinned in Setup; `check_adr.py` prints a count of the 17
+superseded-reference warnings (`--warnings` lists them) and now also checks
+`docs/verification.md`'s citations, so CI covers them (21 faults in its self-test).
 
 M7 exit gate: every decision is an ADR with valid front matter and links; `check_adr.py` is a
 required CI check and passes; every `D-xx` reference resolves; every accepted ADR names what

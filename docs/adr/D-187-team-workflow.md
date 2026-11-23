@@ -1,7 +1,7 @@
 ---
 id: D-187
 title: Pull requests to main are squash-merged behind required checks, area owners and a review gate
-status: proposed
+status: accepted
 date: 2026-11-23
 deciders: [maintainer]
 area: process
@@ -32,7 +32,10 @@ ruleset's approval count applies to every path alike.
 ## Options considered
 
 For owners: one team for every area; six teams by area group; one team per
-area (16). For the two approvals: a required check that reads the reviews;
+area (16). For acceptance: records implementing their decision are written
+`accepted` in the pull request that implements them; or merged `proposed`
+and accepted by a follow-up; or set `accepted` by the author once reviewers
+are ready. For the two approvals: a required check that reads the reviews;
 two approvals on every pull request; written rules only. For branch
 protection: rulesets kept as files and applied with the GitHub CLI, or
 settings changed by hand. For history: area-prefixed squash commits with
@@ -58,6 +61,18 @@ encodings, storage formats), an `## Evidence` section whose items exist: a
 TLC configuration, the vector check or a vector, or a test. *Two approvals*
 requires, for a sensitive change, approvals of the head commit from two
 people other than the author.
+
+**Records in main tell the truth** (refining D-179's lifecycle). A pull
+request that implements its decision writes `status: accepted` from its first
+commit; approvals count only for the last commit, so the approvals that merge
+it accept the record, and a closed pull request never reaches `main`. A
+decision left open on purpose merges as `proposed` and is accepted by a later
+pull request; a rejection worth remembering merges as `rejected`. Generated
+files (the index, the enforcement report, CODEOWNERS, the overview's map)
+carry no per-record counts in headings or anchors, and `scripts/adr/regen.py`
+rewrites them all, so a conflict in one is resolved by taking either side and
+regenerating. `scripts/review_gate.py local` runs the form check on a branch
+before its pull request exists.
 
 **Branch protection** is two rulesets on the default branch, kept in
 `.github/rulesets/` and applied by `scripts/rulesets.py --apply`, which also
@@ -88,10 +103,13 @@ names no job, a job that runs on every pull request is not required, a
 
 ## Confirmation
 
-`scripts/review_gate.py --self-test` (29 cases: titles, trailers, evidence,
-approvals by author, bots, stale commits, withdrawals and dismissals),
+`scripts/review_gate.py --self-test` (30 cases: titles, trailers, evidence,
+approvals by author, bots, stale commits, withdrawals and dismissals, and the
+local mode's reading of `git diff`),
 `scripts/rulesets.py --self-test` (the comparison with what GitHub returns)
 and `--check` against the repository, and `scripts/check_adr.py`
-(`--self-test` includes a stale CODEOWNERS, a renamed job, a job that is not
-required, a moved sensitive path and a template without its evidence
-section).
+(`--self-test` includes a stale CODEOWNERS and overview, a renamed job, a job
+that is not required, a check from any app, a moved sensitive path and a
+template without its evidence section). The M7 exit gate's newcomer dry run
+(2026-11-23) exercised the whole path and its findings shaped the rules on
+acceptance and generated files.

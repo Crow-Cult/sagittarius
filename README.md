@@ -56,11 +56,12 @@ who owns what, and how to land a change with its decision record.
 | `sagittarius-testkit` | Test-only: deterministic keys, weighted networks, fixtures, in-memory mocks, golden-vector tests |
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo test --workspace --locked                  # the toolchain is pinned in rust-toolchain.toml (D-189)
+cargo clippy --workspace --all-targets --locked -- -D warnings
 python3 scripts/check_core_deps.py               # core crates free of I/O dependencies
 python3 scripts/check_adr.py                     # decision records, references, crate graph, core determinism, team files (D-179, D-187)
-python3 scripts/review_gate.py --self-test       # the pull request gate: titles, trailers, evidence, two approvals (D-187)
+python3 scripts/review_gate.py local --title "..." --body-file pr.md   # the pull request form, before you open one (D-187)
+python3 scripts/adr/regen.py                     # every file generated from the decision records, then every check
 python3 scripts/rulesets.py --check              # branch protection on GitHub matches .github/rulesets/ (needs gh)
 python3 tools/vectors/gen.py --check             # independent golden vectors; pip install -r tools/vectors/requirements.txt
 cargo test -p sagittarius-orderbook --release --test throughput -- --ignored --nocapture   # order-book engine speed (D-122)
