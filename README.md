@@ -78,7 +78,8 @@ python3 scripts/devnet.py                          # four validator processes on
 python3 scripts/devnet.py --keep                   # the same, left running (endpoints are printed)
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
 (cd web && bun install && bun run --cwd sdk test)  # the web track (D-191): the TypeScript SDK against the golden vectors
-(cd web && bun run --cwd app dev)                  # the trading web app (W1), on localhost:3000; it reaches the node
+(cd web && bun run --cwd app dev)                  # Fathom, the trading web app (W1, W2): the landing at localhost:3000,
+                                                   # the markets at /markets; it reaches the node
                                                    # at SAGITTARIUS_NODE_API (default http://127.0.0.1:26700) through /api/node (D-180);
                                                    # SAGITTARIUS_GENESIS (genesis.hex) lets it sign orders and
                                                    # SAGITTARIUS_FAUCET_KEY_FILE (the devnet's client/consensus.key) funds keys (D-181)

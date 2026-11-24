@@ -896,6 +896,25 @@ the old up colour (axe); the tape not polled is refused earlier, by the build's 
 of `market-data.test.ts`. The missing redraw was found by the forced loss when the order
 ran (two runs in six), not by a planted fault.
 
+### Landing page and brand (W2)
+
+| Requirement | Evidence |
+| --- | --- |
+| The landing says what Fathom is and shows the devnet live (D-200) | `web/e2e/tests/landing.spec.ts`: title, sections and the devnet note; the finalized height rising, certified at or below it, both within 100 heights of the node's own status; the epoch and the last price; links into the app and to the code; the anchors. `web/app/components/landing/live-strip.test.tsx`: the figures, how far certification trails, no trades yet, the node down with no stale figures; `cursor.test.ts`: the newest trade first, cursors compared as numbers. `trade.spec.ts`: the ticker shows the trade the two browsers made. |
+| It works from the keyboard | `landing.spec.ts`: the skip link is the first stop, is shown when focused, and leads into the content; Tab and Enter reach the app. |
+| It says so when the node is down | `restart.spec.ts`: with the app's node killed, the landing in a second tab says the devnet is not answering and passes axe. |
+| It can move to its own site | `web/app/eslint.config.mjs`: files in `app/(landing)` and `components/landing` may import the SDK, the UI kit and their own folder only; three deliberate imports out of it (the app's queries, the wallet, a relative path) each fail lint. |
+| The brand theme meets WCAG 2.1 AA in both themes (D-201) | `a11y.spec.ts`: every screen, landing and markets included, light and dark, with and without a key, each checked to be in the theme scanned; `trade.spec.ts` with real data in both. Deep Ocean & Ice text pairs measure 7.7:1 or more, ice blue under deep ocean text 11.1:1, destructive red on its hover tint 4.8:1; the light theme's labels 6.6:1. |
+| A first visit opens dark | `landing.spec.ts`: no stored choice, the page is dark. |
+
+Faults put into the built app, each caught: the landing's call to action leading back to
+`/`, the default theme following the system, the live strip polling once, the app's Markets
+link going to the landing, and the light theme's labels at `#7D97A1` (axe). In the strip and
+its ordering: how far certification trails, figures shown while the node is down, the last
+price taken from the oldest trade, buy and sell swapped, oldest first, and cursors compared
+as text, each caught by the component tests. The whole suite (12 tests) passed twice after
+the last change (2026-11-24).
+
 ## Simulator contract
 
 ```text

@@ -1,18 +1,27 @@
 /**
  * W1.6: every screen passes axe's WCAG 2.0 and 2.1 A and AA rules, light
  * and dark, with and without a key; and a trader can create a key, fund it
- * and place an order with the keyboard alone.
+ * and place an order with the keyboard alone. W2 adds the landing at "/",
+ * the markets at "/markets", and the Fathom theme (dark by default, D-201).
  */
 import { type Page, expect, test } from "@playwright/test"
 
-import { sent, tabTo } from "./app.ts"
+import { expectTheme, sent, tabTo, useTheme } from "./app.ts"
 import { scan } from "./axe.ts"
 
 /** Each screen once its data is in. */
 const SCREENS: [string, string, (page: Page) => Promise<void>][] = [
   [
-    "markets",
+    "landing",
     "/",
+    (page) =>
+      expect(page.getByRole("region", { name: "The Sagittarius devnet, live" })).toContainText(
+        /Finalized height\s*[0-9]/
+      ),
+  ],
+  [
+    "markets",
+    "/markets",
     (page) => expect(page.getByRole("link", { name: "BTC/USDC" }).first()).toBeVisible(),
   ],
   [
@@ -35,12 +44,14 @@ const SCREENS: [string, string, (page: Page) => Promise<void>][] = [
 for (const scheme of ["light", "dark"] as const) {
   test.describe(`${scheme} mode`, () => {
     test.use({ colorScheme: scheme })
+    test.beforeEach(async ({ context }) => useTheme(context, scheme))
 
     test("every screen without a key", async ({ page }) => {
       const found: string[] = []
       for (const [name, path, ready] of SCREENS) {
         await page.goto(path)
         await ready(page)
+        await expectTheme(page, scheme)
         found.push(...(await scan(page)).map((v) => `${name}: ${v}`))
       }
       expect(found).toEqual([])
@@ -54,6 +65,7 @@ for (const scheme of ["light", "dark"] as const) {
       for (const [name, path, ready] of SCREENS) {
         await page.goto(path)
         await ready(page)
+        await expectTheme(page, scheme)
         found.push(...(await scan(page)).map((v) => `${name}: ${v}`))
       }
       // The order form's other states: sell chosen, and an entry refused.
@@ -84,7 +96,7 @@ test("keyboard only: create a key, fund it and place an order", async ({ page })
 
   await tabTo(page, "a", "Markets")
   await page.keyboard.press("Enter")
-  await expect(page).toHaveURL(/\/$/)
+  await expect(page).toHaveURL(/\/markets$/)
   await tabTo(page, "a", "BTC/USDC")
   await page.keyboard.press("Enter")
   await expect(page).toHaveURL(/\/markets\/0$/)

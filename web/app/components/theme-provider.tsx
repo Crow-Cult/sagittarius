@@ -10,7 +10,8 @@ function ThemeProvider({
   return (
     <NextThemesProvider
       attribute="class"
-      defaultTheme="system"
+      // Deep Ocean & Ice is the brand's home (D-201); light stays one key away.
+      defaultTheme="dark"
       enableSystem
       disableTransitionOnChange
       {...props}

@@ -9,7 +9,15 @@ import { expect, test } from "@playwright/test"
 
 import { formatAmount } from "@sagittarius/sdk"
 
-import { newFundedAccount, place, sent, shownBalance, watchErrors } from "./app.ts"
+import {
+  expectTheme,
+  newFundedAccount,
+  place,
+  sent,
+  shownBalance,
+  useTheme,
+  watchErrors,
+} from "./app.ts"
 import { scan } from "./axe.ts"
 import { agreed } from "./devnet.ts"
 
@@ -17,9 +25,13 @@ const BTC = { decimals: 8 }
 const USDC = { decimals: 6 }
 
 test("two browsers trade, and both see the fill on every node", async ({ browser }) => {
+  // The maker in light mode, the taker in dark (the default, D-201): the
+  // screens with real data are scanned in both.
   const makerContext = await browser.newContext()
+  await useTheme(makerContext, "light")
   // The taker in dark mode: the screens with real data are scanned in both.
-  const takerContext = await browser.newContext({ colorScheme: "dark" })
+  const takerContext = await browser.newContext()
+  await useTheme(takerContext, "dark")
   const maker = await makerContext.newPage()
   const taker = await takerContext.newPage()
   const makerErrors = watchErrors(maker)
@@ -63,13 +75,19 @@ test("two browsers trade, and both see the fill on every node", async ({ browser
   await place(taker, { side: "buy", price: "63,000", size: "0.0001" })
   await expect(taker.getByRole("table", { name: "Open orders" })).toContainText("63,000.00")
   const found: string[] = []
-  for (const [who, page] of [
-    ["maker, light", maker],
-    ["taker, dark", taker],
+  for (const [who, page, theme] of [
+    ["maker, light", maker, "light"],
+    ["taker, dark", taker, "dark"],
   ] as const) {
-    for (const path of ["/", "/markets/0", "/account"]) {
+    for (const path of ["/", "/markets", "/markets/0", "/account"]) {
       await page.goto(path)
-      await expect(page.getByRole("link", { name: "Account" })).toBeVisible()
+      await expectTheme(page, theme)
+      if (path === "/") {
+        // The landing's ticker shows the trade the two browsers made (W2).
+        await expect(page.getByRole("list", { name: "Latest trades" })).toContainText("64,000.00")
+      } else {
+        await expect(page.getByRole("link", { name: "Account" })).toBeVisible()
+      }
       if (path === "/markets/0") {
         await expect(page.getByRole("table", { name: "Recent trades" })).toContainText("64,000.00")
         await expect(page.getByRole("table", { name: "Order book" })).toContainText("63,000.00")

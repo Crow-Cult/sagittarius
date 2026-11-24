@@ -35,7 +35,7 @@ decisions log.
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
-| W2 | Landing page in the web app (before M8) | Planned: decisions taken 2026-11-24, brand inputs pending | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
+| W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
 | M8 | Verified state in the browser (D-136, D-197 to D-199) | Planned (2026-11-24), after M7 closes and W2 | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
@@ -145,8 +145,8 @@ In order, the work that unblocks the most:
     proxy and client, W1.4's market screens, W1.5's keys, faucet and order entry, and W1.6's
     end-to-end, accessibility and component tests, the end-to-end suite a required check
     (D-196). See [verification](verification.md#web-end-to-end-accessibility-and-components-w16).
-35. W2, the landing page, before M8: decisions taken (2026-11-24); waits for the brand
-    questionnaire's answers.
+35. ~~W2, the landing page, before M8.~~ Done (2026-11-24): Fathom's landing at `/`, the
+    markets at `/markets`, the Deep Ocean & Ice theme, dark by default (D-200, D-201).
 36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
     (2026-11-24), D-197 to D-199 `proposed`; they start once M7's steps are done and W2 is
     merged.
@@ -1255,20 +1255,30 @@ own route group (`web/app/app/(landing)/`, components in `web/app/components/lan
 its own layout, and reads only through the SDK and `/api/node`, so it can move to its own site
 by moving that folder; it keeps the app's theme, enhanced by the brand questionnaire.
 
-- [ ] The brand questionnaire's answers (name, voice, audience, colours, type) applied to the
+- [x] The brand questionnaire's answers (name, voice, audience, colours, type) applied to the
       theme tokens and the landing's copy.
-- [ ] Hero with the pitch and its calls to action (open the app, read the docs); a live strip
+- [x] Hero with the pitch and its calls to action (open the app, read the docs); a live strip
       from the devnet (height, certified height, epoch and validators, last BTC/USDC price);
       "how a trade becomes final" drawn as a flow (submit, mempool, propose, vote, commit,
       execute, certify); the evidence (TLA+ model, adversarial simulator, golden vectors,
       decision records, end-to-end tests in CI); the roadmap (M8, T1); a footer.
-- [ ] `/markets` for the overview; header and links updated; old links to `/` still reach the
+- [x] `/markets` for the overview; header and links updated; old links to `/` still reach the
       markets through the landing's calls to action.
-- [ ] The end-to-end suite covers the landing: axe in light and dark, the live strip with
+- [x] The end-to-end suite covers the landing: axe in light and dark, the live strip with
       data and with the node down, the keyboard path into the app.
 
 Done when: the landing passes the end-to-end and accessibility suite, works with the node
 down, and moving `(landing)` and `components/landing` out leaves the app building.
+
+Done (2026-11-24): [D-200](adr/D-200-the-landing-page-lives-at-root-in-its-own-route-group.md),
+the landing at `/` in the `(landing)` route group, the trading screens in `(app)` with the
+overview at `/markets`; an ESLint rule keeps the landing to the SDK, the UI kit and its own
+folder. [D-201](adr/D-201-fathom-on-sagittarius-deep-ocean-and-ice.md): the app is Fathom on
+the Sagittarius network; Deep Ocean & Ice is the dark theme and the default, with a derived
+light theme, AA in both; the copy claims only what the devnet provides today. Live from the
+node: finalized and certified heights, the epoch, the last price and the latest trades; when
+the node is down the page says so. New: `landing.spec.ts`, landing scans in `a11y.spec.ts`,
+`trade.spec.ts` and `restart.spec.ts`, and component tests for the live strip.
 
 ---
 

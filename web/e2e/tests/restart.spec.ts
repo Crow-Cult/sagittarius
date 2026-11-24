@@ -42,6 +42,14 @@ test("the app's node restarts while an order is in flight", async ({ page }) => 
     await expect(notAnswering.first()).toBeVisible()
     // The screen as it is while the node is down passes the same rules.
     down = await scan(page)
+    // So does the landing (W2), which says the devnet is not answering.
+    const landing = await page.context().newPage()
+    await landing.goto("/")
+    await expect(
+      landing.getByRole("status").filter({ hasText: "The devnet is not answering right now" })
+    ).toBeVisible()
+    down.push(...(await scan(landing)).map((v) => `landing: ${v}`))
+    await landing.close()
     await page.waitForTimeout(2_000)
   } finally {
     // Whatever failed, the later tests get their node back.

@@ -39,8 +39,22 @@ const localTick = new Intl.DateTimeFormat(undefined, {
 const asDate = (time: unknown) => new Date(Number(time) * 1000)
 
 const PALETTE = {
-  light: { text: "#4b5563", grid: "#e5e7eb", up: "#059669", down: "#dc2626" },
-  dark: { text: "#9ca3af", grid: "#1f2937", up: "#34d399", down: "#f87171" },
+  // The theme's labels and grid; prices as in price.tsx (emerald-700 and
+  // red-700 light, -400 dark); ice blue for the cursor (D-201).
+  light: {
+    text: "#3D5C68",
+    grid: "#D5E7ED",
+    up: "#007A55",
+    down: "#C10007",
+    cursor: "#0A6383",
+  },
+  dark: {
+    text: "#A3BEC8",
+    grid: "#163542",
+    up: "#00D492",
+    down: "#FF6467",
+    cursor: "#78D7F5",
+  },
 }
 
 /** Candles drawn from the fills the tape holds (W1.4); fills without a block
@@ -78,6 +92,10 @@ export function PriceChart({
       grid: {
         vertLines: { color: colors.grid },
         horzLines: { color: colors.grid },
+      },
+      crosshair: {
+        vertLine: { color: colors.cursor, labelBackgroundColor: colors.cursor },
+        horzLine: { color: colors.cursor, labelBackgroundColor: colors.cursor },
       },
       timeScale: {
         timeVisible: true,

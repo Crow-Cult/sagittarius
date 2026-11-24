@@ -5,74 +5,79 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-    --background: oklch(1 0 0);
-    --foreground: oklch(0.148 0.004 228.8);
-    --card: oklch(1 0 0);
-    --card-foreground: oklch(0.148 0.004 228.8);
-    --popover: oklch(1 0 0);
-    --popover-foreground: oklch(0.148 0.004 228.8);
-    --primary: oklch(0.511 0.096 186.391);
-    --primary-hover: oklch(0.46 0.09 186.391);
-    --primary-foreground: oklch(0.984 0.014 180.72);
-    --secondary: oklch(0.967 0.001 286.375);
-    --secondary-foreground: oklch(0.21 0.006 285.885);
-    --muted: oklch(0.963 0.002 197.1);
-    --muted-foreground: oklch(0.56 0.021 213.5);
-    --accent: oklch(0.963 0.002 197.1);
-    --accent-foreground: oklch(0.218 0.008 223.9);
+    /* Fathom light theme (W2, D-201): derived from Deep Ocean & Ice for
+       bright rooms; every text pair meets WCAG 2.1 AA (D-196). */
+    --background: #EAF7FA;
+    --foreground: #071820;
+    --card: #FFFFFF;
+    --card-foreground: #071820;
+    --popover: #FFFFFF;
+    --popover-foreground: #071820;
+    --primary: #0A6383;
+    --primary-hover: #084F69;
+    --primary-foreground: #FFFFFF;
+    --secondary: #DDEEF3;
+    --secondary-foreground: #071820;
+    --muted: #DDEEF3;
+    --muted-foreground: #3D5C68;
+    --accent: #DDEEF3;
+    --accent-foreground: #071820;
     --destructive: oklch(0.49 0.2 27.325);
-    --border: oklch(0.925 0.005 214.3);
-    --input: oklch(0.925 0.005 214.3);
-    --ring: oklch(0.723 0.014 214.4);
-    --chart-1: oklch(0.81 0.117 11.638);
-    --chart-2: oklch(0.645 0.246 16.439);
-    --chart-3: oklch(0.586 0.253 17.585);
-    --chart-4: oklch(0.514 0.222 16.935);
-    --chart-5: oklch(0.455 0.188 13.697);
+    --border: #C9DEE5;
+    --input: #C9DEE5;
+    --ring: #0A6383;
+    --chart-1: #0A6383;
+    --chart-2: #3D5C68;
+    --chart-3: #78D7F5;
+    --chart-4: #102A35;
+    --chart-5: #A3BEC8;
     --radius: 0.875rem;
-    --sidebar: oklch(0.987 0.002 197.1);
-    --sidebar-foreground: oklch(0.148 0.004 228.8);
-    --sidebar-primary: oklch(0.6 0.118 184.704);
-    --sidebar-primary-foreground: oklch(0.984 0.014 180.72);
-    --sidebar-accent: oklch(0.963 0.002 197.1);
-    --sidebar-accent-foreground: oklch(0.218 0.008 223.9);
-    --sidebar-border: oklch(0.925 0.005 214.3);
-    --sidebar-ring: oklch(0.723 0.014 214.4);
+    --sidebar: #FFFFFF;
+    --sidebar-foreground: #071820;
+    --sidebar-primary: #0A6383;
+    --sidebar-primary-foreground: #FFFFFF;
+    --sidebar-accent: #DDEEF3;
+    --sidebar-accent-foreground: #071820;
+    --sidebar-border: #C9DEE5;
+    --sidebar-ring: #0A6383;
 }
 
 .dark {
-    --background: oklch(0.148 0.004 228.8);
-    --foreground: oklch(0.987 0.002 197.1);
-    --card: oklch(0.218 0.008 223.9);
-    --card-foreground: oklch(0.987 0.002 197.1);
-    --popover: oklch(0.218 0.008 223.9);
-    --popover-foreground: oklch(0.987 0.002 197.1);
-    --primary: oklch(0.437 0.078 188.216);
-    --primary-hover: oklch(0.39 0.072 188.216);
-    --primary-foreground: oklch(0.984 0.014 180.72);
-    --secondary: oklch(0.274 0.006 286.033);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.275 0.011 216.9);
-    --muted-foreground: oklch(0.723 0.014 214.4);
-    --accent: oklch(0.275 0.011 216.9);
-    --accent-foreground: oklch(0.987 0.002 197.1);
-    --destructive: oklch(0.76 0.143 22.216);
-    --border: oklch(1 0 0 / 10%);
-    --input: oklch(1 0 0 / 15%);
-    --ring: oklch(0.56 0.021 213.5);
-    --chart-1: oklch(0.81 0.117 11.638);
-    --chart-2: oklch(0.645 0.246 16.439);
-    --chart-3: oklch(0.586 0.253 17.585);
-    --chart-4: oklch(0.514 0.222 16.935);
-    --chart-5: oklch(0.455 0.188 13.697);
-    --sidebar: oklch(0.218 0.008 223.9);
-    --sidebar-foreground: oklch(0.987 0.002 197.1);
-    --sidebar-primary: oklch(0.704 0.14 182.503);
-    --sidebar-primary-foreground: oklch(0.277 0.046 192.524);
-    --sidebar-accent: oklch(0.275 0.011 216.9);
-    --sidebar-accent-foreground: oklch(0.987 0.002 197.1);
-    --sidebar-border: oklch(1 0 0 / 10%);
-    --sidebar-ring: oklch(0.56 0.021 213.5);
+    /* Deep Ocean & Ice (the brand questionnaire, D-201): deep ocean
+       background, dark teal panels, ice white text and prices, blue-gray
+       labels, ice blue for cursors, selection and the primary action. */
+    --background: #071820;
+    --foreground: #EAF7FA;
+    --card: #102A35;
+    --card-foreground: #EAF7FA;
+    --popover: #102A35;
+    --popover-foreground: #EAF7FA;
+    --primary: #78D7F5;
+    --primary-hover: #A6E7FA;
+    --primary-foreground: #071820;
+    --secondary: #16343F;
+    --secondary-foreground: #EAF7FA;
+    --muted: #163542;
+    --muted-foreground: #A3BEC8;
+    --accent: #163542;
+    --accent-foreground: #EAF7FA;
+    --destructive: #FFAAA7;
+    --border: #1F4250;
+    --input: #1F4250;
+    --ring: #78D7F5;
+    --chart-1: #78D7F5;
+    --chart-2: #A3BEC8;
+    --chart-3: #EAF7FA;
+    --chart-4: #1F4250;
+    --chart-5: #0A6383;
+    --sidebar: #102A35;
+    --sidebar-foreground: #EAF7FA;
+    --sidebar-primary: #78D7F5;
+    --sidebar-primary-foreground: #071820;
+    --sidebar-accent: #163542;
+    --sidebar-accent-foreground: #EAF7FA;
+    --sidebar-border: #1F4250;
+    --sidebar-ring: #78D7F5;
 }
 
 @theme inline {
@@ -131,5 +136,9 @@
     }
   html {
     @apply font-sans;
+    }
+  /* Ice blue selection (D-201); the text keeps its own colour. */
+  ::selection {
+    background-color: color-mix(in oklab, var(--primary) 32%, transparent);
     }
 }

@@ -24,7 +24,7 @@ export function MarketView({ id }: { id: number }) {
       <div className="space-y-3">
         <NodeError error={error} />
         {!error ? <p>There is no market {id}.</p> : null}
-        <Link className="text-sm underline" href="/">
+        <Link className="text-sm underline" href="/markets">
           All markets
         </Link>
       </div>

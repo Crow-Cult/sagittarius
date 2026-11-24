@@ -1,4 +1,8 @@
+import type { Metadata } from "next"
+
 import { MarketsTable } from "@/components/market/markets-table"
+
+export const metadata: Metadata = { title: "Markets" }
 
 export default function Page() {
   return (
@@ -6,7 +10,8 @@ export default function Page() {
       <div>
         <h1 className="text-xl font-medium">Spot markets</h1>
         <p className="text-sm text-muted-foreground">
-          Live from a Sagittarius devnet node, refreshed every half second.
+          Live from a node of the Sagittarius devnet, refreshed every half
+          second.
         </p>
       </div>
       <MarketsTable />

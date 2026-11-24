@@ -1,5 +1,16 @@
 /** Steps in the app, as a trader takes them. */
-import { type Page, expect } from "@playwright/test"
+import { type BrowserContext, type Page, expect } from "@playwright/test"
+
+/** The app opens dark (D-201); a test picks its theme the way a visitor's
+ * choice is kept: next-themes' `theme` key in local storage. */
+export async function useTheme(context: BrowserContext, theme: "light" | "dark") {
+  await context.addInitScript((t) => window.localStorage.setItem("theme", t), theme)
+}
+
+/** The page is in `theme`: a scan of the other theme proves nothing. */
+export async function expectTheme(page: Page, theme: "light" | "dark") {
+  await expect(page.locator("html")).toHaveClass(new RegExp(`\\b${theme}\\b`))
+}
 
 /** Fail the test on any console error or uncaught exception in the page. */
 export function watchErrors(page: Page, allow: RegExp[] = []): string[] {
