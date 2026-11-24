@@ -244,3 +244,152 @@ fn bad_usage_exits_with_two() {
     );
     assert!(node(&["version"]).status.success());
 }
+
+/// D-188: `args` is refused as bad usage naming `--flag`.
+fn refused(args: &[&str], flag: &str) {
+    let out = node(args);
+    assert_eq!(out.status.code(), Some(2), "{args:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("--{flag} given twice")),
+        "{args:?}: {err}"
+    );
+    assert!(err.contains("usage:"), "{args:?}");
+}
+
+fn public_key(dir: &Path) -> String {
+    json(&node(&["keygen", "--out", s(dir)]))["consensus_public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// D-188: a single-value flag given twice is bad usage on every command,
+/// whichever value comes first, and nothing is written; flags the usage
+/// marks `...` still accumulate.
+#[test]
+fn a_repeated_single_value_flag_is_refused() {
+    let d = tmp("repeated");
+    let (key, other) = (public_key(&d.join("v0")), public_key(&d.join("v1")));
+    let genesis = d.join("genesis.hex");
+    let base = [
+        "genesis",
+        "--out",
+        s(&genesis),
+        "--validator",
+        &key,
+        "--validator",
+        &other,
+    ];
+    // Repeatable flags accumulate.
+    let funded = [
+        &base[..],
+        &[
+            "--app",
+            "exchange",
+            "--fund-key",
+            &key,
+            "--fund-key",
+            &other,
+        ],
+    ];
+    assert_eq!(json(&node(&funded.concat()))["validators"], 2);
+    std::fs::remove_file(&genesis).unwrap();
+    // The issue's case, in both orders, and each single-value flag of `genesis`.
+    for (flag, first, second) in [
+        ("epoch-length", "1000", "2000"),
+        ("epoch-length", "2000", "1000"),
+        ("delta-ms", "50", "60"),
+        ("base-ms", "200", "300"),
+        ("cap-ms", "4000", "5000"),
+        ("max-sync-blocks", "64", "32"),
+        ("app", "exchange", "key-value"),
+        ("fund-amount", "1", "2"),
+        ("faucet", &key, &other),
+        ("protocol-version", "2", "1"),
+        ("out", s(&genesis), s(&genesis)),
+    ] {
+        let named = format!("--{flag}");
+        let mut args = base.to_vec();
+        if flag != "app" {
+            args.extend(["--app", "exchange"]);
+        }
+        args.extend([named.as_str(), first, named.as_str(), second]);
+        refused(&args, flag);
+        assert!(!genesis.exists(), "--{flag}: no genesis is written");
+    }
+    json(&node(&base));
+    other_commands_refuse_repeats(&genesis, &d.join("v0/consensus.key"), &key);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// D-188, for the commands other than `genesis` (part of
+/// `a_repeated_single_value_flag_is_refused`): `genesis` is a key-value
+/// genesis file, `k` a consensus key file and `key` a public key.
+fn other_commands_refuse_repeats(genesis: &Path, k: &Path, key: &str) {
+    // {g} the genesis, {k} the key file, {p} the public key.
+    for (line, flag) in [
+        ("keygen --out a --out b", "out"),
+        (
+            "tx --genesis {g} --genesis {g} --key {k} --nonce 0 --put a=1",
+            "genesis",
+        ),
+        (
+            "tx --genesis {g} --key {k} --key {k} --nonce 0 --put a=1",
+            "key",
+        ),
+        (
+            "tx --genesis {g} --key {k} --nonce 0 --nonce 1 --put a=1",
+            "nonce",
+        ),
+        ("run --config a.toml --config b.toml", "config"),
+        (
+            "load --genesis {g} --api 127.0.0.1:1 --rate 1 --rate 2 --duration 1",
+            "rate",
+        ),
+        (
+            "load --genesis {g} --api 127.0.0.1:1 --rate 1 --duration 1 --seed 1 --seed 2",
+            "seed",
+        ),
+        (
+            "set-change propose --genesis {g} --api 127.0.0.1:1 --api 127.0.0.1:2 --validator {p} --out c.json",
+            "api",
+        ),
+        (
+            "set-change sign --genesis {g} --change c.json --key {k} --out a.sig --out b.sig",
+            "out",
+        ),
+        (
+            "set-change submit --genesis {g} --change c.json --change d.json --signature a.sig --api 127.0.0.1:1",
+            "change",
+        ),
+    ] {
+        let line = line
+            .replace("{g}", s(genesis))
+            .replace("{k}", s(k))
+            .replace("{p}", key);
+        refused(&line.split_whitespace().collect::<Vec<_>>(), flag);
+    }
+    // Repeated actions still make one transaction with every action.
+    let t = json(&node(&[
+        "tx",
+        "--genesis",
+        s(genesis),
+        "--key",
+        s(k),
+        "--nonce",
+        "0",
+        "--put",
+        "a=1",
+        "--put",
+        "b=2",
+        "--delete",
+        "a",
+    ]));
+    let bytes = sagittarius_node::api::unhex(t["tx"].as_str().unwrap()).unwrap();
+    let loaded = sagittarius_node::config::load_genesis(genesis).unwrap();
+    let tx = sagittarius_types::Transaction::decode_entry(&bytes, loaded.limits()).unwrap();
+    let limits = sagittarius_execution::BodyLimits::DEFAULT;
+    let body = sagittarius_execution::Body::decode(&tx.body, &limits).unwrap();
+    assert_eq!(body.ops.len(), 3);
+}

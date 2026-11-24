@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-23. M0 to M6 are complete (M6 closed at its exit gate on 2026-11-22). Next is M7, decision records and team workflow, and in parallel W1, a trading web app owned by the frontend side. This document
+Status: updated 2026-11-23. M0 to M6 are complete (M6 closed at its exit gate on 2026-11-22). M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built), and in parallel W1, a trading web app owned by the frontend side. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -33,8 +33,8 @@ decisions log.
 | M4 | Durable multi-process devnet | Done | Real crashes stay safe, lagging nodes catch up, measured baseline |
 | M5 | Spot order-book core on the execution interface | Done | Replay equivalence, conservation, deterministic matching |
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
-| W1 | Trading web app, frontend track (parallel to M6) | Not started | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
-| M7 | Architecture decision records and team workflow (after M6) | Not started | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
+| W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
+| M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
@@ -132,6 +132,16 @@ In order, the work that unblocks the most:
     [M6 exit gate](verification.md#m6-exit-gate).
 32. M7 after the M6 exit gate: ADRs and team workflow (E7.1 to E7.5 below). Its CI work
     absorbs item 1, CI as a required check.
+33. ~~Hardening before W1: the findings left open at the M6 gate.~~ Done (2026-11-23):
+    a node-level test of a root that differs from its certificate (and the stopped node's
+    status now says `halted`); the benchmark measures timed-out views on views made to time
+    out and fails a row without samples (D-190, `next_leader` in `/status`); a checkpoint
+    more than 1,024 epochs ahead of the asker is not offered (D-171's cap, explicit and
+    tested). See [verification](verification.md#hardening-2026-11-23).
+34. ~~W1, the trading web app.~~ Done (2026-11-24): W1.1 decided; W1.2's encodings, W1.3's
+    proxy and client, W1.4's market screens, W1.5's keys, faucet and order entry, and W1.6's
+    end-to-end, accessibility and component tests, the end-to-end suite a required check
+    (D-196). See [verification](verification.md#web-end-to-end-accessibility-and-components-w16).
 
 ---
 
@@ -929,47 +939,113 @@ D-134). Owner: frontend. Lives in this repository under `web/` (Next.js, TypeScr
 
 ### W1.1 Decisions
 
-- [ ] Workspace layout: `web/sdk` (the TypeScript SDK) and `web/app` (the Next.js app), with
+- [x] Workspace layout: `web/sdk` (the TypeScript SDK) and `web/app` (the Next.js app), with
       their own CI job beside the Rust one.
-- [ ] API access: the app's server proxies the node's API, which stays on localhost (D-88),
+- [x] API access: the app's server proxies the node's API, which stays on localhost (D-88),
       or the node gains a CORS setting.
-- [ ] Key custody on the devnet: an Ed25519 key generated in the browser, kept in IndexedDB,
+- [x] Key custody on the devnet: an Ed25519 key generated in the browser, kept in IndexedDB,
       exportable, never sent to a server.
-- [ ] Funding: a devnet faucet service that holds the genesis faucet key (D-116) and mints to
+- [x] Funding: a devnet faucet service that holds the genesis faucet key (D-116) and mints to
       new accounts, rate limited.
-- [ ] Updates: polling the D-134 cursors first, or a push stream from the node (W1.3).
+- [x] Updates: polling the D-134 cursors first, or a push stream from the node (W1.3).
+
+Done (2026-11-23): [D-191](adr/D-191-web-track-is-one-bun-workspace-in-this-repository.md),
+one bun workspace in this repository (the `next-app` template moved to `web/app`, Next.js 16
+with shadcn/ui; `web/sdk`; `web/bun.lock`; `.github/workflows/web.yml`, a required check);
+[D-180](adr/D-180-how-the-web-app-reaches-the-node-its-server-proxies-the.md), the app's server
+proxies an allowlist of the node's endpoints, which stay on localhost;
+[D-181](adr/D-181-key-custody-and-funding-on-the-devnet-keys-stay-in-the.md), keys made and
+kept in the browser, exportable encrypted, and a faucet route in the app's server, rate
+limited; [D-182](adr/D-182-polling-or-a-push-stream-for-the-web-app-poll-the-d-134.md),
+polling first. D-180 to D-182 stay `proposed` until the pull requests that build them
+(W1.3 to W1.5) accept them.
 
 ### W1.2 TypeScript SDK (`web/sdk`)
 
-- [ ] Canonical encodings: the transaction envelope (D-17), order bodies and actions
+- [x] Canonical encodings: the transaction envelope (D-17), order bodies and actions
       (D-113), receipts and action results (D-124); BLAKE3 domain digests with the context
       strings of `types::domain`; account IDs; Ed25519 signing.
-- [ ] The SDK reproduces every entry it covers in `crates/testkit/tests/vectors/v0.txt` and
+- [x] The SDK reproduces every entry it covers in `crates/testkit/tests/vectors/v0.txt` and
       `crates/orderbook/tests/vectors/orderbook.txt`, checked in CI, so it cannot drift from
       the node.
 
+Done (2026-11-23): [D-192](adr/D-192-the-typescript-sdk-is-noble-and-a-hand-written-codec.md),
+`@sagittarius/sdk`: a hand-written codec (exact decoding, bounded lengths, `bigint` amounts)
+over `@noble/hashes` and `@noble/curves`; transactions signed, identified and verified; order
+book actions, results, receipts, assets and markets. `web/sdk/test/vectors.test.ts` rebuilds
+the 28 client entries of `v0.txt`, `v2.txt` and `orderbook.txt` and lists the other 97 with
+why a client does not need them, so a new vector fails until decided; 19 mutants caught.
+
 ### W1.3 Node API for the browser (backend sub-task)
 
-- [ ] The access path chosen in W1.1, with request limits.
+- [x] The access path chosen in W1.1, with request limits.
 - [ ] If chosen: a server-sent events stream of book changes by height, fills by cursor and an
-      account's receipts, with a bounded buffer per client (refines D-134).
+      account's receipts, with a bounded buffer per client (refines D-134). Not chosen for
+      now (D-182): the screens poll first.
+
+Done (2026-11-23): [D-180](adr/D-180-how-the-web-app-reaches-the-node-its-server-proxies-the.md)
+accepted: `web/app/app/api/node/[...path]` over `web/app/lib/node-proxy.ts`, an allowlist of
+methods, anchored paths and checked query parameters; the upstream URL built only from checked
+parts and `SAGITTARIUS_NODE_API`; no request header forwarded; token buckets per client and in
+total, 256 KiB bodies, 4 MiB answers, 5 s for the node. [D-193](adr/D-193-the-sdk-reads-the-node-api-exactly.md):
+`NodeClient` in the SDK, typed and stamped reads over a JSON reader with exact integers,
+receipts decoded from their canonical bytes, and `contextOfGenesis`. A devnet smoke test
+(`web/app/scripts/devnet-smoke.ts`) signed, submitted, found resting and cancelled an ask
+through the proxy, in process and through `next start`. The app's TypeScript target is
+ES2022 (`bigint` literals) and it transpiles the SDK.
 
 ### W1.4 Market screens
 
-- [ ] Markets, depth ladder, trade tape, and a price chart drawn from fills; each view shows
+- [x] Markets, depth ladder, trade tape, and a price chart drawn from fills; each view shows
       the height it reflects and the highest certified height (D-131).
+
+Done (2026-11-23): [D-182](adr/D-182-polling-or-a-push-stream-for-the-web-app-poll-the-d-134.md)
+accepted and [D-194](adr/D-194-market-screens-stack-and-display.md): `/` (every market's last
+price, bid, ask, spread, lot and fees) and `/markets/[id]` (candles from fills with
+lightweight-charts, a depth ladder with cumulative bars, the trade tape), each stamped with
+its height and certified height; TanStack Query polling every 500 ms, not in a hidden tab;
+the tape follows the D-134 cursor; prices and sizes in whole units, exact (`marketUnits` in the
+SDK). `web/app/scripts/devnet-activity.ts` trades on a devnet for working on the screens.
 
 ### W1.5 Account and order entry
 
-- [ ] Create or import a key, fund it, see balances and open orders (paged), place GTC, IOC and
+- [x] Create or import a key, fund it, see balances and open orders (paged), place GTC, IOC and
       post-only orders, cancel; each action's result and reason code from its receipt.
-- [ ] Nonce tracking and resend, following the `/tx` answers (D-145, D-148).
+- [x] Nonce tracking and resend, following the `/tx` answers (D-145, D-148).
+
+Done (2026-11-23): [D-181](adr/D-181-key-custody-and-funding-on-the-devnet-keys-stay-in-the.md)
+accepted: a key made in the browser and kept in IndexedDB, exported and imported as a file
+sealed with PBKDF2-SHA256 (600,000 iterations) and AES-256-GCM, the public key bound as
+additional data (`web/sdk/src/keyfile.ts`); `POST /api/faucet` mints 1 BTC, 100,000 USDC and
+1,000 of every other asset from `SAGITTARIUS_FAUCET_KEY_FILE`, once per account a day, 5 per
+address an hour, 30 a minute in all, and CI checks after the build that no faucet code reaches
+the browser (`web/app/scripts/check-bundle.ts`).
+[D-195](adr/D-195-chain-context-route-and-pipelined-sequencer.md): `/api/chain` serves the
+signing context from `SAGITTARIUS_GENESIS`; a pure `Sequencer` in the SDK pipelines
+transactions with consecutive nonces and resends only those whose receipt says they did not
+run, after a resync, at most three times; a transaction the node forgets is shown `lost`, never
+resent. `/account` (key, funds, balances) and an order form and the account's orders on
+`/markets/[id]`, with exact price and size parsing and each refusal's reason in words.
 
 ### W1.6 Verification
 
-- [ ] SDK vector tests, component tests, and end-to-end tests against `scripts/devnet.py`: two
+- [x] SDK vector tests, component tests, and end-to-end tests against `scripts/devnet.py`: two
       browsers trade and both see the fill; a validator restarts mid-session.
-- [ ] Accessibility check of every screen.
+- [x] Accessibility check of every screen.
+
+Done (2026-11-24): [D-196](adr/D-196-web-end-to-end-accessibility-and-component-tests.md).
+`web/e2e` (`@playwright/test`) starts four validators with `scripts/devnet.py --serve` and the
+built app, and checks: two browsers trade, both see the fill, and the fill, its fees and both
+balances agree to the unit on every node and on the account pages, and an order is cancelled
+from the browser; the app's node is killed with an order in flight and restarted, then a loss
+is made certain with two validators paused, and the lost order's nonce is filled (D-195,
+amended); the W1.3 smoke test on the same devnet. `@axe-core/playwright` holds every screen to
+WCAG 2.0 and 2.1 A and AA, light and dark, with and without data and while the node is down,
+and a keyboard-only test places an order. Component tests (Testing Library, happy-dom) for the
+order form, the account's orders and the account panel. CI runs the suite as a required check.
+What it found: a lost transaction wedged the account (fixed by filling its nonce), entries a
+resync settled were not redrawn, four colour pairs failed contrast (theme changed), and the
+order form's refusals were ungrammatical.
 
 Done when: on the devnet, a user creates a key, gets funds, places and cancels orders, and
 sees fills and balances agree with every node, and the SDK matches every golden vector it
@@ -1023,7 +1099,7 @@ new decisions through the full cycle.
       ones go on a review list; status `accepted` unless a later decision replaced it.
 - [x] A round-trip check that every word of every row is in its file.
 - [x] `docs/decisions.md` becomes a generated index, by area and by status.
-- [ ] Area owners review their area's records and fill in options considered and
+- [x] Area owners review their area's records and fill in options considered and
       consequences where the old row only implied them.
 
 Done when: every `D-xx` exists as an ADR, the index is generated, and every area is reviewed.
@@ -1038,6 +1114,8 @@ the area owners: D-02, D-19 and D-158 superseded; D-12 and D-17 refined rather t
 superseded (by D-137 and D-139, and by D-115); D-136 `intent` until it is built; D-07 the only
 `code` decision enforced by review alone, for E7.3's crate dependency check. Every
 `enforced_by` entry resolves (tests as `check_verification.py` resolves them).
+Done (2026-11-23): the maintainer, owner of every area, confirmed the review list as it
+stands (D-07's check came with E7.3).
 
 ### E7.3 Deterministic checks
 
@@ -1136,6 +1214,22 @@ applies and compares them; `scripts/check_adr.py` fails when a required check na
 a pull request job is not required, a sensitive path is gone, or a generated file is stale
 (19 faults in its self-test). Waiting for: `scripts/rulesets.py --apply` with the
 `@Crow-Cult/maintainers` team created, then the exit gate's newcomer pull request.
+Bootstrap (2026-11-23): `feat/m7` merged into `main` (433fc0a, M2 to M7; the committed TLC
+jar dropped, `spec/tla/run.sh` downloads it) before the rulesets, since the M2 to M7 change
+could not pass the form check; `Claude outputs/` is no longer tracked.
+Newcomer dry run (2026-11-23): an agent given only the repository and its documents took an
+issue (repeated command-line flags) to a branch, a decision record, tests and a pull request
+description (the branch `node/repeated-flags`, the first pull request under the new rules). Its findings, fixed under D-187 (accepted) and D-189: records in `main` tell the
+truth (`accepted` in the pull request that implements the decision; `proposed` only for
+decisions left open); generated files carry no counts in headings or anchors and
+`scripts/adr/regen.py` rewrites them all (a conflict is resolved by regenerating);
+`scripts/review_gate.py local` checks the form before a pull request exists; the template's
+verification is "ran" and "skipped, and why", with the list only in CONTRIBUTING; the command
+line, the HTTP endpoints and the configuration files count as public APIs; one citation form
+for tests; a slug rule; `rust-toolchain.toml` pins CI's toolchain (D-189, checked against
+`ci.yml`); `cargo-mutants` pinned in Setup; `check_adr.py` prints a count of the 17
+superseded-reference warnings (`--warnings` lists them) and now also checks
+`docs/verification.md`'s citations, so CI covers them (21 faults in its self-test).
 
 M7 exit gate: every decision is an ADR with valid front matter and links; `check_adr.py` is a
 required CI check and passes; every `D-xx` reference resolves; every accepted ADR names what

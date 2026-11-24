@@ -10,13 +10,15 @@ description the commit body. See CONTRIBUTING.md.
 
 ## Verification
 
-<!-- Tick what you ran on the last commit (CONTRIBUTING.md, "Routine verification"). -->
+<!--
+What you ran on the last commit, by the groups of CONTRIBUTING.md
+("Routine verification"), and what you skipped and why. Also the local
+form check: python3 scripts/review_gate.py local --title "..." --body-file pr.md
+-->
 
-- [ ] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`
-- [ ] `python3 scripts/check_adr.py`, `python3 scripts/check_verification.py`, `python3 scripts/check_core_deps.py`
-- [ ] Vectors, if encodings changed: `python3 tools/vectors/gen.py --check`
-- [ ] Simulator or devnet, if consensus, sync or the node changed: `cargo run -p sagittarius-sim --release -- all`, `python3 scripts/devnet.py`
-- [ ] TLC, if `spec/tla/` or a safety rule changed: `spec/tla/run.sh <configuration>`
+Ran:
+
+Skipped, and why:
 
 ## Evidence
 

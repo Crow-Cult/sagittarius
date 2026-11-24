@@ -15,7 +15,10 @@ measurement:
 - sustained >= 2,000 tx/s per host core, up to 8,000 tx/s (D-109);
 - after an overload step, a step at half the sustained rate passes (D-110);
 - proposal-to-finality p99 <= 1 s;
-- with one validator down, timed-out views p99 <= 2 s;
+- with one validator down, timed-out views p99 <= 2 s; measured on views
+  that are made to time out (D-190): the validator is frozen while the others
+  name it the next view's on-track proposer, three times. No sample is "not
+  measured", which fails;
 - catch-up of 1,000 blocks within 10 s.
 
 Latencies are exact samples from the nodes (`GET /samples`, D-97);
@@ -57,6 +60,9 @@ TARGETS = {
     "catchup_s": 10,
 }
 RATES = [500, 1000, 2000, 4000, 8000, 16000]
+# D-190: views forced to time out, and the attempts allowed for them.
+PROBES = 3
+PROBE_ATTEMPTS = 20
 
 WORKLOAD = {
     "exchange": "one order per transaction on the devnet BTC/USDC market (D-125): half "
@@ -194,8 +200,52 @@ def throughput(binary, genesis, nodes, rates, seconds, judge, seed_base=1000):
     return steps
 
 
-def outage(binary, genesis, nodes, victim, max_seconds, gap):
+def probe(nodes, victim, wanted, attempts):
+    """D-190: leader reputation steers views away from a validator that is
+    down (D-102), so a kill alone may time out no view at all. This freezes
+    `victim` (SIGSTOP) while the others name it the next view's on-track
+    proposer, so that view must time out, resumes it once the others have
+    moved two views on, and repeats until `wanted` freezes timed out a view
+    or `attempts` run out. Returns the others' timed-out view samples and
+    the number of freezes that produced one."""
+    others = [n for n in nodes if n is not victim]
+    me = victim.identity["validator_id"].lower()
+    drain(others)
+    forced = 0
+    for attempt in range(1, attempts + 1):
+        named = None
+        deadline = time.monotonic() + 30
+        while named is None and time.monotonic() < deadline:
+            s = others[0].status()
+            if s and (s.get("next_leader") or "").lower() == me:
+                named = s["view"]
+        if named is None:
+            log(f"  probe {attempt}: v{victim.index} was not named in 30 s")
+            continue
+        before = len(collect(others)["timeout_views"])
+        victim.process.send_signal(signal.SIGSTOP)
+        try:
+            devnet.wait("the others to move two views on",
+                        lambda: all((n.status() or {}).get("view", 0) > named + 2 for n in others),
+                        timeout=60)
+        finally:
+            victim.process.send_signal(signal.SIGCONT)
+        after = len(collect(others)["timeout_views"])
+        forced += after > before
+        log(f"  probe {attempt}: froze v{victim.index} before view {named + 1}; "
+            f"{after - before} timed-out view samples")
+        if forced >= wanted:
+            break
+        tip = max(n.committed() for n in others)
+        devnet.wait(f"v{victim.index} to catch up", lambda: victim.committed() >= tip, timeout=120)
+    return collect(others)["timeout_views"], forced
+
+
+def outage(binary, genesis, nodes, victim, max_seconds, gap, probes=PROBES,
+           attempts=PROBE_ATTEMPTS):
     survivors = [n for n in nodes if n is not victim]
+    forced_views, forced = probe(nodes, victim, probes, attempts)
+    log(f"  {forced} forced timeouts, {len(forced_views)} timed-out view samples")
     healthy_from = survivors[0].committed()
     healthy_t = time.monotonic()
     time.sleep(10)
@@ -211,10 +261,11 @@ def outage(binary, genesis, nodes, victim, max_seconds, gap):
         if min(n.committed() for n in survivors) - tip >= gap:
             break
         time.sleep(1)
-    views = collect(survivors)["timeout_views"]
+    outage_views = collect(survivors)["timeout_views"]
+    views = outage_views + forced_views
     down_s = time.monotonic() - started
     degraded_rate = (min(n.committed() for n in survivors) - tip) / down_s
-    log(f"  {len(views)} timed-out views, p99 {fmt(stats(views)[99])} ms; "
+    log(f"  {len(outage_views)} timed-out views while down, p99 {fmt(stats(outage_views)[99])} ms; "
         f"{degraded_rate:.1f} blocks/s down from {healthy_rate:.1f}")
     victim.start()
     target = max(n.committed() for n in survivors)
@@ -234,6 +285,7 @@ def outage(binary, genesis, nodes, victim, max_seconds, gap):
     return {
         "timeout_views": stats(views),
         "timeout_views_n": len(views),
+        "timeouts_forced": forced,
         "down_s": down_s,
         "healthy_rate": healthy_rate,
         "degraded_rate": degraded_rate,
@@ -315,10 +367,12 @@ def report(cond, steps, out, seconds, recovery=None):
         ("Proposal-to-finality p99, worst step within capacity", "≤ 1,000 ms",
          f"{fmt(worst_finality)} ms",
          worst_finality is not None and worst_finality <= TARGETS["finality_p99_ms"]),
-        ("Timed-out views p99, one validator down", "≤ 2,000 ms",
-         f"{fmt(out['timeout_views'][99])} ms",
-         out["timeout_views"][99] is None  # no view timed out at all
-         or out["timeout_views"][99] <= TARGETS["timeout_view_p99_ms"]),
+        ("Timed-out views p99, one validator down (D-190: forced, n > 0)", "≤ 2,000 ms",
+         "not measured (no view timed out)" if out["timeout_views"][99] is None else
+         f"{fmt(out['timeout_views'][99])} ms (n = {out['timeout_views_n']})",
+         # D-190: no sample is no evidence, and fails.
+         out["timeout_views"][99] is not None
+         and out["timeout_views"][99] <= TARGETS["timeout_view_p99_ms"]),
         ("Catch-up of a restarted validator (target: 1,000 blocks)", "≤ 10 s",
          f"{out['catchup_s']:.2f} s for a {out['catchup_blocks']:,}-block gap",
          out["catchup_s"] <= TARGETS["catchup_s"]),
@@ -388,7 +442,9 @@ def report(cond, steps, out, seconds, recovery=None):
         "",
         f"Without load, all four finalized {out['healthy_rate']:.1f} blocks/s. With one "
         f"validator killed ({out['down_s']:.0f} s), the other three finalized "
-        f"{out['degraded_rate']:.2f} blocks/s, and {out['timeout_views_n']} views timed out "
+        f"{out['degraded_rate']:.2f} blocks/s. Counting the {out['timeouts_forced']} views made "
+        f"to time out beforehand (D-190: the validator frozen while it was the next view's "
+        f"proposer), {out['timeout_views_n']} timed-out views were measured "
         f"on them, lasting {fmt(tv[50])} / {fmt(tv[95])} / {fmt(tv[99])} ms (p50 / p95 / "
         f"p99). Restarted, the validator resumed from its executor checkpoint at height "
         f"{out['checkpoint']:,}, replayed {out['replayed']:,} finalized blocks above it, and "
@@ -439,7 +495,8 @@ def main():
             recovery = throughput(binary, genesis, nodes, [best // 2], seconds,
                                   judge=False, seed_base=2000)[0]
         out = outage(binary, genesis, nodes, nodes[3], 8 if smoke else 90,
-                     50 if smoke else TARGETS["catchup_blocks"])
+                     50 if smoke else TARGETS["catchup_blocks"],
+                     probes=1 if smoke else PROBES, attempts=5 if smoke else PROBE_ATTEMPTS)
         if smoke:
             log("smoke run complete")
         else:

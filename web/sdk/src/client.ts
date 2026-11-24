@@ -1,0 +1,449 @@
+/**
+ * A typed client for a node's HTTP API (crates/node/src/api.rs), through the
+ * web app's proxy (D-180) or, for tools, a node directly. Numbers are read
+ * exactly (`json.ts`); amounts, prices, sizes, nonces and heights are
+ * `bigint`, IDs and counts that fit a u32 are `number`. A transaction's
+ * receipt is decoded from its canonical bytes (`decodeReceipt`), not from its
+ * JSON rendering.
+ */
+import { fromHex, toHex } from "./hex.ts"
+import { type Json, parseJson } from "./json.ts"
+import {
+  type Asset,
+  type Market,
+  type OrderId,
+  type Receipt,
+  type Side,
+  decodeReceipt,
+} from "./orderbook.ts"
+import { type Transaction, encodeTransaction } from "./transaction.ts"
+
+/** An answer the client cannot use: an HTTP error, or a body of the wrong shape. */
+export class NodeApiError extends Error {
+  override name = "NodeApiError"
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly body?: Json
+  ) {
+    super(message)
+  }
+}
+
+/** Every order-book read is stamped with what it reflects (D-131). */
+export interface Stamp {
+  /** The executed height the answer reflects. */
+  readonly height: bigint
+  readonly stateRoot: string | null
+  /** The highest certified height. */
+  readonly certified: bigint
+}
+
+export interface NodeStatus {
+  readonly started: boolean
+  readonly view: bigint
+  readonly committed: bigint
+  readonly applied: bigint
+  readonly certified: bigint
+  readonly epoch: bigint
+  readonly halted: boolean
+  readonly follower: boolean
+  readonly peersConnected: number
+  readonly nextLeader: string | null
+}
+
+export interface MarketsView extends Stamp {
+  readonly assets: readonly Asset[]
+  readonly markets: readonly Market[]
+}
+
+/** A price level: price in ticks, size in lots. */
+export interface Level {
+  readonly price: bigint
+  readonly lots: bigint
+}
+
+export interface BookView extends Stamp {
+  readonly market: number
+  /** Best first. */
+  readonly bids: readonly Level[]
+  readonly asks: readonly Level[]
+}
+
+export interface Trade {
+  readonly cursor: string
+  readonly market: number
+  readonly taker: string
+  readonly takerSide: Side
+  readonly maker: string
+  readonly makerOrder: OrderId
+  readonly price: bigint
+  readonly size: bigint
+  readonly takerFee: bigint
+  readonly makerFee: bigint
+  /** The block's time in milliseconds; `null` before protocol version 2. */
+  readonly time: bigint | null
+}
+
+export interface TradesPage extends Stamp {
+  readonly trades: readonly Trade[]
+  /** The cursor to ask after next; `null` when there is nothing yet. */
+  readonly next: string | null
+  /** Fills older than the log keeps were skipped (D-134). */
+  readonly truncated: boolean
+}
+
+export interface Balance {
+  readonly asset: number
+  readonly available: bigint
+  readonly locked: bigint
+}
+
+export interface AccountView extends Stamp {
+  readonly account: string
+  readonly nonce: bigint
+  readonly openOrders: number
+  readonly balances: readonly Balance[]
+}
+
+export interface RestingOrder {
+  readonly order: OrderId
+  readonly market: number
+  readonly side: Side
+  readonly owner: string
+  readonly price: bigint
+  /** Lots still resting. */
+  readonly remaining: bigint
+}
+
+export interface OrdersPage extends Stamp {
+  readonly orders: readonly RestingOrder[]
+  readonly next: OrderId | null
+}
+
+export type TxStatus =
+  | { readonly status: "unknown" }
+  | { readonly status: "pending" | "in_flight" }
+  | {
+      readonly status: "committed"
+      readonly height: bigint
+      readonly time: bigint | null
+      readonly receipt: Receipt
+    }
+
+export interface Submitted {
+  readonly id: string
+  /** `known`: the node already had it. */
+  readonly status: "admitted" | "known"
+}
+
+// ----- field readers ---------------------------------------------------------
+
+type Obj = { readonly [key: string]: Json }
+
+function shape(message: string, body: Json): never {
+  throw new NodeApiError(`unexpected answer: ${message}`, 200, body)
+}
+
+function obj(v: Json, what: string): Obj {
+  return typeof v === "object" && v !== null && !Array.isArray(v)
+    ? v
+    : shape(`${what} is not an object`, v)
+}
+
+function arr(v: Json | undefined, what: string): readonly Json[] {
+  return Array.isArray(v) ? v : shape(`${what} is not a list`, v ?? null)
+}
+
+function int(o: Obj, key: string): bigint {
+  const v = o[key]
+  return typeof v === "bigint" && v >= 0n ? v : shape(`${key} is not an unsigned integer`, o)
+}
+
+function intOrNull(o: Obj, key: string): bigint | null {
+  return o[key] === null ? null : int(o, key)
+}
+
+function small(o: Obj, key: string): number {
+  const v = int(o, key)
+  return v <= 0xffffffffn ? Number(v) : shape(`${key} is not a u32`, o)
+}
+
+function str(o: Obj, key: string): string {
+  const v = o[key]
+  return typeof v === "string" ? v : shape(`${key} is not a string`, o)
+}
+
+function strOrNull(o: Obj, key: string): string | null {
+  return o[key] === null ? null : str(o, key)
+}
+
+function bool(o: Obj, key: string): boolean {
+  const v = o[key]
+  return typeof v === "boolean" ? v : shape(`${key} is not a boolean`, o)
+}
+
+function side(o: Obj, key: string): Side {
+  const v = o[key]
+  return v === "bid" || v === "ask" ? v : shape(`${key} is not a side`, o)
+}
+
+function stamp(o: Obj): Stamp {
+  return {
+    height: int(o, "height"),
+    stateRoot: strOrNull(o, "state_root"),
+    certified: int(o, "certified"),
+  }
+}
+
+/** `h.t.a`, the order ID's form in paths and pages. */
+export function orderIdText(id: OrderId): string {
+  return `${id.height}.${id.txIndex}.${id.actionIndex}`
+}
+
+export function parseOrderIdText(text: string): OrderId {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(text)
+  if (!m) throw new NodeApiError(`not an order ID: ${text}`, 200)
+  return { height: BigInt(m[1] as string), txIndex: Number(m[2]), actionIndex: Number(m[3]) }
+}
+
+function restingOrder(v: Json): RestingOrder {
+  const o = obj(v, "order")
+  return {
+    order: parseOrderIdText(str(o, "order")),
+    market: small(o, "market"),
+    side: side(o, "side"),
+    owner: str(o, "owner"),
+    price: int(o, "price"),
+    remaining: int(o, "remaining"),
+  }
+}
+
+function trade(v: Json): Trade {
+  const o = obj(v, "trade")
+  return {
+    cursor: str(o, "cursor"),
+    market: small(o, "market"),
+    taker: str(o, "taker"),
+    takerSide: side(o, "taker_side"),
+    maker: str(o, "maker"),
+    makerOrder: parseOrderIdText(str(o, "maker_order")),
+    price: int(o, "price"),
+    size: int(o, "size"),
+    takerFee: int(o, "taker_fee"),
+    makerFee: int(o, "maker_fee"),
+    time: intOrNull(o, "time"),
+  }
+}
+
+function level(v: Json): Level {
+  const pair = arr(v, "level")
+  const [price, lots] = pair
+  return typeof price === "bigint" && typeof lots === "bigint" && pair.length === 2
+    ? { price, lots }
+    : shape("a level is not [price, lots]", v)
+}
+
+// ----- the client --------------------------------------------------------------
+
+export interface NodeClientOptions {
+  /** Where the API answers: the proxy (`/api/node`) or a node's address. */
+  readonly baseUrl: string
+  readonly fetch?: typeof fetch
+}
+
+export class NodeClient {
+  private readonly base: string
+  private readonly fetcher: typeof fetch
+
+  constructor(options: NodeClientOptions) {
+    this.base = options.baseUrl.replace(/\/+$/, "")
+    this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis)
+  }
+
+  private async call(path: string, init?: RequestInit, absent?: number): Promise<Obj | undefined> {
+    const response = await this.fetcher(`${this.base}${path}`, {
+      ...init,
+      headers: { accept: "application/json", ...(init?.headers ?? {}) },
+    })
+    const text = await response.text()
+    let body: Json
+    try {
+      body = parseJson(text)
+    } catch {
+      throw new NodeApiError(`${response.status} with a body that is not JSON`, response.status)
+    }
+    if (response.status === absent) return undefined
+    if (!response.ok) {
+      const error =
+        typeof body === "object" &&
+        body !== null &&
+        !Array.isArray(body) &&
+        typeof body.error === "string"
+          ? body.error
+          : `HTTP ${response.status}`
+      throw new NodeApiError(error, response.status, body)
+    }
+    return obj(body, "the answer")
+  }
+
+  private async get(path: string): Promise<Obj> {
+    return (await this.call(path)) as Obj
+  }
+
+  async status(): Promise<NodeStatus> {
+    const o = await this.get("/status")
+    return {
+      started: bool(o, "started"),
+      view: int(o, "view"),
+      committed: int(o, "committed"),
+      applied: int(o, "applied"),
+      certified: int(o, "certified"),
+      epoch: int(o, "epoch"),
+      halted: bool(o, "halted"),
+      follower: bool(o, "follower"),
+      peersConnected: small(o, "peers_connected"),
+      nextLeader: strOrNull(o, "next_leader"),
+    }
+  }
+
+  async markets(): Promise<MarketsView> {
+    const o = await this.get("/markets")
+    return {
+      ...stamp(o),
+      assets: arr(o.assets, "assets").map((v) => {
+        const a = obj(v, "asset")
+        return { id: small(a, "id"), symbol: str(a, "symbol"), decimals: small(a, "decimals") }
+      }),
+      markets: arr(o.markets, "markets").map((v) => {
+        const m = obj(v, "market")
+        return {
+          id: small(m, "id"),
+          base: small(m, "base"),
+          quote: small(m, "quote"),
+          lotSize: int(m, "lot_size"),
+          tickValue: int(m, "tick_value"),
+          minLots: int(m, "min_lots"),
+          makerFeeBps: small(m, "maker_fee_bps"),
+          takerFeeBps: small(m, "taker_fee_bps"),
+        }
+      }),
+    }
+  }
+
+  async book(market: number, depth?: number): Promise<BookView> {
+    const query = depth === undefined ? "" : `?depth=${depth}`
+    const o = await this.get(`/book/${market}${query}`)
+    return {
+      ...stamp(o),
+      market: small(o, "market"),
+      bids: arr(o.bids, "bids").map(level),
+      asks: arr(o.asks, "asks").map(level),
+    }
+  }
+
+  /** Fills after `after` (a cursor), or the newest when it is absent (D-134). */
+  async trades(market: number, page: { after?: string; limit?: number } = {}): Promise<TradesPage> {
+    const o = await this.get(`/trades/${market}${query(page)}`)
+    return {
+      ...stamp(o),
+      trades: arr(o.trades, "trades").map(trade),
+      next: strOrNull(o, "next"),
+      truncated: bool(o, "truncated"),
+    }
+  }
+
+  async account(account: Uint8Array | string): Promise<AccountView> {
+    const o = await this.get(`/account/${hexOf(account)}`)
+    return {
+      ...stamp(o),
+      account: str(o, "account"),
+      nonce: int(o, "nonce"),
+      openOrders: small(o, "open_orders"),
+      balances: arr(o.balances, "balances").map((v) => {
+        const b = obj(v, "balance")
+        return {
+          asset: small(b, "asset"),
+          available: int(b, "available"),
+          locked: int(b, "locked"),
+        }
+      }),
+    }
+  }
+
+  /** Resting orders, oldest first, after `after`. */
+  async accountOrders(
+    account: Uint8Array | string,
+    page: { after?: OrderId; limit?: number } = {}
+  ): Promise<OrdersPage> {
+    const after = page.after === undefined ? undefined : orderIdText(page.after)
+    const o = await this.get(
+      `/account/${hexOf(account)}/orders${query({ after, limit: page.limit })}`
+    )
+    const next = strOrNull(o, "next")
+    return {
+      ...stamp(o),
+      orders: arr(o.orders, "orders").map(restingOrder),
+      next: next === null ? null : parseOrderIdText(next),
+    }
+  }
+
+  /** The account's newest fills (D-133). */
+  async accountTrades(
+    account: Uint8Array | string,
+    page: { limit?: number } = {}
+  ): Promise<TradesPage> {
+    const o = await this.get(`/account/${hexOf(account)}/trades${query(page)}`)
+    return {
+      ...stamp(o),
+      trades: arr(o.trades, "trades").map(trade),
+      next: strOrNull(o, "next"),
+      truncated: bool(o, "truncated"),
+    }
+  }
+
+  /** The order if it rests, else `undefined`. */
+  async order(id: OrderId): Promise<RestingOrder | undefined> {
+    const o = await this.call(`/order/${id.height}/${id.txIndex}/${id.actionIndex}`, undefined, 404)
+    return o === undefined ? undefined : restingOrder(o)
+  }
+
+  async transaction(id: Uint8Array | string): Promise<TxStatus> {
+    const o = await this.call(`/tx/${hexOf(id)}`, undefined, 404)
+    if (o === undefined) return { status: "unknown" }
+    const status = str(o, "status")
+    if (status === "pending" || status === "in_flight") return { status }
+    if (status !== "committed") shape(`status ${status}`, o)
+    const receipt = obj(o.receipt ?? null, "receipt")
+    return {
+      status,
+      height: int(o, "height"),
+      time: intOrNull(o, "time"),
+      receipt: decodeReceipt(fromHex(str(receipt, "bytes"))),
+    }
+  }
+
+  async submit(tx: Transaction): Promise<Submitted> {
+    const o = (await this.call("/tx", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tx: toHex(encodeTransaction(tx)) }),
+    })) as Obj
+    const status = str(o, "status")
+    if (status !== "admitted" && status !== "known") shape(`status ${status}`, o)
+    return { id: str(o, "id"), status }
+  }
+}
+
+function hexOf(id: Uint8Array | string): string {
+  const text = typeof id === "string" ? id : toHex(id)
+  if (!/^[0-9a-f]{64}$/.test(text)) throw new RangeError("expected 32 bytes")
+  return text
+}
+
+function query(params: Record<string, string | number | undefined>): string {
+  const parts = Object.entries(params)
+    .filter((e): e is [string, string | number] => e[1] !== undefined)
+    .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+  return parts.length === 0 ? "" : `?${parts.join("&")}`
+}

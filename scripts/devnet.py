@@ -24,6 +24,10 @@ committing on all five.
 
     scripts/devnet.py                 build, run the checks, stop (CI smoke test)
     scripts/devnet.py --keep          leave the devnet running until Ctrl-C
+    scripts/devnet.py --serve FILE    no checks: start four validators on the
+                                      exchange, write their endpoints to FILE
+                                      (JSON) once they finalize, and run until
+                                      SIGTERM; the web end-to-end tests (W1.6)
     scripts/devnet.py --binary PATH   use an existing binary
     scripts/devnet.py --dir PATH      keep keys, configs, data, and logs there
     scripts/devnet.py --app key-value the toy key-value application instead
@@ -483,12 +487,58 @@ def scenario(binary, workdir, keep, app, version="2"):
     log(f"all {len(codes)} nodes stopped cleanly")
 
 
+def serve(binary, workdir, endpoints):
+    """Four validators on the exchange, for tests that drive them (W1.6).
+    `endpoints` gets, once every node finalizes: each node's API, process
+    ID, command and log, the genesis and the client (faucet) key. A test may
+    kill a node and start its command again; this process stops the nodes it
+    started on SIGTERM or SIGINT."""
+    nodes, genesis, client = setup(binary, workdir)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
+    signal.signal(signal.SIGINT, lambda *_: stop.append(True))
+    for node in nodes:
+        node.start()
+    try:
+        wait("all four validators to finalize blocks",
+             lambda: all(n.committed() >= 3 for n in nodes))
+        info = {
+            "genesis": str(genesis),
+            "client_key": str(Path(client["dir"]) / "consensus.key"),
+            "nodes": [{
+                "index": n.index,
+                "api": n.api,
+                "pid": n.process.pid,
+                "command": [str(n.binary), "run", "--config", str(n.dir / "node.toml")],
+                "log": str(n.log_path),
+            } for n in nodes],
+        }
+        partial = endpoints.with_name(endpoints.name + ".partial")
+        partial.write_text(json.dumps(info, indent=2) + "\n")
+        partial.replace(endpoints)  # readers never see half a file
+        log(f"serving; endpoints in {endpoints}")
+        while not stop:
+            time.sleep(0.2)
+    finally:
+        for node in nodes:
+            if node.process.poll() is None:
+                node.process.send_signal(signal.SIGTERM)
+        for node in nodes:
+            try:
+                node.process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                node.process.kill()
+    log("stopped")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", type=Path, help="use this binary instead of building")
     parser.add_argument("--release", action="store_true", help="build in release mode")
     parser.add_argument("--dir", type=Path, help="working directory (kept)")
     parser.add_argument("--keep", action="store_true", help="keep running until Ctrl-C")
+    parser.add_argument("--serve", type=Path, metavar="FILE",
+                        help="no checks: run four validators, write their endpoints to FILE")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
     parser.add_argument("--protocol-version", choices=["0", "1", "2"], default="2",
@@ -498,6 +548,13 @@ def main():
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))
     workdir.mkdir(parents=True, exist_ok=True)
+    if args.serve:
+        try:
+            serve(binary.resolve(), workdir.resolve(), args.serve.resolve())
+        finally:
+            if not args.dir:
+                shutil.rmtree(workdir, ignore_errors=True)
+        return 0
     try:
         scenario(binary.resolve(), workdir.resolve(), args.keep, args.app,
                  args.protocol_version)

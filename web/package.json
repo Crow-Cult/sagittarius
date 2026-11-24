@@ -1,0 +1,9 @@
+{
+  "name": "sagittarius-web",
+  "private": true,
+  "workspaces": ["app", "sdk", "e2e"],
+  "scripts": {
+    "test": "bun run --filter '*' test",
+    "typecheck": "bun run --filter '*' typecheck"
+  }
+}

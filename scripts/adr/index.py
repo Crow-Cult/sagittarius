@@ -29,7 +29,9 @@ def render(records):
         group = by_area.get(area, [])
         if not group:
             continue
-        lines += [f"### {area} ({len(group)})", "", "| ID | Decision | Status | Kind |",
+        # No count in the heading: its anchor (#node) must not change with
+        # every new record, and two record pull requests must not conflict on it.
+        lines += [f"### {area}", "", "| ID | Decision | Status | Kind |",
                   "| --- | --- | --- | --- |"]
         for r in group:
             title = r.meta["title"].replace("|", "\\|")

@@ -511,6 +511,7 @@ repeated runs.
 | `node.toml` parses with paths resolved against its directory; unknown fields and bad values are refused | `node/config::a_full_file_parses_and_resolves_paths`, `defaults_and_errors` |
 | `keygen`, `genesis`, and `tx` compose; the same validators give the same chain ID and file | `node/tests/cli::keygen_genesis_and_tx_compose` |
 | Bad usage exits with 2, runtime errors with 1 | `node/tests/cli::bad_usage_exits_with_two` |
+| A single-value flag given twice is bad usage on every command and writes nothing; flags marked `...` still repeat (D-188) | `node/tests/cli::a_repeated_single_value_flag_is_refused` |
 | `/metrics` is valid Prometheus text | `node/api::metrics_are_prometheus_text` |
 | Four validator processes finalize; 30 transactions commit with `applied` receipts on every node; a validator killed with SIGKILL restarts, replays its store, catches up, and reports every transaction; all four agree on finalized blocks; survivors exit 0 on SIGTERM; the restarted node logged two starts | CI: `scripts/devnet.py` (about 3 s after the build) |
 
@@ -787,6 +788,113 @@ The full verification run passes: formatting, clippy (the workspace, and the sim
 without default features), every workspace test, the core-dependency rule, the independent
 vectors, the M3 report check, the devnet at versions 1 and 2, and this document's
 citations (`scripts/check_verification.py`).
+
+### Hardening (2026-11-23)
+
+The findings left open at the M6 gate, closed before the web track (W1).
+
+| Finding | Fix and tests |
+| --- | --- |
+| No node-level test of a node whose own state root differs from a certificate (D-127) | `node/tests/followers::a_node_whose_root_differs_from_a_certificate_stops`: a relay replaces every certificate in the committed ranges a follower pulls with one the genesis validators sign over another root; the follower executes the same blocks, stops with "differs from its certificate", and its last status says `halted`, while the validators carry on. No test hook in the runtime. |
+| A node that stopped on an error kept publishing the status from before (found by the test above: `halted` was set but never seen) | The runtime publishes its status once more when it stops on an error. |
+| The benchmark passed "timed-out views p99, one validator down" with no sample: leader reputation (D-102) steered every view away from the killed validator | D-190: `/status` names `next_leader`, the next view's on-track proposer; `scripts/bench.py` freezes the victim while the others name it, three times, so those views must time out, and a row with no sample reads "not measured" and fails. `node/tests/leader::the_status_names_the_next_views_on_track_proposer` (with one validator down, the named proposer is the proposer of every finalized block entered on track); `scripts/bench.py --smoke` in CI runs one probe; the [baseline](m4-baseline.md) was rerun. |
+| A node more than 1,024 epochs behind waited out each peer's oversized checkpoint offer, which it could not decode (D-171) | Peers skip a checkpoint beyond the link cap and offer an older one within reach, or none at once; the asker syncs by range. `node::checkpoint_sync::tests::a_checkpoint_beyond_the_link_cap_is_not_offered` (one link within a cap of one, none beyond a cap of zero, an asker in the checkpoint's epoch needs none, and the node's cap is D-171's). |
+
+Mutants, each caught: the divergence ignored, the final status not published, the next
+view's proposer computed for the current view, from any block of the tree, or from the
+previous view's block, or not recomputed when the view changes, the link cap off by one
+either way, and the node's own cap replaced by zero. The baseline was rerun twice: the
+first run, with `next_leader` recomputed on every turn of the node's loop, failed the
+8,000 tx/s step (3,022 tx/s committed); with it computed once per view the step passes
+(7,825 tx/s) and every target is met. Two runs on a shared two-core host cannot tell that
+cost from noise; the per-view computation stays either way. Three of six probes caught
+the window before the frozen validator would have proposed.
+
+## W1 coverage
+
+### TypeScript SDK (W1.2)
+
+| Requirement | Evidence |
+| --- | --- |
+| The SDK signs, identifies and encodes exactly what the node does (D-192) | `web/sdk/test/vectors.test.ts`: the 28 client entries of `v0.txt`, `v2.txt` and `orderbook.txt` rebuilt from `gen.py`'s inputs and decoded back (chain IDs, contexts, the signed transaction, its ID, account and version 2 payload entry, receipts of every kind, assets, the market, a body with every action, results with every reason, the scenario block's results and receipt); a signature refused under another context, nonce, body or bit; trailing bytes, unknown tags and lists over their bound refused. |
+| No vector goes unnoticed | The same file lists the other 97 entries with the reason a client does not need them; an entry in neither list, or a listed one that no longer exists, fails it. |
+| Run on every pull request | `.github/workflows/web.yml` (D-191), a required check. |
+
+Mutants of the SDK, each caught: the three domain strings, little-endian u16 and u64, a
+`Bytes` without its length, trailing bytes and oversized lists accepted, a transaction
+preimage without its context, a version 2 entry without its tag, the side and time-in-force
+orders, a transfer tagged as a mint, two reasons swapped, the fees and the order ID's fields
+reordered, more than 16 actions encoded, a stale receipt read as gapped, and any signature
+accepted.
+
+### The app's proxy and the SDK's client (W1.3)
+
+| Requirement | Evidence |
+| --- | --- |
+| The browser reaches only the allowlist, and nothing can point the proxy elsewhere (D-180) | `web/app/lib/node-proxy.test.ts`: every allowed read and the submission forwarded with their checked query; 13 other paths (the node's `/txs`, `/set-change`, `/validators`, `/samples`, `/metrics`, malformed IDs and numbers, an encoded `../`) and 6 bad queries refused before the node; another method 405; no request header forwarded. |
+| Its limits hold | The same file: per client and in total, reads and submissions counted apart, `Retry-After`, bodies over the limit whole or streamed, non-JSON bodies, an answer over the limit, a slow node, no node. |
+| The client reads exactly (D-193) | `web/sdk/test/client.test.ts`: integers beyond 2^53 exact, malformed JSON refused, contexts from the version 0, 1 and 2 genesis vectors, every call against answers shaped as the node writes them, receipts from their bytes, errors and wrong shapes refused. |
+| It works against a node | `web/app/scripts/devnet-smoke.ts` on a devnet (2026-11-23), in process and through `next start`: status, markets, book and account read; an ask signed, submitted, committed, found resting and cancelled; `/metrics` refused. |
+
+Mutants of the proxy and client, each caught: a path outside the table admitted, a
+repeated or unchecked query parameter, the first route regardless of method, the total
+or per-client bucket dropped, no wait computed, the body or answer cap off, request
+headers forwarded, a timeout reported as unreachable, an unanchored account pattern,
+unbounded numbers, integers parsed through doubles, trailing JSON accepted, a receipt
+not read from its bytes, a 400 treated as absent, u32 fields unbounded, and a fixed
+genesis version. A declared-length check before reading the body survived as
+equivalent to the streamed cap and was removed.
+
+### Market screens (W1.4)
+
+| Requirement | Evidence |
+| --- | --- |
+| Polling per D-182, and the tape follows the cursor | `web/app/lib/market-data.test.ts`: 500 ms, no refetch in a hidden tab; pages merged newest first without repeats, bounded, following `next`, keeping a gap the node reports. |
+| Candles, top of book and depth from the node's data | The same file: open, high, low, close and volume per interval, self-trade cancels and untimed fills left out; spread and cumulative depth; how far certified trails (D-131). |
+| Prices and sizes shown exactly (D-194) | `web/sdk/test/units.test.ts`: the vector market's prices (65,000.00 USDC per BTC) and sizes (0.0002 BTC), amounts up to 2^64 - 1, half-up rounding past a tick's precision, an unknown asset refused. |
+| The screens work against a node | Screenshots of `/` and `/markets/0`, light, dark and 390 px wide, and of an unknown market, against a devnet with `web/app/scripts/devnet-activity.ts` trading (2026-11-23), with no console errors; the chart and the tape show the same local times. |
+
+### Keys, faucet and order entry (W1.5)
+
+| Requirement | Evidence |
+| --- | --- |
+| An exported key opens with its passphrase and nothing else (D-181) | `web/sdk/test/keyfile.test.ts`: round trip; 600,000 iterations by default; a wrong passphrase, a relabelled public key, an edited ciphertext, too few iterations and another format refused; a file built by hand that opens but holds another key than it names refused; passphrases under 8 characters refused. |
+| The faucet mints within its limits and its key stays on the server | `web/app/lib/faucet.test.ts`, against a stand-in node: the amounts in whole units, the faucet's signature and nonce, three concurrent requests served with one nonce read and consecutive nonces, a refusal retried once after re-reading the nonce, a failed mint freeing the account, the limits per account, per address and in total with `Retry-After`, malformed accounts refused. `web/app/scripts/check-bundle.ts` in CI: no faucet marker under `.next/static`, both present in the server build; a client component made to import the faucet builds, and this check fails it. |
+| Transactions are pipelined, and only those that did not run are resent (D-195) | `web/sdk/test/sequencer.test.ts`: nothing before the nonce is known; consecutive nonces; `gapped`, `stale` and refusals wait until nothing is in flight, then are re-signed first and in order, with their old nonce and transaction cleared; at most three attempts; `bad-signature` and `malformed` final. |
+| Prices and sizes are typed exactly | `web/sdk/test/units.test.ts`: commas allowed, a value off the tick or lot refused with its step, anything else refused as not a number. `web/app/lib/reasons.test.ts`: results and reasons in words. |
+| It works in a browser against a node | A Playwright run against a four-validator devnet with `devnet-activity.ts` trading, through `next start` (2026-11-23): create a key, fund it (1 BTC shown), export (600,000 iterations), forget, import with a wrong then the right passphrase (the same account), a resting bid shown in the open orders, three orders pipelined, a post-only order refused with its reason, an IOC buy filled, a cancel; no console errors. |
+
+Mutants of the sequencer, the key file, parsing and the faucet, each caught (29): the
+resync condition or its guard loosened, the attempt limit off by one, sending while
+resyncing, resends out of order, attempts not counted, a failure not pausing new nonces,
+`bad-signature` or `malformed` resent, a re-queued entry keeping its old nonce; the public
+key not bound, the iteration floor or passphrase length dropped, the named key not checked,
+fewer default iterations; commas, off-tick prices, off-lot sizes and unanchored numbers
+accepted; the faucet's nonce not counted, no retry, a stale nonce retried, each limit
+dropped or off by one, a failed mint keeping the account's slot, short accounts accepted,
+mints not serialized, too many decimals accepted.
+
+### Web end to end, accessibility and components (W1.6)
+
+| Requirement | Evidence |
+| --- | --- |
+| On the devnet a user creates a key, gets funds, places and cancels orders, and sees fills and balances agree with every node (W1's done-when) | `web/e2e/tests/trade.spec.ts`: two browsers, two keys funded by the faucet; a resting ask taken by an IOC buy; both see the fill on the tape and the maker's order leave its list; every node holds the same fill (maker, taker, size, fees 40 base units and 12,800 quote units) and the same balances, to the unit, which the account pages show; the maker cancels an ask from the browser and no node keeps it. |
+| A validator restarting mid-session: the app's own node (D-196) | `web/e2e/tests/restart.spec.ts`: killed with SIGKILL right after an order is sent; the screens say the node is not answering and pass axe while it is down; it is started again, the screens recover, the order ends placed (or settled as below) on every node, the next order goes through, the nonce is 2. Then two of four validators are paused while the node restarts, so it forgets an order: lost after 20 s, an empty transaction fills its nonce, and on resuming either it took the nonce (the order did not run) or the order ran; both outcomes occurred in repeated runs and both are checked on every node; the account trades on. |
+| A lost transaction's nonce is filled (D-195, amended) | `web/sdk/test/sequencer.test.ts`: a filler takes the nonce and the order did not run; a stale filler means the order ran; a lost filler is replaced, three times at most; a refused filler is sent again with its nonce, or settled if the node's nonce passed it; a filler keeps its nonce through a resync and others skip it. 9 mutants of the filling, each caught. |
+| Every screen passes WCAG 2.0 and 2.1 A and AA (axe) | `web/e2e/tests/a11y.spec.ts`: markets, a market, the account and an unknown market, light and dark, without and with a key, and the order form with sell chosen and an entry refused; `trade.spec.ts` with a book, a tape, a chart and orders, light and dark; `restart.spec.ts` with the node down. The first runs failed four colour pairs (destructive text on its tint, 4.0 and 4.48; the primary button's hover, 3.55; emerald-600 and red-600 prices, 3.67 and 4.13), now 4.7 or more. |
+| The keyboard alone is enough | `a11y.spec.ts`: Tab, Enter, typing and the arrow keys create a key, fund it, open the market and place a post-only order. |
+| The components behave (D-196) | `web/app/components/trade/order-form.test.tsx`, `my-orders.test.tsx`, `web/app/components/wallet/account-panel.test.tsx`: totals and the taker fee rounded up, exact units sent with side and time in force, every refusal in a sentence with nothing sent, no signing without the chain context; this market's orders, cancel by ID, each sent entry's outcome including fillers; balances in whole units, faucet and import refusals as alerts, forgetting only after a yes. 16 mutants, each caught. |
+| The W1.3 smoke test keeps passing | `web/e2e/tests/smoke.spec.ts`: `devnet-smoke.ts` in process and through the app; it signs with the faucet's key, so the trade test after it exercises the faucet's retry on a real node. |
+| It runs on every pull request | `.github/workflows/web.yml`, job *web end-to-end and accessibility (W1.6, D-196)*, a required check (`.github/rulesets/main-checks.json`); `scripts/check_adr.py` fails if it is not required or its `RUST_TOOLCHAIN` differs from `rust-toolchain.toml`. |
+
+The whole suite passed three times in a row before the final changes and three times after
+them, and the restart test nine times after the fix, the forced loss ending both ways (the
+order ran four times, did not run five) (2026-11-24). Faults put into the built app, each caught by the suite: the
+node error not shown (restart), a console error on the market page (trade), the faucet
+minting 1,000 USDC instead of 100,000 (trade, to the unit), the old destructive colour and
+the old up colour (axe); the tape not polled is refused earlier, by the build's type check
+of `market-data.test.ts`. The missing redraw was found by the forced loss when the order
+ran (two runs in six), not by a planted fault.
 
 ## Simulator contract
 

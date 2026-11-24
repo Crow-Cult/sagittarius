@@ -2,8 +2,9 @@
 """Checks the architecture decision records and what they decide (E7.3).
 
     scripts/check_adr.py              check everything; fail on any error
-    scripts/check_adr.py --report     also rewrite docs/adr/enforcement.md
+    scripts/check_adr.py --report     also rewrite docs/adr/enforcement.md (scripts/adr/regen.py does every generated file)
     scripts/check_adr.py --self-test  confirm each check catches its fault
+    scripts/check_adr.py --warnings   also list each warning (by default, a count)
 
 Checked (D-179, D-183 to D-185):
 
@@ -21,6 +22,10 @@ Checked (D-179, D-183 to D-185):
 - the generated index in docs/decisions.md and docs/adr/enforcement.md;
 - the workspace crate graph against the allowed edges (D-184);
 - each core crate's determinism configuration (D-185);
+- every test docs/verification.md cites (scripts/check_verification.py), so
+  CI checks the verification document too;
+- the toolchain in rust-toolchain.toml equal to RUST_TOOLCHAIN in ci.yml, and in any
+  other workflow that sets it (D-189);
 - the team files (D-187): `.github/CODEOWNERS` and the generated part of
   docs/overview.md up to date, every `SENSITIVE` path of the review gate
   present, the pull request template's sections, and the required checks of
@@ -30,6 +35,7 @@ Standard library only; manifests are read line by line, so any Python 3.8+.
 """
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -56,8 +62,14 @@ CONFIG_FILES = re.compile(
     r"|\.github/workflows/[\w.-]+\.ya?ml)$")
 SCRIPT = re.compile(r"^(scripts|tools)/[\w./-]+\.(py|sh)$")
 TLC = re.compile(r"^spec/tla/[\w-]+\.cfg$")
+# D-191: a web test file counts in `enforced_by` by its path, and so does a
+# web check script that CI runs (D-181's bundle check) and an end-to-end
+# spec (D-196).
+WEB_TEST = re.compile(r"^web/(app|sdk|e2e)/([\w./-]+\.(test|spec)\.tsx?|scripts/[\w.-]+\.ts)$")
+SKIPPED_DIRS = {"target", "node_modules", ".next"}
 SCANNED = ("crates/**/*.rs", "scripts/**/*.py", "tools/**/*.py", "docs/**/*.md", "spec/**/*.tla",
-           "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml")
+           "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml",
+           "web/**/*.ts", "web/**/*.tsx", "web/**/*.md")
 HISTORY = ("docs/adr/", "docs/decisions.md", "scripts/adr/", "scripts/check_adr.py")
 
 CORE = ("types", "crypto", "safety", "pacemaker", "consensus", "execution", "mempool", "orderbook")
@@ -176,9 +188,10 @@ def check_enforcement(root, r, tests, out):
             name = entry.rsplit("::", 1)[1]
             if not check_verification.found(entry, name, tests, set()):
                 out.error(rel, f"`enforced_by` test {entry} does not exist where its path leads")
-        elif not (SCRIPT.match(entry) or TLC.match(entry) or CONFIG_FILES.match(entry)):
-            out.error(rel, f"`enforced_by` {entry} is not a test, script, TLC configuration or "
-                           "allowed configuration file (D-183)")
+        elif not (SCRIPT.match(entry) or TLC.match(entry) or CONFIG_FILES.match(entry)
+                  or WEB_TEST.match(entry)):
+            out.error(rel, f"`enforced_by` {entry} is not a test, script, TLC configuration, "
+                           "web test file or script (D-191) or allowed configuration file (D-183)")
         elif not (root / entry).is_file():
             out.error(rel, f"`enforced_by` {entry} does not exist")
     if (r.meta["status"] == "accepted" and r.meta["kind"] == "code" and entries == ["review"]):
@@ -206,10 +219,24 @@ def check_links(root, records, out):
     return by_id
 
 
+def scanned(root, pattern):
+    """The files `pattern` names, never inside build output or installed
+    packages (pruned while walking, so `web/node_modules` is not read)."""
+    if not pattern.startswith("web/"):
+        yield from sorted(root.glob(pattern))
+        return
+    suffix = pattern.rsplit("*", 1)[1]
+    for here, dirs, files in os.walk(root / "web"):
+        dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
+        for name in sorted(files):
+            if name.endswith(suffix):
+                yield Path(here) / name
+
+
 def check_references(root, by_id, out):
     seen = set()
     for pattern in SCANNED:
-        for path in sorted(root.glob(pattern)):
+        for path in scanned(root, pattern):
             rel = path.relative_to(root).as_posix()
             if rel in seen or "/target/" in f"/{rel}" or not path.is_file():
                 continue
@@ -316,6 +343,32 @@ def job_names(path):
             names[-1] = value
             current = None
     return names
+
+
+CHANNEL = re.compile(r'^channel\s*=\s*"([^"]+)"\s*$', re.M)
+CI_TOOLCHAIN = re.compile(r"^\s+RUST_TOOLCHAIN:\s*(\S+)\s*$", re.M)
+
+
+def check_toolchain(root, out):
+    """D-189: local builds use the toolchain CI uses."""
+    pinned = root / "rust-toolchain.toml"
+    ci = root / ".github/workflows/ci.yml"
+    channel = CHANNEL.search(pinned.read_text()) if pinned.is_file() else None
+    used = CI_TOOLCHAIN.search(ci.read_text()) if ci.is_file() else None
+    if not channel:
+        out.error("rust-toolchain.toml", "missing, or without `channel = \"...\"` (D-189)")
+    elif not used:
+        out.error(".github/workflows/ci.yml", "no `RUST_TOOLCHAIN:` in `env` (D-08, D-189)")
+    elif channel[1] != used[1]:
+        out.error("rust-toolchain.toml", f"channel {channel[1]} differs from CI's RUST_TOOLCHAIN {used[1]} (D-189)")
+    # Other workflows that build Rust (web.yml's end-to-end job) pin the same.
+    for wf in sorted((root / ".github/workflows").glob("*.y*ml")):
+        if wf.name == "ci.yml":
+            continue
+        for other in CI_TOOLCHAIN.findall(wf.read_text()):
+            if channel and other != channel[1]:
+                out.error(f".github/workflows/{wf.name}",
+                          f"RUST_TOOLCHAIN {other} differs from rust-toolchain.toml's {channel[1]} (D-189)")
 
 
 def check_team(root, records, out, allowed):
@@ -427,14 +480,18 @@ def run(root, write_report=False, allowed=None):
         head, rest = text.split(index.START, 1)
         _, tail = rest.split(index.END, 1)
         if head + index.render(records) + tail != text:
-            out.error("docs/decisions.md", "the index is out of date: run scripts/adr/index.py")
+            out.error("docs/decisions.md", "the index is out of date: run scripts/adr/regen.py")
     fresh = report(records)
     if write_report:
         (root / REPORT).write_text(fresh)
     elif not (root / REPORT).is_file() or (root / REPORT).read_text() != fresh:
-        out.error(REPORT.as_posix(), "out of date: run scripts/check_adr.py --report")
+        out.error(REPORT.as_posix(), "out of date: run scripts/adr/regen.py")
     check_graph(root, by_id, out, allowed)
     check_core(root, out)
+    vectors = check_verification.vectors_in(root)
+    for number, span in check_verification.check((root / "docs/verification.md").read_text(), tests, vectors):
+        out.error(f"docs/verification.md:{number}", f"no test named `{span}`")
+    check_toolchain(root, out)
     check_team(root, records, out, allowed if allowed is not None else ALLOWED)
     return out, records
 
@@ -449,11 +506,14 @@ def self_test():
         for part in ("docs", "scripts", "tools", "spec", ".github"):
             if (ROOT / part).exists():
                 shutil.copytree(ROOT / part, tmp / part)
-        for f in ("README.md", "Cargo.toml", "deny.toml", "CONTRIBUTING.md"):
+        for f in ("README.md", "Cargo.toml", "deny.toml", "CONTRIBUTING.md", "rust-toolchain.toml"):
             if (ROOT / f).exists():
                 shutil.copy(ROOT / f, tmp / f)
         shutil.copytree(ROOT / "crates", tmp / "crates",
                         ignore=shutil.ignore_patterns("target"))
+        if (ROOT / "web").exists():
+            shutil.copytree(ROOT / "web", tmp / "web",
+                            ignore=shutil.ignore_patterns(*SKIPPED_DIRS))
         return tmp
 
     def first(pattern):
@@ -477,7 +537,7 @@ def self_test():
          f"{GHOST} names no decision record"),
         ("stale index", lambda t: edit(t / "docs/decisions.md", "## Index by status", "## Index by state"),
          "the index is out of date"),
-        ("stale report", lambda t: append(t / REPORT, "\nextra\n"), "out of date: run scripts/check_adr.py --report"),
+        ("stale report", lambda t: append(t / REPORT, "\nextra\n"), "docs/adr/enforcement.md: out of date"),
         ("forbidden edge", lambda t: edit(t / "crates/consensus/Cargo.toml", "[dependencies]\n",
                                           "[dependencies]\nsagittarius-orderbook.workspace = true\n"),
          "consensus may not depend on orderbook"),
@@ -486,7 +546,7 @@ def self_test():
         ("missing float lint", lambda t: edit(t / "crates/safety/src/lib.rs", FLOATS, ""),
          "missing `#![cfg_attr(not(test), deny(clippy::float_arithmetic))]`"),
         ("stale CODEOWNERS", lambda t: append(t / ".github/CODEOWNERS", "/crates/ @someone\n"),
-         "out of date: run scripts/adr/team.py"),
+         ".github/CODEOWNERS: out of date"),
         ("stale overview", lambda t: edit(t / "docs/overview.md", "| consensus |", "| consensus (old) |"),
          "the generated part is out of date"),
         ("renamed job", lambda t: edit(t / ".github/workflows/ci.yml", "name: dependency policy",
@@ -500,6 +560,26 @@ def self_test():
          "must come from GitHub Actions"),
         ("sensitive path moved", lambda t: (t / "crates/orderbook/src/element.rs").unlink(),
          "SENSITIVE path `crates/orderbook/src/element.rs`"),
+        ("verification cites a missing test", lambda t: append(t / "docs/verification.md",
+                                                               "\n`node/tests/cli::no_such_test_anywhere`\n"),
+         "no test named `node/tests/cli::no_such_test_anywhere`"),
+        ("missing web test", lambda t: replace_enforced(t / "docs/adr" / first("D-192-*.md").name,
+                                                        ["web/sdk/test/nothing.test.ts"]),
+         "`enforced_by` web/sdk/test/nothing.test.ts does not exist"),
+        ("missing web script", lambda t: replace_enforced(t / "docs/adr" / first("D-181-*.md").name,
+                                                          ["web/app/scripts/nothing.ts"]),
+         "`enforced_by` web/app/scripts/nothing.ts does not exist"),
+        ("web file that is not a test", lambda t: replace_enforced(t / "docs/adr" / first("D-192-*.md").name,
+                                                                   ["web/sdk/src/index.ts"]),
+         "is not a test, script"),
+        ("dangling reference in the web app", lambda t: append(t / "web/sdk/src/index.ts",
+                                                               f"\n// {GHOST}: nothing\n"),
+         f"web/sdk/src/index.ts:"),
+        ("toolchain drift", lambda t: edit(t / "rust-toolchain.toml", 'channel = "', 'channel = "9'),
+         "differs from CI's RUST_TOOLCHAIN"),
+        ("toolchain drift in another workflow", lambda t: edit(t / ".github/workflows/web.yml",
+                                                                "RUST_TOOLCHAIN: 1", "RUST_TOOLCHAIN: 9"),
+         "web.yml: RUST_TOOLCHAIN 9"),
         ("template without evidence", lambda t: edit(t / TEMPLATE, "## Evidence", "## Proof"),
          "no `## Evidence` section"),
     ]
@@ -547,12 +627,16 @@ def replace_enforced(path, entries):
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
-    if argv not in ([], ["--report"]):
+    if argv not in ([], ["--report"], ["--warnings"]):
         print(__doc__)
         return 2
     out, records = run(ROOT, write_report=argv == ["--report"])
-    for w in out.warnings:
-        print(f"warning: {w}")
+    if argv == ["--warnings"]:
+        for w in out.warnings:
+            print(f"warning: {w}")
+    elif out.warnings:
+        print(f"{len(out.warnings)} warnings: references to superseded decisions, kept as history; "
+              "new text cites the successor (--warnings lists them)")
     for e in out.errors:
         print(f"error: {e}")
     if out.errors:
