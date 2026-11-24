@@ -35,7 +35,10 @@ decisions log.
 | M6 | Epoch reconfiguration and block timestamps (D-135, D-138) | Done | TLA+-checked handoff, live set changes stay safe and live, timestamps bounded |
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
-| Later | Perpetuals, single-entry state proofs (D-136), scale-out | Not planned | Each needs its own protocol or configuration decision |
+| W2 | Landing page in the web app (before M8) | Planned: decisions taken 2026-11-24, brand inputs pending | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
+| M8 | Verified state in the browser (D-136, D-197 to D-199) | Planned (2026-11-24), after M7 closes and W2 | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
+| T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
+| Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
 flowchart LR
@@ -142,6 +145,11 @@ In order, the work that unblocks the most:
     proxy and client, W1.4's market screens, W1.5's keys, faucet and order entry, and W1.6's
     end-to-end, accessibility and component tests, the end-to-end suite a required check
     (D-196). See [verification](verification.md#web-end-to-end-accessibility-and-components-w16).
+35. W2, the landing page, before M8: decisions taken (2026-11-24); waits for the brand
+    questionnaire's answers.
+36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
+    (2026-11-24), D-197 to D-199 `proposed`; they start once M7's steps are done and W2 is
+    merged.
 
 ---
 
@@ -1239,6 +1247,136 @@ contributor completes an ADR and a pull request from the documentation alone.
 
 ---
 
+## W2 — Landing page (before M8)
+
+A landing page in the web app that says what Sagittarius is and shows it running. Decided
+(2026-11-24): it lives at `/` and the markets overview moves to `/markets`; it is built in its
+own route group (`web/app/app/(landing)/`, components in `web/app/components/landing/`) with
+its own layout, and reads only through the SDK and `/api/node`, so it can move to its own site
+by moving that folder; it keeps the app's theme, enhanced by the brand questionnaire.
+
+- [ ] The brand questionnaire's answers (name, voice, audience, colours, type) applied to the
+      theme tokens and the landing's copy.
+- [ ] Hero with the pitch and its calls to action (open the app, read the docs); a live strip
+      from the devnet (height, certified height, epoch and validators, last BTC/USDC price);
+      "how a trade becomes final" drawn as a flow (submit, mempool, propose, vote, commit,
+      execute, certify); the evidence (TLA+ model, adversarial simulator, golden vectors,
+      decision records, end-to-end tests in CI); the roadmap (M8, T1); a footer.
+- [ ] `/markets` for the overview; header and links updated; old links to `/` still reach the
+      markets through the landing's calls to action.
+- [ ] The end-to-end suite covers the landing: axe in light and dark, the live strip with
+      data and with the node down, the keyboard path into the app.
+
+Done when: the landing passes the end-to-end and accessibility suite, works with the node
+down, and moving `(landing)` and `components/landing` out leaves the app building.
+
+---
+
+## M8 — Verified state in the browser (D-136, D-197 to D-199)
+
+W1 keeps the trader's key in the browser; M8 keeps the trader's trust there too. The browser
+verifies its account's balances, nonce and resting orders against a root certified by a
+quorum of the current validator set (D-197), learns that set from genesis by D-171's epoch
+links (D-198), and shows the node's latest values at once, marked unverified, until a
+certificate covers them (D-199). The book, the tape and receipts stay the node's word.
+Starts once M7's steps are done and W2 is merged. Owner: protocol (E8.1 to E8.3), node
+(E8.4) and frontend (E8.5, E8.6).
+
+### E8.1 Specification, decisions and vectors
+
+- [ ] Commitment version 2 (refines D-136): the tree (depth, leaf and node hashing with their
+      domains, the empty subtree), the key of each element kind (nonce: account; balance:
+      account and asset; supply: asset; order: market and order ID) and its value (the element's
+      encoding), proofs of membership and of absence.
+- [ ] Certifying it: a version 2 `StateStatement` beside version 1 at each certified height
+      (D-127, D-129), and how a chain turns it on (a protocol version or a genesis flag).
+- [ ] Rows in `docs/protocol.md`; golden vectors from the independent Python generator
+      (`tools/vectors/`): roots, proofs of each kind and of absence, statements.
+
+### E8.2 The tree in execution
+
+- [ ] An incremental tree over the exchange's state elements, updated per block in the core
+      crates (deterministic, ordered maps only, D-185), rebuilt from a snapshot on restore and
+      checked against the certified root.
+- [ ] Its cost per block measured; the baseline (`scripts/bench.py`) still meets every target.
+- [ ] Crash tests: a node killed while the tree updates recovers to the same root.
+
+### E8.3 Version 2 certificates
+
+- [ ] Validators sign version 2 statements at certified heights; nodes assemble, store and
+      serve the certificates; a node whose own root differs from a version 2 certificate stops
+      (as D-127 for version 1).
+- [ ] Checkpoint sync checks both roots; the simulator covers a version 2 root mismatch and a
+      validator that signs a wrong version 2 root.
+
+### E8.4 Proof API
+
+- [ ] `GET` endpoints for an account's balances and nonce and for an order by ID, at the
+      newest certified height: the elements, their proofs and the version 2 certificate;
+      absent elements proven absent.
+- [ ] The epoch links of D-171 served to clients from a given epoch; both added to the app's
+      proxy allowlist (D-180) with their limits.
+
+### E8.5 Light client in the SDK
+
+- [ ] Proof and certificate verification in `web/sdk` against the golden vectors: BLAKE3 tree
+      hashing, Ed25519 signatures and stake quorums of the epoch's set.
+- [ ] The validator set from genesis by epoch links (D-198), served with the chain context
+      and cached in IndexedDB; a forged link or a superseded set refused.
+
+### E8.6 Screens
+
+- [ ] Balances, nonce and the account's orders marked unverified, verified at a height, or
+      refused (D-199); the book, the tape and receipts labelled as the node's word.
+- [ ] A refused value marks the node as lying, and the wallet stops signing against its
+      answers until the trader confirms.
+
+### E8.7 Exit gate
+
+- [ ] End to end: a node that lies about a balance, an order or a link is caught and shown;
+      the honest path shows values turning verified within ten heights.
+- [ ] The baseline meets its targets with version 2 on; the M3 report and the simulator's
+      scenarios pass with version 2 statements.
+
+Done when: on the devnet, the browser shows its account's balances, nonce and orders verified
+against the current set's certified root, learnt from genesis, and the end-to-end suite
+catches a lying node in CI.
+
+---
+
+## T1 — Public testnet (parallel to M8)
+
+Sagittarius on real machines across regions, open to visitors through the web app. It touches
+no protocol code, so it runs beside M8, and it gives M8's light client a real network.
+Owner: operations.
+
+### T1.1 Decisions
+
+- [ ] Hosts and regions, the cost cap, and how validator keys are kept.
+- [ ] Timing parameters for wide-area latency (the devnet's 50 ms delta was set on one host).
+- [ ] What is public: the app and its proxy only, or node APIs too; domains and TLS.
+
+### T1.2 Deployment
+
+- [ ] Four validators in at least three regions and a follower, the app and the faucet,
+      deployed reproducibly from the repository (infrastructure as code).
+- [ ] Upgrades and a set change (D-173) rehearsed on the testnet.
+
+### T1.3 Observability and operations
+
+- [ ] Metrics from `/metrics` collected, dashboards, and alerts on stalled finality, view
+      timeouts and certificate lag.
+- [ ] A runbook; a drill that loses a region and recovers.
+
+### T1.4 Exit
+
+- [ ] A week of uptime with a published report: finality latency, throughput and any stall,
+      across regions; the end-to-end suite run against the testnet.
+
+Done when: the testnet has run a week with its report published, and the web app trades on it.
+
+---
+
 ## Later
 
 Each item needs its own decision and verification evidence before work starts.
@@ -1248,5 +1386,4 @@ Each item needs its own decision and verification evidence before work starts.
 | Perpetual markets | M5 | Margin, funding, liquidation, oracle. |
 | Aggregate or threshold signatures | M4 | New proof tag (D-25); QC size and verification cost. |
 | Separate data availability (DAG or digests) | M4 | New protocol version (D-18). |
-| Single-entry state proofs | E5.4 | Commitment version 2, a sparse Merkle tree (D-136), built with a proof or light-client API. |
 | Staking, slashing, token economics | M6 | Out of MVP scope (architecture). Required case from the verification review (2026-11-10): evidence that one validator signed two conflicting votes or proposals in one slot keeps both signed statements, verifies both signatures against that epoch's set, refuses identical statements and different slots, and is persisted before it is acted on. |
