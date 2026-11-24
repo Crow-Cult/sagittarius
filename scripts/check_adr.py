@@ -24,7 +24,8 @@ Checked (D-179, D-183 to D-185):
 - each core crate's determinism configuration (D-185);
 - every test docs/verification.md cites (scripts/check_verification.py), so
   CI checks the verification document too;
-- the toolchain in rust-toolchain.toml equal to RUST_TOOLCHAIN in ci.yml (D-189);
+- the toolchain in rust-toolchain.toml equal to RUST_TOOLCHAIN in ci.yml, and in any
+  other workflow that sets it (D-189);
 - the team files (D-187): `.github/CODEOWNERS` and the generated part of
   docs/overview.md up to date, every `SENSITIVE` path of the review gate
   present, the pull request template's sections, and the required checks of
@@ -34,6 +35,7 @@ Standard library only; manifests are read line by line, so any Python 3.8+.
 """
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -60,8 +62,14 @@ CONFIG_FILES = re.compile(
     r"|\.github/workflows/[\w.-]+\.ya?ml)$")
 SCRIPT = re.compile(r"^(scripts|tools)/[\w./-]+\.(py|sh)$")
 TLC = re.compile(r"^spec/tla/[\w-]+\.cfg$")
+# D-191: a web test file counts in `enforced_by` by its path, and so does a
+# web check script that CI runs (D-181's bundle check) and an end-to-end
+# spec (D-196).
+WEB_TEST = re.compile(r"^web/(app|sdk|e2e)/([\w./-]+\.(test|spec)\.tsx?|scripts/[\w.-]+\.ts)$")
+SKIPPED_DIRS = {"target", "node_modules", ".next"}
 SCANNED = ("crates/**/*.rs", "scripts/**/*.py", "tools/**/*.py", "docs/**/*.md", "spec/**/*.tla",
-           "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml")
+           "spec/**/*.cfg", "spec/**/*.sh", "README.md", "CONTRIBUTING.md", ".github/**/*.yml", "*.toml", "crates/*/*.toml",
+           "web/**/*.ts", "web/**/*.tsx", "web/**/*.md")
 HISTORY = ("docs/adr/", "docs/decisions.md", "scripts/adr/", "scripts/check_adr.py")
 
 CORE = ("types", "crypto", "safety", "pacemaker", "consensus", "execution", "mempool", "orderbook")
@@ -180,9 +188,10 @@ def check_enforcement(root, r, tests, out):
             name = entry.rsplit("::", 1)[1]
             if not check_verification.found(entry, name, tests, set()):
                 out.error(rel, f"`enforced_by` test {entry} does not exist where its path leads")
-        elif not (SCRIPT.match(entry) or TLC.match(entry) or CONFIG_FILES.match(entry)):
-            out.error(rel, f"`enforced_by` {entry} is not a test, script, TLC configuration or "
-                           "allowed configuration file (D-183)")
+        elif not (SCRIPT.match(entry) or TLC.match(entry) or CONFIG_FILES.match(entry)
+                  or WEB_TEST.match(entry)):
+            out.error(rel, f"`enforced_by` {entry} is not a test, script, TLC configuration, "
+                           "web test file or script (D-191) or allowed configuration file (D-183)")
         elif not (root / entry).is_file():
             out.error(rel, f"`enforced_by` {entry} does not exist")
     if (r.meta["status"] == "accepted" and r.meta["kind"] == "code" and entries == ["review"]):
@@ -210,10 +219,24 @@ def check_links(root, records, out):
     return by_id
 
 
+def scanned(root, pattern):
+    """The files `pattern` names, never inside build output or installed
+    packages (pruned while walking, so `web/node_modules` is not read)."""
+    if not pattern.startswith("web/"):
+        yield from sorted(root.glob(pattern))
+        return
+    suffix = pattern.rsplit("*", 1)[1]
+    for here, dirs, files in os.walk(root / "web"):
+        dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
+        for name in sorted(files):
+            if name.endswith(suffix):
+                yield Path(here) / name
+
+
 def check_references(root, by_id, out):
     seen = set()
     for pattern in SCANNED:
-        for path in sorted(root.glob(pattern)):
+        for path in scanned(root, pattern):
             rel = path.relative_to(root).as_posix()
             if rel in seen or "/target/" in f"/{rel}" or not path.is_file():
                 continue
@@ -338,6 +361,14 @@ def check_toolchain(root, out):
         out.error(".github/workflows/ci.yml", "no `RUST_TOOLCHAIN:` in `env` (D-08, D-189)")
     elif channel[1] != used[1]:
         out.error("rust-toolchain.toml", f"channel {channel[1]} differs from CI's RUST_TOOLCHAIN {used[1]} (D-189)")
+    # Other workflows that build Rust (web.yml's end-to-end job) pin the same.
+    for wf in sorted((root / ".github/workflows").glob("*.y*ml")):
+        if wf.name == "ci.yml":
+            continue
+        for other in CI_TOOLCHAIN.findall(wf.read_text()):
+            if channel and other != channel[1]:
+                out.error(f".github/workflows/{wf.name}",
+                          f"RUST_TOOLCHAIN {other} differs from rust-toolchain.toml's {channel[1]} (D-189)")
 
 
 def check_team(root, records, out, allowed):
@@ -480,6 +511,9 @@ def self_test():
                 shutil.copy(ROOT / f, tmp / f)
         shutil.copytree(ROOT / "crates", tmp / "crates",
                         ignore=shutil.ignore_patterns("target"))
+        if (ROOT / "web").exists():
+            shutil.copytree(ROOT / "web", tmp / "web",
+                            ignore=shutil.ignore_patterns(*SKIPPED_DIRS))
         return tmp
 
     def first(pattern):
@@ -529,8 +563,23 @@ def self_test():
         ("verification cites a missing test", lambda t: append(t / "docs/verification.md",
                                                                "\n`node/tests/cli::no_such_test_anywhere`\n"),
          "no test named `node/tests/cli::no_such_test_anywhere`"),
+        ("missing web test", lambda t: replace_enforced(t / "docs/adr" / first("D-192-*.md").name,
+                                                        ["web/sdk/test/nothing.test.ts"]),
+         "`enforced_by` web/sdk/test/nothing.test.ts does not exist"),
+        ("missing web script", lambda t: replace_enforced(t / "docs/adr" / first("D-181-*.md").name,
+                                                          ["web/app/scripts/nothing.ts"]),
+         "`enforced_by` web/app/scripts/nothing.ts does not exist"),
+        ("web file that is not a test", lambda t: replace_enforced(t / "docs/adr" / first("D-192-*.md").name,
+                                                                   ["web/sdk/src/index.ts"]),
+         "is not a test, script"),
+        ("dangling reference in the web app", lambda t: append(t / "web/sdk/src/index.ts",
+                                                               f"\n// {GHOST}: nothing\n"),
+         f"web/sdk/src/index.ts:"),
         ("toolchain drift", lambda t: edit(t / "rust-toolchain.toml", 'channel = "', 'channel = "9'),
          "differs from CI's RUST_TOOLCHAIN"),
+        ("toolchain drift in another workflow", lambda t: edit(t / ".github/workflows/web.yml",
+                                                                "RUST_TOOLCHAIN: 1", "RUST_TOOLCHAIN: 9"),
+         "web.yml: RUST_TOOLCHAIN 9"),
         ("template without evidence", lambda t: edit(t / TEMPLATE, "## Evidence", "## Proof"),
          "no `## Evidence` section"),
     ]

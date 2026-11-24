@@ -18,6 +18,7 @@ govern each area. The rules here are decided in
   independent vector generator needs `pip install -r tools/vectors/requirements.txt`.
 - `cargo-mutants` for mutation testing:
   `cargo +stable install cargo-mutants --version 27.1.0 --locked`.
+- bun 1.4.4 for the web track (`web/`, D-191): `cd web && bun install`.
 - Java 11 or later, only for the TLC model checker (`spec/tla/run.sh`
   downloads a pinned jar).
 
@@ -71,7 +72,7 @@ python3 scripts/review_gate.py local --title "node: refuse a flag given twice" -
 Run what applies on the last commit before asking for review, and list it in
 the template's *Verification* section: what you ran, and what you skipped and
 why. A skipped step with a reason is a fine answer; a claim for a step that
-did not run is not. CI runs groups 1 to 4 and the devnet on every push, so a
+did not run is not. CI runs groups 1 to 5 and the devnet on every push, so a
 skip there is caught; the benchmark, TLC and mutants are yours.
 
 1. **Always**:
@@ -88,17 +89,37 @@ skip there is caught; the benchmark, TLC and mutants are yours.
    A change to how a message prints (`Debug`) re-records traces; regenerate
    the report with the same binary and say so in the description.
 4. **Encodings** (signed or hashed bytes, messages, state elements):
-   `python3 tools/vectors/gen.py --check`, the independent vectors.
-5. **Consensus, sync or the node's runtime** (not its command line alone):
+   `python3 tools/vectors/gen.py --check`, the independent vectors, and
+   `cd web && bun run --cwd sdk test`, the TypeScript SDK against them
+   (D-192): an encoding changes in the Rust code, `gen.py` and the SDK
+   together.
+5. **The web track** (`web/`): `bun run --cwd sdk test`, `bun run --cwd sdk
+   typecheck`, and `bun run --cwd app test`, `typecheck`, `lint` and
+   `build`, all from `web/`, as CI's `web` job does. A change to the proxy
+   or the SDK's client also runs the devnet smoke test:
+   `python3 scripts/devnet.py --keep --dir /tmp/devnet`, then from
+   `web/app`, `bun scripts/devnet-smoke.ts --node HOST:PORT --dir /tmp/devnet`.
+   For the screens, `bun scripts/devnet-activity.ts --node HOST:PORT --dir
+   /tmp/devnet` trades on the devnet while `bun run dev` shows it; for keys,
+   the faucet and orders, start the app with `SAGITTARIUS_GENESIS=/tmp/devnet/genesis.hex`
+   and `SAGITTARIUS_FAUCET_KEY_FILE=/tmp/devnet/client/consensus.key`. After
+   `bun run build`, `bun run --cwd app check-bundle` checks that no faucet
+   code reached the browser (D-181). A change to the app or the SDK also
+   runs the end-to-end and accessibility suite (D-196), as CI's `e2e` job
+   does: `cargo build --release -p sagittarius-node`, `bun run --cwd app
+   build`, `bunx playwright install chromium` once in `web/e2e`, then
+   `bun run --cwd e2e e2e` from `web/` (about two minutes; it starts its own
+   devnet and app; `SAGITTARIUS_E2E_KEEP=1` keeps their logs).
+6. **Consensus, sync or the node's runtime** (not its command line alone):
    `python3 scripts/devnet.py` (four validators with a killed and restarted
    node, a few minutes), and `python3 scripts/bench.py` when performance
    could change ([baseline](docs/m4-baseline.md)).
-6. **Consensus, safety or the protocol**: the TLC negative controls and
+7. **Consensus, safety or the protocol**: the TLC negative controls and
    witnesses, about 30 seconds: `spec/tla/run.sh nolock broken witness_commit
    witness_fork epochs_nocommit epochs_notruncate witness_epoch_commit
    witness_suffix`. When `spec/tla/` changes, the full set (`spec/tla/run.sh`,
    3 to 4 hours on two cores; CI also runs it nightly).
-7. **New logic**: `cargo mutants` on the files you changed. Each surviving
+8. **New logic**: `cargo mutants` on the files you changed. Each surviving
    mutant gets a test, or a sentence in the description on why it is
    equivalent.
 
@@ -165,7 +186,7 @@ rediscovered argument.
   request rejects it, and it never reaches `main`.
 - A decision that is **left open** on purpose (waiting for evidence, or not
   built yet) merges as `proposed`, and a later pull request accepts it:
-  D-186 waits on its calibration, D-180 to D-182 on the web work.
+  D-186 waits on its calibration.
 - A rejection worth remembering merges as `rejected`, so nobody proposes it
   again without new arguments.
 

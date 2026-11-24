@@ -1,0 +1,18 @@
+{
+  "name": "@sagittarius/e2e",
+  "version": "0.0.1",
+  "description": "End-to-end and accessibility tests of the web app against a devnet (W1.6)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "e2e": "playwright test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.63.0",
+    "@sagittarius/sdk": "workspace:*",
+    "@types/node": "^20",
+    "typescript": "^5"
+  }
+}

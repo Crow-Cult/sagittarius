@@ -1,0 +1,3 @@
+# D-191: one bun workspace; dependencies are installed here.
+node_modules/
+*.tsbuildinfo
