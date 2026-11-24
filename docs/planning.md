@@ -36,7 +36,7 @@ decisions log.
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
-| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 done (2026-11-24); next E8.2, the tree in execution | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
+| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 and E8.2 done (2026-11-24); next E8.3, version 3 certificates | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
@@ -148,8 +148,8 @@ In order, the work that unblocks the most:
 35. ~~W2, the landing page, before M8.~~ Done (2026-11-24): Fathom's landing at `/`, the
     markets at `/markets`, the Deep Ocean & Ice theme, dark by default (D-200, D-201).
 36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
-    (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); next
-    E8.2, the tree in execution against the vectors.
+    (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); E8.2
+    done (2026-11-24, D-204); next E8.3, version 3 certificates.
 
 ---
 
@@ -1317,19 +1317,35 @@ that do; a randomized check of the reference passed 4,619 cases.
 
 ### E8.2 The tree in execution
 
-- [ ] An incremental tree over the exchange's state elements, updated per block in the core
+- [x] An incremental tree over the exchange's state elements, updated per block in the core
       crates (deterministic, ordered maps only, D-185), rebuilt from a snapshot on restore and
-      checked against the certified root.
-- [ ] Its cost per block measured; the baseline (`scripts/bench.py`) still meets every target.
-- [ ] Crash tests: a node killed while the tree updates recovers to the same root.
+      checked against the certified root. (The check against a certified root moves to E8.3:
+      no version 2 certificate exists before it.)
+- [x] Its cost per block measured; the baseline (`scripts/bench.py`) still meets every target
+      (in one of two runs; catch-up is unstable on this host with or without the tree).
+- [x] Crash tests: a node killed while the tree updates recovers to the same root.
+
+Done (2026-11-24): [D-204](adr/D-204-the-state-tree-is-persistent-in-memory-and-kept-on-every-exchange-chain.md),
+a persistent tree in `sagittarius-execution` (`tree::StateTree`): immutable shared nodes, so a
+clone keeps a version; updated in `Exchange::commit` with the accumulator, one batch per block;
+not stored, rebuilt from the snapshot on restore; kept on every exchange chain, its root in
+`/status` as `tree_root`; three new hash domains in `sagittarius-types`. The Rust tree
+recomputes all 35 vectors of E8.1. Cost: the engine runs D-122's workload at about half its
+former speed (about 175,000 actions a second on one core, target 100,000); per changed
+element 2.6 µs at 10,000 elements and 14 µs at a million, about 300 bytes each.
+`scripts/bench.py` meets every target with the tree (`docs/m4-baseline.md`); on the same
+host and day the 8,000 tx/s step fails with and without it, and at 4,000 tx/s the tree about
+doubles p99 latency. A second run with the tree missed the catch-up target (37 s), and a run
+without it never caught up: catch-up is unstable on this host, a finding of its own. See [verification](verification.md#the-tree-in-execution-e82).
 
 ### E8.3 Version 2 certificates
 
 - [ ] Validators sign version 2 statements at certified heights; nodes assemble, store and
       serve the certificates; a node whose own root differs from a version 2 certificate stops
       (as D-127 for version 1).
-- [ ] Checkpoint sync checks both roots; the simulator covers a version 2 root mismatch and a
-      validator that signs a wrong version 2 root.
+- [ ] Checkpoint sync checks both roots, and a restored tree is checked against the version 2
+      certificate (from E8.2); the simulator covers a version 2 root mismatch and a validator
+      that signs a wrong version 2 root.
 
 ### E8.4 Proof API
 

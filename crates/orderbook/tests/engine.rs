@@ -20,6 +20,7 @@ fn bal(x: &Exchange, n: u8, asset: sagittarius_orderbook::AssetId) -> Balance {
 fn check(x: &Exchange) {
     x.audit().expect("invariants hold");
     assert_eq!(x.accumulator(), &x.recompute(&H));
+    assert_eq!(x.tree(), &x.recompute_tree(&H));
     assert_eq!(x.pending(), 0);
 }
 
@@ -536,6 +537,7 @@ fn snapshots_round_trip_and_reject_non_canonical_bytes() {
     let back = Exchange::from_bytes(x.config().clone(), &H, &bytes).unwrap();
     assert_eq!(back.to_bytes(), bytes);
     assert_eq!(back.accumulator(), x.accumulator());
+    assert_eq!(back.tree(), x.tree());
     assert_eq!(back.nonce(&account(1)), 1);
 
     let mut wrong_version = bytes.clone();

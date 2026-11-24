@@ -12,6 +12,8 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
 - the restarted validator recovers and catches up;
 - every node reports the same finalized block at common heights;
 - every node holds the same state certificate at a common certified height (D-127);
+- on the exchange, every node reports the same commitment version 2 tree root
+  once the transactions are in, the SIGKILLed one included (D-202, D-204);
 - the survivors stop cleanly on SIGTERM.
 
 On version 2 (the default, D-174) the chain has 1,000 blocks per epoch, and a
@@ -288,6 +290,13 @@ def same_blocks(nodes):
     return common
 
 
+def same_tree(nodes):
+    """D-204: the same tree root on every node; it changes only with state,
+    so nodes at different heights agree once no transaction is in flight."""
+    roots = {(n.status() or {}).get("tree_root") for n in nodes}
+    return len(roots) == 1 and None not in roots
+
+
 def same_certificates(nodes):
     """D-127: one claim per certified height, on every node."""
     height = min(n.status()["certified"] for n in nodes)
@@ -442,6 +451,9 @@ def scenario(binary, workdir, keep, app, version="2"):
         log(f"v2 caught up; all four agree up to height {common}")
         certified = same_certificates(nodes)
         log(f"all four hold the same state certificate at height {certified}")
+        if app == "exchange":
+            wait("the same tree root on all four", lambda: same_tree(nodes))
+            log(f"all four report tree root {nodes[0].status()['tree_root'][:16]}…")
         if timed and boundary_certificates(nodes):
             log("all four certified the epoch boundary at 1000 with the next set's hash")
 

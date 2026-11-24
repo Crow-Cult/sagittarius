@@ -3,6 +3,9 @@
 //! linear scan for the best one, `u128` arithmetic everywhere). Both must
 //! give the same results and the same canonical state, and the engine must
 //! keep every invariant and an accumulator equal to a full recomputation.
+//! Its commitment version 2 tree (D-202) must equal one built from scratch
+//! and prove, element by element, the model's state; the version kept from
+//! the block before must not change.
 
 mod common;
 
@@ -11,9 +14,10 @@ use std::collections::BTreeMap;
 use common::*;
 use proptest::prelude::*;
 use sagittarius_crypto::Blake3Hasher;
+use sagittarius_execution::tree;
 use sagittarius_orderbook::{
     Action, ActionResult, Admitted, AssetId, Config, End, Exchange, Fill, Limits, MarketId,
-    OrderId, Reason, Side, Tif,
+    OrderId, Reason, Side, Tif, element,
 };
 use sagittarius_types::{AccountId, Encode};
 
@@ -484,6 +488,8 @@ proptest! {
                 engine.advance_nonce(t.sender);
                 *model.nonces.entry(t.sender).or_insert(0) += 1;
             }
+            let kept = engine.tree().clone();
+            let kept_root = kept.root();
             let got = engine.execute(&H, height, &txs);
             let want = model.execute(height, &txs);
             prop_assert_eq!(&got, &want);
@@ -520,6 +526,9 @@ proptest! {
                 prop_assert_eq!(balances, model_balances);
             }
             prop_assert_eq!(engine.accumulator(), &engine.recompute(&H));
+            prop_assert_eq!(engine.tree(), &engine.recompute_tree(&H));
+            prop_assert_eq!(kept.root(), kept_root);
+            check_tree(&engine, &model);
             for r in got.iter().flatten() {
                 let bytes = r.to_canonical_bytes();
                 prop_assert_eq!(&ActionResult::from_bytes(&bytes).unwrap(), r);
@@ -529,5 +538,60 @@ proptest! {
         let restored = Exchange::from_bytes(config, &H, &engine.to_bytes()).unwrap();
         prop_assert_eq!(restored.to_bytes(), engine.to_bytes());
         prop_assert_eq!(restored.accumulator(), engine.accumulator());
+        prop_assert_eq!(restored.tree(), engine.tree());
+    }
+}
+
+/// Every element of the model's state proves present under its key, and
+/// the items it lacks prove absent, against the engine's tree root.
+fn check_tree(engine: &Exchange, model: &Model) {
+    let root = engine.tree().root();
+    let mut want: Vec<Vec<u8>> = Vec::new();
+    want.extend(model.nonces.iter().map(|(a, &n)| element::nonce(a, n)));
+    for (&(a, asset), &(available, locked)) in &model.balances {
+        if available + locked > 0 {
+            want.push(element::balance(
+                &a,
+                asset,
+                u64::try_from(available).unwrap(),
+                u64::try_from(locked).unwrap(),
+            ));
+        }
+    }
+    for (&asset, &total) in &model.supply {
+        if total > 0 {
+            want.push(element::supply(asset, u64::try_from(total).unwrap()));
+        }
+    }
+    for o in &model.orders {
+        want.push(element::order(
+            o.market,
+            o.id,
+            &o.owner,
+            o.side,
+            o.price,
+            o.remaining,
+        ));
+    }
+    assert_eq!(engine.tree().len(), want.len() as u64);
+    for e in &want {
+        let key = element::key(e).unwrap();
+        let proof = engine.tree().prove(&H, key);
+        assert_eq!(
+            tree::verify(&H, &root, key, &proof, element::key),
+            Ok(Some(e.as_slice()))
+        );
+    }
+    // Items the model does not hold: an account that never appears.
+    let stranger = account(0xEE);
+    assert!(!model.nonces.contains_key(&stranger));
+    assert!(!model.balances.keys().any(|(a, _)| *a == stranger));
+    for key in [
+        element::balance(&stranger, AssetId(1), 1, 0),
+        element::nonce(&stranger, 1),
+    ] {
+        let key = element::key(&key).unwrap();
+        let proof = engine.tree().prove(&H, key);
+        assert_eq!(tree::verify(&H, &root, key, &proof, element::key), Ok(None));
     }
 }

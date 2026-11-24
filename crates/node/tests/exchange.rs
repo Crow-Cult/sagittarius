@@ -225,6 +225,8 @@ async fn a_version_2_exchange_reports_block_times() {
     let take_time = take["time"].as_u64().expect("a version 2 block time");
     assert!(started <= ask_time && ask_time < take_time, "{ask} {take}");
     assert!(take_time <= unix_ms() + 500);
+    // Node 3 reports the fill once it has executed the taker's block.
+    committed(&nodes[3], take["id"].as_str().unwrap()).await;
     let (code, trades) = http(nodes[3].api_addr.unwrap(), "GET", "/trades/0", None).await;
     assert_eq!(code, 200, "{trades}");
     let fill = &trades["trades"][0];
@@ -238,4 +240,94 @@ async fn a_version_2_exchange_reports_block_times() {
     for node in nodes {
         node.stop().await.unwrap();
     }
+}
+
+/// E8.2 (D-204): a validator killed mid-load (its task aborted, so only what
+/// storage acknowledged survives) restarts from its newest checkpoint,
+/// replays, keeps executing live blocks, and reports the same commitment
+/// version 2 root as its peers; every store replays to that root, which
+/// equals a tree built from scratch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_validator_killed_mid_load_rebuilds_the_same_tree() {
+    let (alice, bob) = (signer(120), signer(121));
+    let funded = [&alice, &bob].map(|s| account_id(&Blake3Hasher, &s.public_key()));
+    let mut cluster = Cluster::exchange(4, "tree", ExchangeGenesis::devnet(funded, FUNDS, None));
+    cluster.checkpoint_every = 10;
+    let mut nodes = Vec::new();
+    for i in 0..4 {
+        nodes.push(cluster.start(i).await);
+    }
+    reach(&mut nodes[0], 2).await;
+
+    // Alice rests asks through node 0, bob takes some through node 1.
+    let mut nonce = (0u64, 0u64);
+    let mut load = async |nodes: &[NodeHandle], rounds: u64| -> Vec<String> {
+        let mut ids = Vec::new();
+        for _ in 0..rounds {
+            let ask = order(
+                &cluster,
+                &alice,
+                nonce.0,
+                Side::Ask,
+                6_500_000 + nonce.0 % 5,
+                Tif::Gtc,
+            );
+            ids.push(submit(&nodes[0], &ask).await);
+            nonce.0 += 1;
+            let bid = order(&cluster, &bob, nonce.1, Side::Bid, 6_500_002, Tif::Ioc);
+            ids.push(submit(&nodes[1], &bid).await);
+            nonce.1 += 1;
+        }
+        ids
+    };
+    let first = load(&nodes, 8).await;
+    committed(&nodes[0], &first[first.len() / 2]).await;
+    nodes.pop().unwrap().kill().await;
+    let during = load(&nodes, 12).await;
+    committed(&nodes[0], during.last().unwrap()).await;
+
+    let height = nodes[0].status().committed.get();
+    let mut back = cluster.start(3).await;
+    let restarted = back.wait_for(WAIT, |s| s.started).await.expect("started");
+    assert!(restarted.checkpoint > 0, "{restarted:?}");
+    reach(&mut back, height + 2).await;
+    nodes.push(back);
+    // Live blocks after the restart, checked on the restarted node itself.
+    let after = load(&nodes, 6).await;
+    let last = committed(&nodes[3], after.last().unwrap()).await;
+    let last_height = last["height"].as_u64().unwrap();
+
+    // With no more transactions, every node's tree stops changing: equal
+    // roots once each has applied the last one.
+    let mut roots = Vec::new();
+    for node in &mut nodes {
+        let s = node
+            .wait_for(WAIT, |s| s.applied.get() >= last_height + 2)
+            .await
+            .expect("applied the load");
+        roots.push(s.tree_root.expect("the exchange keeps a tree"));
+    }
+    assert!(roots.windows(2).all(|w| w[0] == w[1]), "{roots:?}");
+    let tip = nodes
+        .iter()
+        .map(|n| n.status().committed.get())
+        .min()
+        .unwrap();
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+    for i in 0..4 {
+        for exec in [
+            cluster.replay(i, tip),
+            cluster.replay_from_checkpoint(i, tip),
+        ] {
+            let book = exec.exchange().unwrap();
+            assert_eq!(book.tree().root(), roots[0]);
+            assert_eq!(book.tree(), &book.recompute_tree(&Blake3Hasher));
+        }
+    }
+    let book = cluster.replay(0, tip);
+    let book = book.exchange().unwrap();
+    assert!(book.tree().len() > 4, "orders rest and balances moved");
+    assert_eq!(book.nonce(&funded[0]), 26);
 }

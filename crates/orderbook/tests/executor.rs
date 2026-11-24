@@ -247,3 +247,155 @@ fn restoring_a_snapshot_continues_exactly_like_replay() {
     garbage.state.push(0);
     assert!(refused.restore(&garbage).is_err());
 }
+
+/// A small deterministic generator for the crash test's blocks.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// `blocks` random blocks from alice, bob and the faucet: limit orders on
+/// both sides, IOC takers, cancels of earlier orders, transfers and mints.
+fn random_chain(
+    net: &TestNetwork,
+    seed: u64,
+    blocks: u64,
+) -> (Vec<ValidatedBlock>, Vec<Vec<Action>>) {
+    let mut rng = Rng(seed | 1);
+    let mut actions = Vec::new();
+    let senders = [alice(), bob(), faucet()];
+    let mut nonces = [0u64; 3];
+    let mut placed: [Vec<OrderId>; 3] = Default::default();
+    let payloads: Vec<Vec<Vec<u8>>> = (1..=blocks)
+        .map(|height| {
+            let mut entries = Vec::new();
+            let mut block_actions = Vec::new();
+            for _ in 0..=rng.below(4) {
+                let who = usize::try_from(rng.below(3)).unwrap();
+                let action = match rng.below(10) {
+                    0..=3 => order(
+                        if rng.below(2) == 0 {
+                            Side::Bid
+                        } else {
+                            Side::Ask
+                        },
+                        95 + rng.below(10),
+                        1 + rng.below(3),
+                        if rng.below(3) == 0 {
+                            Tif::Ioc
+                        } else {
+                            Tif::Gtc
+                        },
+                    ),
+                    // One of the sender's own earlier orders, if any.
+                    4..=5 if !placed[who].is_empty() => Action::Cancel {
+                        market: DEVNET_MARKET,
+                        order: placed[who]
+                            [usize::try_from(rng.below(placed[who].len() as u64)).unwrap()],
+                    },
+                    6..=7 => Action::Transfer {
+                        asset: if rng.below(2) == 0 {
+                            DEVNET_BTC
+                        } else {
+                            DEVNET_USDC
+                        },
+                        to: id_of(&senders[usize::try_from(rng.below(3)).unwrap()]),
+                        amount: 1 + rng.below(1_000_000),
+                    },
+                    _ => Action::Mint {
+                        asset: DEVNET_USDC,
+                        to: id_of(&senders[usize::try_from(rng.below(2)).unwrap()]),
+                        amount: 1 + rng.below(1_000_000),
+                    },
+                };
+                if let Action::Place { .. } = action {
+                    let index = u32::try_from(entries.len()).unwrap();
+                    placed[who].push(OrderId::new(height, index, 0));
+                }
+                entries.push(tx(net, &senders[who], nonces[who], vec![action.clone()]));
+                block_actions.push(action);
+                nonces[who] += 1;
+            }
+            actions.push(block_actions);
+            entries
+        })
+        .collect();
+    (net.chain_of(payloads), actions)
+}
+
+/// E8.2 (D-204): a node killed at any point loses its tree with the rest of
+/// its memory and rebuilds it from the newest snapshot and the finalized
+/// blocks above it (D-100, D-85). Restored at every height of a random
+/// chain, or replayed from genesis, the tree's root equals the uninterrupted
+/// run's at every later height, and equals a tree built from scratch.
+#[test]
+fn a_restored_executor_rebuilds_the_tree_to_the_same_root_at_every_height() {
+    let net = network();
+    // (fills, cancels that removed an order, transfers and mints applied)
+    let mut seen = (0, 0, 0);
+    for seed in 1..=6 {
+        let (chain, actions) = random_chain(&net, seed, 30);
+        let mut full = executor(&net);
+        let mut roots = Vec::new();
+        let mut snapshots = Vec::new();
+        for (b, block_actions) in chain.iter().zip(&actions) {
+            let result = full.apply_committed(b).unwrap();
+            for (receipt, action) in receipts(&result).iter().zip(block_actions) {
+                match (receipt, action) {
+                    (ExchangeReceipt::Applied(r), Action::Place { .. }) => {
+                        if let ActionResult::Placed { fills, .. } = &r[0] {
+                            seen.0 += fills.len();
+                        }
+                    }
+                    (ExchangeReceipt::Applied(r), Action::Cancel { .. })
+                        if r[0] == ActionResult::Done =>
+                    {
+                        seen.1 += 1;
+                    }
+                    (ExchangeReceipt::Applied(r), _) if r[0] == ActionResult::Done => {
+                        seen.2 += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let state = full.state();
+            assert_eq!(state.tree(), &state.recompute_tree(&Blake3Hasher));
+            roots.push(state.tree().root());
+            snapshots.push(full.snapshot().unwrap());
+        }
+        assert!(full.state().tree().len() > 5, "seed {seed}: a busy chain");
+        let mut from_genesis = executor(&net);
+        for (b, root) in chain.iter().zip(&roots) {
+            from_genesis.apply_committed(b).unwrap();
+            assert_eq!(&from_genesis.state().tree().root(), root);
+        }
+        for (at, snapshot) in snapshots.iter().enumerate() {
+            let mut restored = executor(&net);
+            restored.restore(snapshot).unwrap();
+            assert_eq!(
+                restored.state().tree().root(),
+                roots[at],
+                "seed {seed} at {at}"
+            );
+            for (b, root) in chain[at + 1..].iter().zip(&roots[at + 1..]) {
+                restored.apply_committed(b).unwrap();
+                assert_eq!(
+                    &restored.state().tree().root(),
+                    root,
+                    "seed {seed} from {at}"
+                );
+            }
+        }
+    }
+    assert!(seen.0 > 20 && seen.1 > 10 && seen.2 > 20, "{seen:?}");
+}

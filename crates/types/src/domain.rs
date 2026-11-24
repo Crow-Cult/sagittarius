@@ -26,10 +26,16 @@ pub enum Domain {
     StateSignature,
     /// A validator's signature on a set change for the next epoch (D-149).
     SetChangeSignature,
+    /// An element's path in the commitment version 2 tree (D-202).
+    StateKey,
+    /// A leaf of the commitment version 2 tree (D-202).
+    StateLeaf,
+    /// An inner node of the commitment version 2 tree (D-202).
+    StateNode,
 }
 
 impl Domain {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -47,6 +53,9 @@ impl Domain {
         Self::StateElement,
         Self::StateSignature,
         Self::SetChangeSignature,
+        Self::StateKey,
+        Self::StateLeaf,
+        Self::StateNode,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -68,6 +77,9 @@ impl Domain {
             Self::StateElement => "sagittarius 2026-11-04 v0 state-element",
             Self::StateSignature => "sagittarius 2026-11-07 v0 state-signature",
             Self::SetChangeSignature => "sagittarius 2026-11-13 v0 set-change-signature",
+            Self::StateKey => "sagittarius 2026-11-24 v0 state-key",
+            Self::StateLeaf => "sagittarius 2026-11-24 v0 state-leaf",
+            Self::StateNode => "sagittarius 2026-11-24 v0 state-node",
         }
     }
 }

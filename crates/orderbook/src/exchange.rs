@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sagittarius_execution::LtHash16;
+use sagittarius_execution::{LtHash16, StateTree};
 use sagittarius_types::{AccountId, Decode, DecodeError, DecodeLimits, Encode, Hasher, Reader};
 
 use crate::action::{Action, Phase};
@@ -84,6 +84,9 @@ pub struct Exchange {
     /// root.
     by_owner: BTreeSet<(AccountId, OrderId)>,
     acc: LtHash16,
+    /// The commitment version 2 tree over the same elements (D-202,
+    /// D-204), updated with the accumulator.
+    tree: StateTree,
     /// Items changed since the last commit, with the element each had then.
     dirty: BTreeMap<Key, Option<Vec<u8>>>,
 }
@@ -105,6 +108,7 @@ impl Exchange {
             open: BTreeMap::new(),
             by_owner: BTreeSet::new(),
             acc: LtHash16::default(),
+            tree: StateTree::new(),
             dirty: BTreeMap::new(),
         }
     }
@@ -239,6 +243,12 @@ impl Exchange {
         &self.acc
     }
 
+    /// The commitment version 2 tree (D-202), as of the last commit. A
+    /// clone keeps this version whatever later blocks change.
+    pub fn tree(&self) -> &StateTree {
+        &self.tree
+    }
+
     /// Changes not yet in the accumulator.
     pub fn pending(&self) -> usize {
         self.dirty.len()
@@ -311,17 +321,40 @@ impl Exchange {
         }
     }
 
-    /// Brings the accumulator up to date with every change since the last
-    /// commit.
+    /// Brings the accumulator and the tree up to date with every change
+    /// since the last commit: one accumulator update and one tree path per
+    /// changed item.
+    ///
+    /// # Panics
+    ///
+    /// Never: every changed item has an element before or after, and every
+    /// element has a key.
     pub fn commit(&mut self, hasher: &impl Hasher) {
+        let mut changes: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(self.dirty.len());
         for (key, old) in std::mem::take(&mut self.dirty) {
-            if let Some(old) = old {
-                self.acc.remove(hasher, &old);
+            let new = self.element(key);
+            if old == new {
+                continue;
             }
-            if let Some(new) = self.element(key) {
-                self.acc.add(hasher, &new);
+            if let Some(old) = &old {
+                self.acc.remove(hasher, old);
             }
+            if let Some(new) = &new {
+                self.acc.add(hasher, new);
+            }
+            let named = new
+                .as_deref()
+                .or(old.as_deref())
+                .expect("a change has an element");
+            let tree_key = element::key(named)
+                .expect("state elements have keys")
+                .to_vec();
+            changes.push((tree_key, new));
         }
+        self.tree.apply(
+            hasher,
+            changes.iter().map(|(k, e)| (k.as_slice(), e.as_deref())),
+        );
     }
 
     fn mint(
@@ -869,6 +902,7 @@ impl Exchange {
         }
         s.dirty.clear();
         s.acc = s.recompute(hasher);
+        s.tree = s.recompute_tree(hasher);
         s.audit().map_err(DecodeError::Invalid)?;
         Ok(s)
     }
@@ -893,6 +927,44 @@ impl Exchange {
             }
         }
         acc
+    }
+
+    /// The tree built from scratch over the contents; equal to
+    /// [`Exchange::tree`] after a commit unless the incremental updates are
+    /// wrong.
+    ///
+    /// # Panics
+    ///
+    /// Never: every element has a key, and keys are distinct.
+    pub fn recompute_tree(&self, hasher: &impl Hasher) -> StateTree {
+        let elements = self.elements();
+        StateTree::build(
+            hasher,
+            elements.iter().map(|e| {
+                (
+                    element::key(e).expect("state elements have keys"),
+                    e.as_slice(),
+                )
+            }),
+        )
+    }
+
+    /// Every state element, in snapshot order.
+    fn elements(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend(self.nonces.iter().map(|(a, &n)| element::nonce(a, n)));
+        out.extend(
+            self.balances
+                .iter()
+                .map(|(&(a, asset), b)| element::balance(&a, asset, b.available, b.locked)),
+        );
+        out.extend(self.supply.iter().map(|(&a, &s)| element::supply(a, s)));
+        out.extend(
+            self.index
+                .keys()
+                .filter_map(|&id| self.element(Key::Order(id))),
+        );
+        out
     }
 
     /// Checks the invariants of `orderbook.md`: conservation of every

@@ -367,6 +367,7 @@ async fn status(State(api): State<Api>) -> Response {
         "committed_id": s.committed_id.map(|id| hex(id.as_bytes())),
         "applied": s.applied.get(),
         "state_root": s.state_root.map(|r| hex(r.as_bytes())),
+        "tree_root": s.tree_root.map(|r| hex(r.as_bytes())),
         "last_voted": s.last_voted.get(),
         "locked_view": s.locked_view.get(),
         "replayed": s.replayed,

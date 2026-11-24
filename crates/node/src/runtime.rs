@@ -192,6 +192,9 @@ pub struct Status {
     pub locked_view: Round,
     pub applied: Height,
     pub state_root: Option<Digest>,
+    /// The commitment version 2 root at `applied` (D-202, D-204), on the
+    /// exchange; not signed before protocol version 3 (D-203).
+    pub tree_root: Option<Digest>,
     pub halted: bool,
     pub journal_failed: bool,
     /// Finalized blocks replayed into the executor at start-up (D-85).
@@ -837,6 +840,7 @@ async fn run(
 
     let epoch = boot.store.epoch().get();
     let follower = boot.consensus.is_none();
+    let tree_root = boot.executor.exchange().map(|e| e.tree().root());
     let mut rt = Runtime {
         consensus: boot.consensus,
         follow: Follow::default(),
@@ -872,6 +876,7 @@ async fn run(
             replayed: boot.replayed,
             checkpoint: boot.checkpoint.get(),
             state_root: boot.last_result.map(|r| r.state_root),
+            tree_root,
             synced_from: synced.map_or(0, Height::get),
             epoch,
             follower,
@@ -2026,6 +2031,7 @@ impl Runtime<'_> {
                 .apply_committed(block)
                 .map_err(|e| NodeError::Execution(e.to_string()))?;
             self.status.state_root = Some(result.state_root);
+            self.status.tree_root = self.executor.exchange().map(|e| e.tree().root());
             self.record_committed(block, &result);
             self.checkpoint(block.height())?;
             self.certify_own(block, &result)?;

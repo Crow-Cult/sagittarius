@@ -17,6 +17,28 @@ pub const BALANCE: u8 = 0x02;
 pub const SUPPLY: u8 = 0x03;
 pub const ORDER: u8 = 0x04;
 
+/// The identity prefix of an element, its key in the commitment version 2
+/// tree (D-202): the tag and what names the item, not what it holds.
+///
+/// ```text
+/// nonce:   0x01 ‖ account                 (33 bytes)
+/// balance: 0x02 ‖ account ‖ asset         (37 bytes)
+/// supply:  0x03 ‖ asset                   (5 bytes)
+/// order:   0x04 ‖ market ‖ OrderId        (19 bytes)
+/// ```
+///
+/// `None` if `element` is not one: an unknown tag, or nothing after the key.
+pub fn key(element: &[u8]) -> Option<&[u8]> {
+    let len = match *element.first()? {
+        NONCE => 1 + 32,
+        BALANCE => 1 + 32 + 4,
+        SUPPLY => 1 + 4,
+        ORDER => 1 + 4 + 14,
+        _ => return None,
+    };
+    (element.len() > len).then(|| &element[..len])
+}
+
 pub fn nonce(account: &AccountId, nonce: u64) -> Vec<u8> {
     let mut out = vec![NONCE];
     account.encode(&mut out);

@@ -199,12 +199,13 @@ need a Merkle commitment (commitment version 2). The snapshot (D-100) gains vers
 nonces, balances, supplies and orders, each `u32`-counted in key order; markets
 and assets come from genesis.
 
-### Commitment version 2 (D-202, D-203)
+### Commitment version 2 (D-202, D-203, D-204)
 
 A compact binary sparse Merkle tree over the same elements, beside the LtHash16 root,
 which stays commitment 1 for snapshot checks (D-136). It proves one element, or that an
 element is absent, against a root a quorum of validators signed. Chains at protocol
-version 3 certify it (D-203); version 2 chains do not have it.
+version 3 certify it (D-203); every exchange chain keeps it (D-204), and earlier versions
+do not sign it.
 
 ```text
 key      = the element's identity prefix:
@@ -259,6 +260,29 @@ independent reference in `tools/vectors/gen.py`: each kind's key, path and leaf;
 of an eleven-element state, including two balances whose paths share 13 bits; proofs of
 presence, of absence at an empty subtree and at another element, three proofs that must
 fail; the root a block later; and a signed version 2 statement.
+`crates/orderbook/tests/commitment_v2.rs` recomputes every entry with the Rust tree.
+
+#### In the engine (E8.2, D-204)
+
+The tree lives in `sagittarius-execution` (`tree::StateTree`), which knows nothing of
+what a key is: it takes `(key, element)` pairs, and its verifier asks for the key of the
+element ending a proof (`element::key` here). Its nodes are immutable and shared, so a
+clone is a version that later blocks leave as it was; the node keeps the tree as of a
+certified height by keeping a clone (E8.4).
+
+- **Per block.** `commit` walks the items changed since the last commit once: the
+  accumulator removes and adds each changed element, and the tree takes the batch,
+  sorted by path, and rehashes only the paths that changed. An item touched in a block
+  but left as it was changes neither.
+- **On restore.** The snapshot format is unchanged: the tree is not stored, and
+  `decode_contents` builds it from the contents the commitment 1 root has just checked.
+  A node that crashes at any point, during a tree update included, loses only memory;
+  the newest snapshot and the finalized blocks above it rebuild the same tree (D-100,
+  D-85). Until version 3 certificates (E8.3), nothing compares a restored tree with a
+  signed root.
+- **Reported, not signed.** The node's `/status` reports `tree_root`, the root at the
+  applied height, on the exchange. Elements change only through transactions, so nodes
+  at different heights report the same root once none is in flight.
 
 ## Application genesis (D-123)
 

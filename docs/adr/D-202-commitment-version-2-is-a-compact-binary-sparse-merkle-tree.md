@@ -11,6 +11,7 @@ supersedes: []
 superseded_by: []
 enforced_by:
   - tools/vectors/gen.py
+  - orderbook/tests/commitment_v2::rust_matches_the_independent_reference
 ---
 
 # D-202: Commitment version 2 is a compact binary sparse Merkle tree over the exchange's elements, keyed by their identity, and its bare root is what validators sign
@@ -83,5 +84,7 @@ reference verifier, the generator catches five (dropping the sibling bound
 only once it checked the bound) and the randomized check three. The sixth, dropping the check that an ending element lies on the asked path,
 changes no outcome: the verifier places siblings by the asked path's bits, so
 an element off it already fails to reach the root. The check stays as defence
-in depth and an early, explicit refusal. The Rust tree (E8.2) adds its tests
-here when it recomputes every vector.
+in depth and an early, explicit refusal. The Rust tree (E8.2, D-204)
+recomputes every vector in `orderbook/tests/commitment_v2.rs`, and its
+verifier refuses the three bad proofs for the same reasons (two that do not
+reach the root, one off the path).

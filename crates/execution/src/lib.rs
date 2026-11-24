@@ -6,6 +6,11 @@
 //! is not certified by consensus (D-19); equal roots at equal heights are a
 //! simulator check, not a protocol rule.
 //!
+//! It also holds what the order book builds its commitments from: the
+//! `LtHash16` accumulator (commitment version 1, D-99) and the persistent
+//! sparse Merkle tree of commitment version 2 with its proofs ([`tree`],
+//! D-202, D-204).
+//!
 //! Deterministic and free of I/O. Depends only on `sagittarius-types`;
 //! hashing and signature checks come through its `Hasher` and `Verifier`
 //! traits.
@@ -18,6 +23,7 @@ mod executor;
 pub mod receipt;
 mod state;
 pub mod system;
+pub mod tree;
 
 pub use body::{Body, BodyLimits, Op};
 pub use executor::{ExecutionError, KvExecutor};
@@ -26,3 +32,4 @@ pub use state::{
     KvState, LANES, LTHASH_BYTES, LtHash16, SNAPSHOT_VERSION, SNAPSHOT_VERSION_SYSTEM,
 };
 pub use system::{SetChangeOutcome, SystemState, set_change_body};
+pub use tree::{ProofError, StateProof, StateTree};
