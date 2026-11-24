@@ -3,6 +3,9 @@
   "private": true,
   "workspaces": ["app", "sdk", "e2e"],
   "scripts": {
+    "dev": "bun run --cwd app dev",
+    "build": "bun run --cwd app build",
+    "start": "bun run --cwd app start",
     "test": "bun run --filter '*' test",
     "typecheck": "bun run --filter '*' typecheck"
   }

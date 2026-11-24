@@ -3,8 +3,8 @@ import Link from "next/link"
 
 import { Button } from "@/components/ui/button"
 
-import { DepthLines } from "@/components/landing/depth-lines"
 import { FinalityFlow } from "@/components/landing/finality-flow"
+import { HeroFibers } from "@/components/landing/hero-fibers"
 import { GITHUB_URL } from "@/components/landing/links"
 import { LiveStrip } from "@/components/landing/live-strip"
 
@@ -114,34 +114,49 @@ function Section({
 export default function LandingPage() {
   return (
     <>
-      <div className="relative overflow-hidden">
-        <DepthLines />
-        <div className="relative mx-auto max-w-6xl px-4 pt-20 pb-12 sm:px-6 lg:pt-28">
-          <p className="text-sm text-primary">Sagittarius devnet</p>
-          <h1 className="mt-4 max-w-3xl font-heading text-4xl leading-tight sm:text-6xl">
-            Keep your keys. Check every step.
-          </h1>
-          <p className="mt-6 max-w-2xl text-lg text-muted-foreground">
-            Fathom is a spot exchange on Sagittarius, a Layer 1 network built
-            for order books. Your key is made and kept in your browser, and
-            every screen shows how far the validators have confirmed what you
-            see.
-          </p>
-          <div className="mt-8 flex flex-wrap gap-3">
-            <Button asChild size="lg">
-              <Link href="/markets">Open the app</Link>
-            </Button>
-            <Button asChild size="lg" variant="outline">
-              <a href={GITHUB_URL}>Read the code</a>
-            </Button>
+      <div className="relative isolate min-h-[calc(100svh-4.25rem)] overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 [mask-image:linear-gradient(to_bottom,black_0%,black_64%,transparent_92%)]"
+        >
+          <HeroFibers />
+        </div>
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_bottom,color-mix(in_oklab,var(--background)_78%,transparent),color-mix(in_oklab,var(--background)_42%,transparent)_46%,transparent_78%)] sm:bg-[linear-gradient(to_right,var(--background)_0%,color-mix(in_oklab,var(--background)_72%,transparent)_28%,transparent_62%)]"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 -bottom-px h-1/2 bg-gradient-to-t from-background from-28% to-transparent"
+        />
+        <div className="relative mx-auto flex min-h-[calc(100svh-4.25rem)] max-w-6xl flex-col justify-center px-4 py-16 sm:px-6">
+          <div className="max-w-xl sm:max-w-2xl">
+            <p className="text-sm text-primary">Sagittarius devnet</p>
+            <h1 className="mt-4 max-w-xl font-heading text-4xl leading-tight sm:text-6xl">
+              Keep your keys. Check every step.
+            </h1>
+            <p className="mt-6 max-w-xl text-lg text-muted-foreground">
+              Fathom is a spot exchange on Sagittarius, a Layer 1 network built
+              for order books. Your key is made and kept in your browser, and
+              every screen shows how far the validators have confirmed what you
+              see.
+            </p>
+            <div className="mt-8 flex flex-wrap gap-3">
+              <Button asChild size="lg">
+                <Link href="/markets">Open the app</Link>
+              </Button>
+              <Button asChild size="lg" variant="outline">
+                <a href={GITHUB_URL}>Read the code</a>
+              </Button>
+            </div>
+            <p className="mt-4 text-sm text-muted-foreground">
+              A devnet: assets are for testing and have no value.
+            </p>
           </div>
-          <p className="mt-4 text-sm text-muted-foreground">
-            A devnet: assets are for testing and have no value.
-          </p>
         </div>
       </div>
 
-      <div className="mx-auto max-w-6xl px-4 sm:px-6">
+      <div className="relative z-10 mx-auto max-w-6xl px-4 pt-4 sm:px-6">
         <LiveStrip />
       </div>
 
