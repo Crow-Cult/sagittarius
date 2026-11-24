@@ -174,7 +174,10 @@ def build(release):
         args.append("--release")
     log("building sagittarius-node")
     subprocess.run(args, cwd=ROOT, check=True)
-    return ROOT / "target" / ("release" if release else "debug") / "sagittarius-node"
+    # Where cargo put it: CARGO_TARGET_DIR when set (relative to the
+    # repository, where cargo ran), else ./target.
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    return target / ("release" if release else "debug") / "sagittarius-node"
 
 
 FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
@@ -493,6 +496,10 @@ def serve(binary, workdir, endpoints):
     ID, command and log, the genesis and the client (faucet) key. A test may
     kill a node and start its command again; this process stops the nodes it
     started on SIGTERM or SIGINT."""
+    # A file left by an earlier run names nodes that are gone.
+    endpoints.unlink(missing_ok=True)
+    if (workdir / "genesis.hex").exists():
+        raise RuntimeError(f"{workdir} already holds a devnet: remove it or choose another --dir")
     nodes, genesis, client = setup(binary, workdir)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
@@ -528,6 +535,8 @@ def serve(binary, workdir, endpoints):
                 node.process.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 node.process.kill()
+        # The nodes it names are gone.
+        endpoints.unlink(missing_ok=True)
     log("stopped")
 
 
@@ -551,6 +560,9 @@ def main():
     if args.serve:
         try:
             serve(binary.resolve(), workdir.resolve(), args.serve.resolve())
+        except Exception as error:  # noqa: BLE001 - report and fail
+            log(f"FAILED: {error}")
+            return 1
         finally:
             if not args.dir:
                 shutil.rmtree(workdir, ignore_errors=True)

@@ -59,6 +59,9 @@ The web track (W1, D-191) is a bun workspace under `web/`: `web/app`, the tradin
 (Next.js, shadcn/ui), and `web/sdk`, `@sagittarius/sdk`, the TypeScript encodings, digests and
 signing, held to the golden vectors (D-192).
 
+To start a devnet and Fathom, the web app, step by step, and to run every check CI runs, see
+[docs/running.md](docs/running.md).
+
 ```sh
 cargo test --workspace --locked                  # the toolchain is pinned in rust-toolchain.toml (D-189)
 cargo clippy --workspace --all-targets --locked -- -D warnings

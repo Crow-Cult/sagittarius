@@ -59,7 +59,8 @@ function stop(child: ChildProcess | undefined) {
 
 export default async function globalSetup() {
   const binary =
-    process.env.SAGITTARIUS_NODE_BINARY ?? join(ROOT, "target/release/sagittarius-node")
+    process.env.SAGITTARIUS_NODE_BINARY ??
+    resolve(ROOT, process.env.CARGO_TARGET_DIR ?? "target", "release/sagittarius-node")
   if (!existsSync(binary)) {
     throw new Error(
       `no node binary at ${binary}: cargo build --release -p sagittarius-node, or set SAGITTARIUS_NODE_BINARY`

@@ -23,7 +23,8 @@ govern each area. The rules here are decided in
   downloads a pinned jar).
 
 Check the setup with `cargo test --workspace --locked` (about ten minutes the
-first time) and `python3 scripts/check_adr.py`.
+first time) and `python3 scripts/check_adr.py`. To run a devnet and the web app
+and use them, follow [docs/running.md](docs/running.md).
 
 ## Branches
 
