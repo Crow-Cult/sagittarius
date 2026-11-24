@@ -964,6 +964,36 @@ what the restore and node tests above cover; the storage crash test
 (`storage/tests/crash::kills_at_every_crash_point_lose_no_vote_and_allow_no_conflict`) still
 covers the store the restore reads.
 
+### Version 3 certificates (E8.3)
+
+| Requirement | Evidence |
+| --- | --- |
+| One slot per height and commitment | `consensus/tests/certify::version_3_certifies_each_commitment_separately`: a validator's votes for both commitments are not a conflict, two tree votes from one validator are; each commitment forms its own certificate; an own tree root that differs is divergence while commitment 1 agrees; a version 2 chain refuses a commitment 2 vote, and no chain a third commitment (`UnknownCommitment`). |
+| A node whose own tree root differs stops | `node/tests/version3::a_follower_whose_tree_root_differs_from_a_certificate_stops`: a relay replaces every commitment 2 certificate in a follower's committed ranges by a valid one over another root and passes commitment 1's; the follower stops with `halted` and "under commitment 2 differs", and the validators carry on. In the simulator, below. |
+| Validators sign, nodes assemble, store and serve both | `node/tests/version3::version_3_certifies_and_serves_both_roots`: four validators certify both roots past height 40; `/certificate/30?commitment=2` on every node verifies, names commitment 1's block and is one claim everywhere; `?commitment=3` is refused; a restarted node keeps both and reports `tree_certified` from its store; the certified tree root is the root a store replays to. |
+| Checkpoint sync checks both roots | `node::checkpoint_sync::tests::a_version_3_checkpoint_carries_the_tree_certificate`: refused without the tree certificate, with one for another height, block or commitment, with a root the restored tree lacks, or with bad signatures, and on version 2 with one; the offer round-trips its encoding. `node/tests/version3::a_validator_far_behind_syncs_a_checkpoint_with_both_certificates`: a validator 160 heights behind syncs a checkpoint carrying both certificates, serves both at that height, then certifies its own trees without stopping; its store replays to the others' tree root. |
+| Storage | `storage/tests/store::certificates_of_both_commitments_are_kept_newest_and_at_snapshots`, `storage/tests/store::a_certified_checkpoint_becomes_the_new_finalized_base` (the tree certificate replaced with the base), `storage/tests/epochs::epoch_proofs_are_kept_and_a_conflicting_one_is_refused` (a tree certificate at a boundary is not the epoch's proof). |
+| The simulator: a root mismatch and a lying validator | `sim/tests/exchange::version_3_certifies_the_tree_root_beside_the_lthash_root` (every node certifies both, each its own root, one block per height); `sim/tests/exchange::a_node_with_a_wrong_tree_root_diverges_under_commitment_2_only` (the only violations are that node's `StateDiverged` under commitment 2; the others certify without it); `sim/tests/exchange::a_validator_that_signs_a_wrong_tree_root_is_outvoted` (`lie-tree`: wrong roots re-signed with its own key never certify, and no honest node diverges); `sim/tests/exchange::the_checker_finds_conflicting_certificates_under_either_commitment`. |
+| Genesis and encodings | `config::genesis::tests::rejects_each_class_of_invalid_genesis` (version 3 needs the exchange; version 4 is refused); `testkit/tests/vectors_v3::rust_matches_independent_python_v3_vectors` and `testkit/tests/vectors_v3::every_v3_golden_encoding_is_the_only_encoding_of_its_value`: the version 3 genesis, commitment 2 votes below and at a boundary, the commitment 2 certificate and a snapshot response carrying it, from `build_v3` in `tools/vectors/gen.py`, each the only encoding of its value. |
+| Real processes | `scripts/devnet.py --protocol-version 3` in CI: after a SIGKILL and restart and a set change, all four hold one commitment 2 claim at a common height, for commitment 1's block, and both certificates at the boundary name the same next set. |
+
+Mutants, each caught: no commitment check on votes and certificates; version 3
+certifying commitment 1 only; one certifier slot per height whatever the commitment
+(`consensus/tests/certify`); the node signing the `LtHash16` root as the tree root, a tree
+certificate stored as commitment 1's, the API ignoring `?commitment`, a stored tree
+certificate not adopted at start, committed ranges carrying no tree certificates, offers
+leaving the tree certificate out (`node/tests/version3`); the restored tree, or the tree
+certificate's height and block, not compared (the checkpoint check's unit test); an
+installed base keeping no tree certificate (`storage/tests/store`); offers decoding a tree
+certificate on version 2 (`testkit/tests/vectors_v3`); the simulator's checker ignoring
+tree certificates (`sim/tests/exchange`). Two survived the first run, ranges without tree
+certificates and the checker, and the follower and checker tests above were written for
+them.
+
+Found on the way: E8.2's `node/tests/exchange::a_validator_killed_mid_load_rebuilds_the_same_tree`
+killed its validator before the node's first checkpoint once in a workspace run, and
+asserted a restore from one; it now waits for the first checkpoint before the kill.
+
 ## Simulator contract
 
 ```text

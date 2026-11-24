@@ -282,6 +282,11 @@ async fn a_validator_killed_mid_load_rebuilds_the_same_tree() {
     };
     let first = load(&nodes, 8).await;
     committed(&nodes[0], &first[first.len() / 2]).await;
+    // Killed after its first checkpoint, so the restart restores one.
+    nodes[3]
+        .wait_for(WAIT, |s| s.checkpoints_written >= 1)
+        .await
+        .unwrap_or_else(|s| panic!("no checkpoint: {s:?}"));
     nodes.pop().unwrap().kill().await;
     let during = load(&nodes, 12).await;
     committed(&nodes[0], during.last().unwrap()).await;

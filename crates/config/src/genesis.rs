@@ -8,7 +8,7 @@ use sagittarius_orderbook::{
 };
 use sagittarius_types::{
     BlockId, BlockValidator, CertVerifier, ChainId, Decode, DecodeError, DecodeLimits, Digest,
-    Domain, Encode, EpochNumber, Height, LimitsError, MAX_VALIDATORS, PROTOCOL_V2,
+    Domain, Encode, EpochNumber, Height, LimitsError, MAX_VALIDATORS, PROTOCOL_V2, PROTOCOL_V3,
     PROTOCOL_VERSION, ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, Round, Timing,
     TimingError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet, ValidatorSetError,
     Verifier, VotingPower, Wire, decode_exact, entries_hash, genesis_id,
@@ -16,8 +16,9 @@ use sagittarius_types::{
 
 /// The highest protocol version this implementation accepts; version 1
 /// adds the application section (D-123), version 2 the epoch length, block
-/// timestamps and payload entry kinds (D-154).
-pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V2;
+/// timestamps and payload entry kinds (D-154), version 3 certificates of
+/// the state tree (D-203), on the exchange only.
+pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V3;
 
 /// The default epoch length in blocks (D-150).
 pub const DEFAULT_EPOCH_LENGTH: u64 = 10_000;
@@ -88,6 +89,9 @@ impl GenesisConfig {
             _ => return Err(GenesisError::EpochLengthPresence(self.protocol_version)),
         }
         match &self.application {
+            Application::KeyValue if self.protocol_version >= PROTOCOL_V3 => {
+                return Err(GenesisError::TreeNeedsExchange);
+            }
             Application::KeyValue => {}
             Application::Exchange(_) if self.protocol_version == PROTOCOL_VERSION => {
                 return Err(GenesisError::ApplicationNeedsVersion1);
@@ -276,6 +280,9 @@ pub enum GenesisError {
     EpochLengthPresence(u16),
     /// Zero, or not a multiple of [`EPOCH_LENGTH_UNIT`].
     EpochLength(Option<u64>),
+    /// Version 3 certifies the exchange's state tree, which the key-value
+    /// application does not have (D-203).
+    TreeNeedsExchange,
 }
 
 impl fmt::Display for GenesisError {
@@ -299,6 +306,9 @@ impl fmt::Display for GenesisError {
                 "epoch length {} is not a positive multiple of {EPOCH_LENGTH_UNIT}",
                 length.unwrap_or(0)
             ),
+            Self::TreeNeedsExchange => {
+                write!(f, "protocol version 3 needs the exchange application")
+            }
         }
     }
 }
@@ -495,8 +505,24 @@ mod tests {
     #[test]
     fn rejects_each_class_of_invalid_genesis() {
         let mut version = config();
-        version.protocol_version = 3;
-        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(3)));
+        version.protocol_version = 4;
+        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(4)));
+        // D-203: version 3 certifies the exchange's state tree.
+        let mut key_value = config();
+        key_value.protocol_version = PROTOCOL_V3;
+        key_value.epoch_length = Some(1_000);
+        assert_eq!(key_value.validate(), Err(GenesisError::TreeNeedsExchange));
+        let v3 = (1..=4)
+            .fold(GenesisConfig::builder(), |b, i| {
+                b.validator(key(i), u64::from(i))
+            })
+            .exchange(exchange())
+            .protocol_version(PROTOCOL_V3)
+            .epoch_length(1_000)
+            .build();
+        let accepted = v3.validate().unwrap();
+        assert!(accepted.context().is_v3());
+        assert_eq!(GenesisConfig::from_bytes(&v3.to_bytes()), Ok(v3));
 
         let mut identity = [0u8; 32];
         identity[0] = 1;

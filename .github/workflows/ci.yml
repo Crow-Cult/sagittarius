@@ -46,6 +46,9 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: python3 scripts/devnet.py
+      # D-203: the same scenario on protocol version 3, both commitments
+      # certified, until new chains default to it (E8.7).
+      - run: python3 scripts/devnet.py --protocol-version 3
       # D-97: the baseline harness keeps working (no targets judged in CI).
       - run: python3 scripts/bench.py --smoke
 

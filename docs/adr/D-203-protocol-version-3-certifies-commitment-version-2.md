@@ -1,7 +1,7 @@
 ---
 id: D-203
 title: Protocol version 3 certifies commitment version 2 beside version 1 at every certified height
-status: proposed
+status: accepted
 date: 2026-11-24
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,15 @@ refines: [D-127, D-154, D-202]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - consensus/tests/certify::version_3_certifies_each_commitment_separately
+  - node/tests/version3::version_3_certifies_and_serves_both_roots
+  - node/tests/version3::a_validator_far_behind_syncs_a_checkpoint_with_both_certificates
+  - node/tests/version3::a_follower_whose_tree_root_differs_from_a_certificate_stops
+  - node::checkpoint_sync::tests::a_version_3_checkpoint_carries_the_tree_certificate
+  - sim/tests/exchange::a_node_with_a_wrong_tree_root_diverges_under_commitment_2_only
+  - sim/tests/exchange::a_validator_that_signs_a_wrong_tree_root_is_outvoted
+  - testkit/tests/vectors_v3::rust_matches_independent_python_v3_vectors
+  - scripts/devnet.py
 ---
 
 # D-203: Protocol version 3 certifies commitment version 2 beside version 1 at every certified height
@@ -41,9 +49,23 @@ forms per commitment, and a node whose own root differs from either stops
 (as D-127). Vote deduplication becomes per height and commitment. Boundary
 claims that prove an epoch change (D-152) stay commitment 1, so D-171's epoch
 links are unchanged. Version 3 requires the exchange application; a
-key-value genesis at version 3 is refused. Genesis accepts version 3 once
-E8.3 builds it; new chains default to it when M8 closes (E8.7). Version 2
-chains keep signing commitment 1 alone.
+key-value genesis at version 3 is refused. New chains default to it when M8
+closes (E8.7). Version 2 chains keep signing commitment 1 alone, and a vote
+or certificate under a commitment a chain does not certify is refused.
+
+Built in E8.3 with three choices (2026-11-24):
+
+- A commitment 2 claim is encoded as commitment 1's: whether it carries the
+  next set's hash depends on the height alone, so at a boundary both claims
+  name the next set. No claim encoding changes.
+- Nodes keep commitment 2 certificates in their own table beside commitment
+  1's, with the same retention; data directories need no migration.
+- A version 3 checkpoint offer (D-130) carries the commitment 2 certificate
+  at its height after the epoch links; the asker checks it under the same
+  set, for the same height and block, and that the tree it rebuilds from the
+  snapshot has the certified root, and stores both. A checkpoint without
+  both is not offered. `/certificate/{height}?commitment=2` serves it, and
+  `/status` reports `tree_certified`.
 
 ## Consequences
 
@@ -56,8 +78,20 @@ chains keep signing commitment 1 alone.
 
 ## Confirmation
 
-Proposed until the pull request that builds it (M8, E8.3) accepts it and
-names its tests: a version 3 chain certifying both commitments in the
-simulator and on the devnet, a node stopping on a commitment 2 mismatch, a
-validator signing a wrong commitment 2 root caught, and a version 2 chain
-unchanged.
+Accepted with E8.3. The certifier keeps one slot per height and commitment:
+votes for both commitments from one validator do not conflict, a tree root
+that differs is divergence while commitment 1 agrees, and a version 2 chain
+refuses commitment 2 (`consensus/tests/certify`). A version 3 cluster
+certifies, stores and serves both roots, keeps them across a restart, and a
+validator far behind syncs a checkpoint carrying both, whose tree root every
+store replays to, and a follower handed valid commitment 2 certificates over
+another root stops while commitment 1 agrees (`node/tests/version3`); the checkpoint check refuses a
+missing tree certificate, one for another height, block or commitment, a
+root the restored tree lacks, and one on a version 2 chain. In the
+simulator a node whose tree root is off finds divergence under commitment 2
+only, and a Byzantine validator signing wrong tree roots is outvoted with no
+honest node diverging (`sim/tests/exchange`). The version 3 wire types match
+the independent Python reference (`testkit/tests/vectors_v3`), and CI runs
+the devnet scenario on version 3, SIGKILL and set change included, checking
+the commitment 2 certificates and the boundary's on every node. Version 2
+chains are unchanged: their vectors, tests and devnet run pass as before.

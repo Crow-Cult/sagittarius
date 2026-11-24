@@ -853,7 +853,9 @@ name = "sagittarius-consensus"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "sagittarius-config",
  "sagittarius-crypto",
+ "sagittarius-orderbook",
  "sagittarius-pacemaker",
  "sagittarius-safety",
  "sagittarius-testkit",

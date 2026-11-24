@@ -39,7 +39,7 @@ pub use cert::{
     Vote,
 };
 pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact};
-pub use context::{PROTOCOL_V2, PROTOCOL_VERSION, ProtocolContext};
+pub use context::{PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
 pub use epoch::{EpochRecord, SetChange, SetChangeStatement, entries_hash};
 pub use interfaces::{
@@ -61,9 +61,10 @@ pub use primitives::{
 pub use quorum::{quorum_threshold, weak_quorum_threshold};
 pub use scheme::{Hasher, SignatureCheck, SignatureError, Signer, Verifier};
 pub use state_cert::{
-    CERTIFY_EVERY, COMMITMENT_LTHASH, EpochLink, MAX_EPOCH_LINKS, MAX_SNAPSHOT_BYTES,
-    SnapshotOffer, SnapshotRequest, SnapshotResponse, StateCertificate, StateClaim, StateStatement,
-    StateVote, VerifiedStateCert, VerifiedStateVote, is_certified_height,
+    CERTIFY_EVERY, COMMITMENT_LTHASH, COMMITMENT_TREE, EpochLink, MAX_EPOCH_LINKS,
+    MAX_SNAPSHOT_BYTES, SnapshotOffer, SnapshotRequest, SnapshotResponse, StateCertificate,
+    StateClaim, StateStatement, StateVote, VerifiedStateCert, VerifiedStateVote, commitments,
+    is_certified_height,
 };
 pub use statement::{ProposalStatement, Statement, TimeoutStatement, VoteStatement};
 pub use transaction::{

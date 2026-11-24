@@ -20,6 +20,8 @@
 //! omit=3                            leave validator 3's vote out of the
 //!                                   QC in its own proposals when the rest
 //!                                   still reach quorum, and re-sign (D-103)
+//! lie-tree                          sign state votes under commitment 2 for
+//!                                   a root one bit off its own (D-203)
 //! ```
 //!
 //! Words combine left to right: `withhold=votes replay=300`.
@@ -193,6 +195,9 @@ pub enum Step {
     /// whenever the remaining signers still reach quorum, then re-sign: an
     /// attempt to make an honest validator look inactive (D-103).
     Omit(usize),
+    /// Re-sign each own commitment 2 state vote for a wrong root: a
+    /// validator that lies about the state tree (D-203).
+    LieTree,
 }
 
 /// A Byzantine program: steps applied left to right, with counters.
@@ -213,6 +218,8 @@ pub struct Stats {
     pub undecodable: u64,
     pub forged: u64,
     pub flooded: u64,
+    /// Commitment 2 votes signed for a wrong root.
+    pub lied: u64,
 }
 
 /// Messages a replaying node remembers.
@@ -297,6 +304,26 @@ impl Program {
                 out
             }
             Step::Omit(victim) => vec![(delay, omit(env, *victim, msg, &mut self.stats))],
+            Step::LieTree => match msg {
+                ConsensusMsg::StateVote(vote)
+                    if vote.claim.commitment == sagittarius_types::COMMITMENT_TREE =>
+                {
+                    let mut claim = vote.claim;
+                    let mut root = *claim.state_root.as_bytes();
+                    root[0] ^= 1;
+                    claim.state_root = sagittarius_types::Digest::new(root);
+                    self.stats.lied += 1;
+                    let lie = sagittarius_types::StateVote::sign(
+                        env.net.signer(env.validator),
+                        *env.net.context(),
+                        vote.epoch,
+                        claim,
+                        vote.voter,
+                    );
+                    vec![(delay, ConsensusMsg::StateVote(lie))]
+                }
+                other => vec![(delay, other)],
+            },
             Step::Flood(copies) => {
                 let copies = (*copies).max(1);
                 self.stats.flooded += u64::from(copies - 1);
@@ -370,6 +397,7 @@ impl std::str::FromStr for Program {
                 "corrupt" => Step::Corrupt(permille(key, value)?),
                 "impersonate" => Step::Impersonate,
                 "omit" => Step::Omit(value.parse().map_err(|_| format!("bad omit `{value}`"))?),
+                "lie-tree" => Step::LieTree,
                 "flood" => Step::Flood(
                     value
                         .parse()
@@ -462,6 +490,7 @@ impl fmt::Display for Program {
                 Step::Impersonate => "impersonate".to_string(),
                 Step::Flood(n) => format!("flood={n}"),
                 Step::Omit(v) => format!("omit={v}"),
+                Step::LieTree => "lie-tree".to_string(),
             })
             .collect();
         f.write_str(&words.join(" "))
@@ -481,6 +510,7 @@ mod tests {
             "split=1,2 corrupt=100 impersonate",
             "flood=50",
             "omit=3",
+            "lie-tree",
         ] {
             let p: Program = text.parse().unwrap();
             assert_eq!(p.to_string(), text);

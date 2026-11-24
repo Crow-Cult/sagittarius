@@ -388,9 +388,68 @@ fn snapshots_are_kept_newest_first_at_finalized_heights() {
     );
 }
 
+/// D-127, D-203: both certificate tables keep the newest
+/// `STATE_CERTS_KEPT` and those at snapshot heights, each on its own, across
+/// reopening.
+#[test]
+fn certificates_of_both_commitments_are_kept_newest_and_at_snapshots() {
+    use sagittarius_storage::STATE_CERTS_KEPT;
+    let net = TestNetwork::new(&[1, 1, 1, 1]);
+    let tmp = TempDir::new("cert-retention");
+    let dir = DataDir::open(tmp.path(), net.context()).unwrap();
+    let open = || BlockDb::open(&dir.blocks_path(), net.block_validator()).unwrap();
+    let chain = net.chain(3);
+    let mut store = open();
+    for block in &chain {
+        store.insert_validated(block.clone()).unwrap();
+    }
+    store
+        .finalize(
+            CommitId::new(1),
+            &ids(&chain[..2]),
+            net.commit_proof(&chain, 1),
+        )
+        .unwrap();
+    store.put_snapshot(Height::new(1), b"s1").unwrap();
+    let count = u64::try_from(STATE_CERTS_KEPT).unwrap() + 5;
+    for h in 1..=count {
+        store.put_state_cert(Height::new(h), b"lt").unwrap();
+        if h % 2 == 1 {
+            store.put_tree_cert(Height::new(h), b"tree").unwrap();
+        }
+    }
+    drop(store);
+    let store = open();
+    let lowest_kept = count - u64::try_from(STATE_CERTS_KEPT).unwrap() + 1;
+    // Height 1 holds the snapshot: both of its certificates stay.
+    assert_eq!(store.state_cert(Height::new(1)), Ok(Some(b"lt".to_vec())));
+    assert_eq!(store.tree_cert(Height::new(1)), Ok(Some(b"tree".to_vec())));
+    assert_eq!(store.state_cert(Height::new(2)), Ok(None));
+    assert_eq!(store.state_cert(Height::new(lowest_kept - 1)), Ok(None));
+    assert!(
+        store
+            .state_cert(Height::new(lowest_kept))
+            .unwrap()
+            .is_some()
+    );
+    // The tree table counts its own entries: half as many were written, so
+    // none above the snapshot was dropped.
+    assert_eq!(store.tree_cert(Height::new(3)), Ok(Some(b"tree".to_vec())));
+    assert_eq!(store.tree_cert(Height::new(4)), Ok(None));
+    assert_eq!(
+        store.latest_tree_cert(),
+        Ok(Some((Height::new(count), b"tree".to_vec())))
+    );
+    assert_eq!(
+        store.latest_state_cert(),
+        Ok(Some((Height::new(count), b"lt".to_vec())))
+    );
+}
+
 /// D-127, D-130: certificates are kept, and a certified checkpoint replaces
 /// the finalized history with a later range, across reopening.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_certified_checkpoint_becomes_the_new_finalized_base() {
     let net = TestNetwork::new(&[1, 1, 1, 1]);
     let tmp = TempDir::new("base");
@@ -411,6 +470,7 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
         .unwrap();
     store.put_snapshot(Height::new(2), b"old").unwrap();
     store.put_state_cert(Height::new(2), b"old cert").unwrap();
+    store.put_tree_cert(Height::new(2), b"old tree").unwrap();
     assert_eq!(
         store.state_cert(Height::new(2)),
         Ok(Some(b"old cert".to_vec()))
@@ -427,19 +487,28 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
                 &net.commit_proof(&chain, 20),
                 Height::new(20),
                 b"s",
-                b"c"
+                b"c",
+                None
             )
             .is_err(),
         "the proof must be for the range's last block"
     );
     assert!(
         store
-            .install_base(&[], range, &proof, Height::new(26), b"s", b"c")
+            .install_base(&[], range, &proof, Height::new(26), b"s", b"c", None)
             .is_err(),
         "the snapshot must be inside the range"
     );
     store
-        .install_base(&[], range, &proof, Height::new(20), b"snap", b"cert")
+        .install_base(
+            &[],
+            range,
+            &proof,
+            Height::new(20),
+            b"snap",
+            b"cert",
+            Some(b"tree"),
+        )
         .unwrap();
     drop(store);
     let mut store = open();
@@ -469,6 +538,12 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
         store.latest_state_cert(),
         Ok(Some((Height::new(20), b"cert".to_vec())))
     );
+    // D-203: the commitment 2 certificate is replaced with the base too.
+    assert_eq!(store.tree_cert(Height::new(2)), Ok(None));
+    assert_eq!(
+        store.latest_tree_cert(),
+        Ok(Some((Height::new(20), b"tree".to_vec())))
+    );
     assert_eq!(store.pending_len(), 0);
     // The chain continues on top of the new base.
     for block in &chain[25..29] {
@@ -485,7 +560,7 @@ fn a_certified_checkpoint_becomes_the_new_finalized_base() {
     // An older range is refused once the store is past it.
     assert!(
         store
-            .install_base(&[], range, &proof, Height::new(20), b"s", b"c")
+            .install_base(&[], range, &proof, Height::new(20), b"s", b"c", None)
             .is_err()
     );
 }

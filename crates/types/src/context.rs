@@ -10,6 +10,10 @@ pub const PROTOCOL_VERSION: u16 = 0;
 /// (D-138) and payload entries carry a kind byte (D-149).
 pub const PROTOCOL_V2: u16 = 2;
 
+/// Version 3 (M8, D-203): validators also certify commitment version 2, the
+/// state tree's root (D-202), at every certified height; the exchange only.
+pub const PROTOCOL_V3: u16 = 3;
+
 /// `chain_id ‖ protocol_version`, prefixed to every signed statement and to
 /// every block-ID preimage, so nothing signed on one chain or version is valid
 /// on another.
@@ -38,6 +42,11 @@ impl ProtocolContext {
     /// Version 2 and later: block timestamps and payload entry kinds.
     pub const fn is_v2(&self) -> bool {
         self.protocol_version >= PROTOCOL_V2
+    }
+
+    /// Version 3 and later: commitment 2 is certified beside commitment 1.
+    pub const fn is_v3(&self) -> bool {
+        self.protocol_version >= PROTOCOL_V3
     }
 }
 

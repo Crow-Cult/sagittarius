@@ -36,7 +36,7 @@ decisions log.
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
-| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 and E8.2 done (2026-11-24); next E8.3, version 3 certificates | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
+| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 to E8.3 done (2026-11-25); next E8.4, the proof API | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
@@ -149,7 +149,8 @@ In order, the work that unblocks the most:
     markets at `/markets`, the Deep Ocean & Ice theme, dark by default (D-200, D-201).
 36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
     (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); E8.2
-    done (2026-11-24, D-204); next E8.3, version 3 certificates.
+    done (2026-11-24, D-204); E8.3 done (2026-11-25, D-203 accepted); next E8.4, the
+    proof API.
 
 ---
 
@@ -1338,14 +1339,27 @@ host and day the 8,000 tx/s step fails with and without it, and at 4,000 tx/s th
 doubles p99 latency. A second run with the tree missed the catch-up target (37 s), and a run
 without it never caught up: catch-up is unstable on this host, a finding of its own. See [verification](verification.md#the-tree-in-execution-e82).
 
-### E8.3 Version 2 certificates
+### E8.3 Version 3 certificates (commitment 2)
 
-- [ ] Validators sign version 2 statements at certified heights; nodes assemble, store and
+- [x] Validators sign version 2 statements at certified heights; nodes assemble, store and
       serve the certificates; a node whose own root differs from a version 2 certificate stops
       (as D-127 for version 1).
-- [ ] Checkpoint sync checks both roots, and a restored tree is checked against the version 2
+- [x] Checkpoint sync checks both roots, and a restored tree is checked against the version 2
       certificate (from E8.2); the simulator covers a version 2 root mismatch and a validator
       that signs a wrong version 2 root.
+
+Done (2026-11-25): [D-203](adr/D-203-protocol-version-3-certifies-commitment-version-2.md)
+accepted. Protocol version 3 (exchange only, opt-in until E8.7): every validator signs a
+commitment 2 claim, the state tree's root, beside commitment 1's at each certified height;
+the certifier keeps a slot per height and commitment; a node stops when its own root differs
+under either. A commitment 2 claim is encoded as commitment 1's, the next set's hash
+included at a boundary. Nodes keep commitment 2 certificates in a `tree_certs` table, serve
+them at `/certificate/{height}?commitment=2` and in committed ranges, and report
+`tree_certified`. A version 3 checkpoint offer carries the commitment 2 certificate after the
+epoch links; the asker checks the rebuilt tree's root against it and stores both. The
+simulator covers a node whose tree root is off and a validator that signs wrong tree roots;
+`tools/vectors/` gains `v3.txt`; CI runs the devnet scenario on version 3 as well. See
+[verification](verification.md#version-3-certificates-e83).
 
 ### E8.4 Proof API
 

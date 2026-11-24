@@ -13,7 +13,7 @@
 //! | `GET /account/{id}/orders?after=H.T.A&limit=N` | | `200 {"orders", "next"}`: resting orders, oldest first |
 //! | `GET /account/{id}/trades?limit=N` | | `200 {"trades", ...}`: the account's newest fills (D-133) |
 //! | `GET /trades/{market}?after=CURSOR&limit=N` | | `200 {"trades", "next", "truncated"}`: fills after the cursor, or the newest (D-134); each fill carries its block's `time` (milliseconds, `null` before version 2) |
-//! | `GET /certificate/{height}` | | `200 {"height", "block_id", "commitment", "state_root", "next_set_hash", "signers", "bytes"}`: the state certificate (D-127), or `404`; `next_set_hash` is set at version 2 boundary heights (D-159), else `null` |
+//! | `GET /certificate/{height}?commitment=1\|2` | | `200 {"height", "block_id", "commitment", "state_root", "next_set_hash", "signers", "bytes"}`: the state certificate (D-127) under commitment 1 (the default) or, on protocol version 3, 2 (D-203), or `404`; `400` for another commitment; `next_set_hash` is set at version 2 boundary heights (D-159), else `null` |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
@@ -119,9 +119,11 @@ pub(crate) enum ApiRequest {
     Validators {
         reply: oneshot::Sender<Option<Value>>,
     },
-    /// D-127: the stored state certificate at a height (canonical bytes).
+    /// D-127: the stored state certificate at a height under a commitment
+    /// (canonical bytes).
     Certificate {
         height: u64,
+        commitment: u8,
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
 }
@@ -379,6 +381,8 @@ async fn status(State(api): State<Api>) -> Response {
         "txs_committed": s.txs_committed,
         "certified": s.certified,
         "state_certs": s.state_certs,
+        "tree_certified": s.tree_certified,
+        "tree_certs": s.tree_certs,
         "synced_from": s.synced_from,
         "epoch": s.epoch,
         "follower": s.follower,
@@ -409,12 +413,26 @@ async fn block(State(api): State<Api>, Path(height): Path<u64>) -> Response {
 }
 
 /// D-127: the state certificate at a certified height: its claim, its
-/// signers by canonical index, and its canonical bytes.
-async fn certificate(State(api): State<Api>, Path(height): Path<u64>) -> Response {
+/// signers by canonical index, and its canonical bytes; under commitment 1,
+/// or 2 when asked (D-203).
+async fn certificate(
+    State(api): State<Api>,
+    Path(height): Path<u64>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let commitment = match param(query.as_deref(), "commitment") {
+        None | Some("1") => sagittarius_types::COMMITMENT_LTHASH,
+        Some("2") => sagittarius_types::COMMITMENT_TREE,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "commitment is 1 or 2"),
+    };
     let (reply, answer) = oneshot::channel();
     if api
         .requests
-        .send(ApiRequest::Certificate { height, reply })
+        .send(ApiRequest::Certificate {
+            height,
+            commitment,
+            reply,
+        })
         .await
         .is_err()
     {
@@ -712,7 +730,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 32] = [
+    let rows: [(&str, &str, &str, u64); 34] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -895,6 +913,18 @@ pub fn render_metrics(s: &Status) -> String {
             s.state_certs,
         ),
         (
+            "tree_certified_height",
+            "gauge",
+            "Highest height with a commitment 2 certificate (D-203).",
+            s.tree_certified,
+        ),
+        (
+            "tree_certificates_total",
+            "counter",
+            "Commitment 2 certificates formed.",
+            s.tree_certs,
+        ),
+        (
             "unhealthy",
             "gauge",
             "1 if halted or the journal failed.",
@@ -983,7 +1013,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 32);
+        assert_eq!(text.lines().count(), 3 * 34);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

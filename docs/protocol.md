@@ -383,8 +383,8 @@ genesis_id    = block_id(GenesisHeader)
 
 The genesis validator set is epoch 0; entries are in ascending ID order and every
 key must pass registration (no weak keys). Genesis validation requires
-`protocol_version` at most 2 (an exchange needs at least 1; an epoch length exactly
-from 2, a positive multiple of 1,000), `delta_ms > 0`, `base_ms >= 4 · delta_ms`,
+`protocol_version` at most 3 (an exchange needs at least 1, and version 3 needs the
+exchange; an epoch length exactly from 2, a positive multiple of 1,000), `delta_ms > 0`, `base_ms >= 4 · delta_ms`,
 `cap_ms >= base_ms`, every limit positive, `max_tx_bytes <= max_payload_bytes`,
 and every limit at or below its protocol maximum: 64 MiB payload, 1,048,576
 transactions per block, 1,024 blocks per sync response. Defaults (decision D-31):
@@ -460,6 +460,20 @@ it becomes pending. A body that does not decode is `Malformed`, and any other ki
 entry too. The boundary claim's `next_set_hash` is the hash of the pending set, or of
 the same validators, for the next epoch.
 
+### Protocol version 3 (D-203)
+
+Version 3 is version 2 with commitment 2 certified: at every certified height each
+validator signs the state tree's root (D-202) beside the `LtHash16` root, and certified
+checkpoints carry both certificates ("State certificates and checkpoint sync" below).
+Nothing else in the encodings changes: the genesis is version 2's with
+`protocol_version` 3, and it must run the exchange, whose state the tree is. Version 3
+is opt-in until M8 closes (E8.7); version 2 chains are unchanged.
+
+```text
+StateClaim (commitment 2) = height ‖ block_id ‖ 0x02 ‖ tree root [32] ‖ next_set_hash (boundary heights)
+SnapshotOffer v3          = SnapshotOffer v2 ‖ tree_certificate StateCertificate
+```
+
 ### Toy transactions (decision D-17)
 
 Payload entries are opaque to consensus. The MVP executor reads each entry as:
@@ -529,7 +543,8 @@ StateCertificate = epoch u64 ‖ StateClaim ‖ signers SignerBitmap ‖ proof  
 SnapshotRequest  = request_id u64 ‖ above u64 ‖ epoch u64 (version 2, D-171)
 SnapshotResponse = request_id u64 ‖ (0x00 | 0x01 ‖ StateCertificate ‖ snapshot Bytes
                    ‖ blocks Vec<Block> ‖ tip_qc QuorumCertificate
-                   ‖ epochs Vec<EpochLink> (version 2, at most 1,024))
+                   ‖ epochs Vec<EpochLink> (version 2, at most 1,024)
+                   ‖ tree_certificate StateCertificate (version 3, D-203))
 EpochLink        = StateCertificate (at a boundary) ‖ next validators Vec<ValidatorEntry>
 ```
 
@@ -541,11 +556,15 @@ differs (D-127). Commitment 1 is the state root `BLAKE3(StateRoot, height ‖
 block_id ‖ accumulator)` of D-99 and D-124 (D-129). Commitment 2 (D-202) is the
 root of the sparse Merkle tree over the exchange's elements (`orderbook.md`),
 bare: the statement already names the height and the block. On protocol version 3
-(D-203, from M8's E8.3) every validator signs both claims at each certified height,
-one certificate per commitment; version 2 chains sign commitment 1 only, and the
-boundary claims that prove epoch changes (D-152) stay commitment 1. Votes for a height already
+(D-203) every validator signs both claims at each certified height, one certificate
+per commitment; a node whose own root differs under either stops. A claim is encoded
+the same way under either commitment, the next set's hash included at a boundary on
+both; the boundary claims that prove epoch changes (D-152) are commitment 1's. Earlier
+versions certify commitment 1 only, and a vote or certificate under a commitment the
+chain does not certify is refused. Votes for a height and commitment already
 certified, more than 1,000 heights ahead of the node, or a second vote from one
-validator for one height are dropped. Nothing here feeds the reducer, so the
+validator for one height and commitment are dropped; one vote per commitment is not a
+conflict. Nothing here feeds the reducer, so the
 safety argument and the TLA+ model are unchanged; a certificate's trust is a
 quorum's, exactly as a QC's.
 
@@ -569,6 +588,12 @@ ends at the boundary, with its bridge, when the checkpoint is one), and records
 the epochs with the new base in one transaction. A checkpoint at a boundary
 leaves it at the start of the next epoch, rooted at the closing block. It
 refuses a link that contradicts an epoch it already holds.
+
+On version 3 chains the offer also carries the commitment 2 certificate at the
+checkpoint's height (D-203), and a checkpoint without one is not offered. The
+asker checks it under the same set, for the same height and block, and that the
+tree it rebuilds from the snapshot (`orderbook.md`, "In the engine") has the
+certified root; it stores both certificates with the new base.
 
 ### Transport (D-75 to D-77)
 

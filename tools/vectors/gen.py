@@ -31,6 +31,7 @@ ORDERBOOK_OUTPUT = ROOT / "crates/orderbook/tests/vectors/orderbook.txt"
 ZIP215_OUTPUT = ROOT / "crates/crypto/tests/vectors/zip215.txt"
 # M8, E8.1 (D-202): read by the Rust tests from E8.2 and the SDK from E8.5.
 COMMITMENT_V2_OUTPUT = ROOT / "crates/orderbook/tests/vectors/commitment_v2.txt"
+V3_OUTPUT = ROOT / "crates/testkit/tests/vectors/v3.txt"
 
 CONTEXTS = {
     "validator-id": "sagittarius 2026-10-30 v0 validator-id",
@@ -566,6 +567,23 @@ def build_v2():
     return out
 
 
+def scenario_exchange_genesis():
+    """The order-book scenario's exchange as a genesis section (D-123): BTC
+    and USDC, the BTC/USDC market, A holding 1,000,000 BTC units and B
+    100,000,000 USDC units, fees to F, no faucet."""
+    a, b, fees = bytes([0x0A]) * 32, bytes([0x0B]) * 32, bytes([0x0F]) * 32
+    btc, usdc = 0, 1
+    return (
+        sequence([u32(btc) + byte_string(b"BTC") + u8(8), u32(usdc) + byte_string(b"USDC") + u8(6)])
+        + sequence(
+            [u32(0) + u32(btc) + u32(usdc) + u64(10_000) + u64(1) + u64(1) + u16(10) + u16(20)]
+        )
+        + sequence([a + u32(btc) + u64(1_000_000), b + u32(usdc) + u64(100_000_000)])
+        + fees
+        + option(None)
+    )
+
+
 def build_orderbook():
     """docs/orderbook.md (D-111 to D-118): encodings, state elements, and one
     block worked by hand: two asks, one of them post-only, swept by a bid
@@ -678,15 +696,7 @@ def build_orderbook():
 
     # D-123: the same exchange as a protocol version 1 genesis (no faucet),
     # over the version 0 vectors' validators (seeds 1..4, powers 1..4).
-    exchange = (
-        sequence([u32(btc) + byte_string(b"BTC") + u8(8), u32(usdc) + byte_string(b"USDC") + u8(6)])
-        + sequence(
-            [u32(0) + u32(btc) + u32(usdc) + u64(10_000) + u64(1) + u64(1) + u16(10) + u16(20)]
-        )
-        + sequence([a + u32(btc) + u64(1_000_000), b + u32(usdc) + u64(100_000_000)])
-        + fees
-        + option(None)
-    )
+    exchange = scenario_exchange_genesis()
     emit("ob_exchange_genesis", exchange)
     validators = []
     for seed in range(1, 5):
@@ -1008,6 +1018,72 @@ def smt_verify(root, key, siblings, terminal):
     return None
 
 
+def build_v3():
+    """Protocol version 3 (D-203): the genesis (the exchange, epoch length
+    1,000), state votes under commitment 2 below and at a boundary (the
+    claim is encoded as commitment 1's, the next set's hash included at the
+    boundary), the commitment 2 certificate, and a snapshot response whose
+    offer carries it after the epoch links."""
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    validators = []
+    for seed in range(1, 5):
+        sk, pk = keypair(seed)
+        validators.append({"id": h("validator-id", pk), "pk": pk, "power": seed, "sk": sk})
+    validators.sort(key=lambda v: v["id"])
+    entries = [v["id"] + v["pk"] + u64(v["power"]) for v in validators]
+    timing = u64(250) + u64(1000) + u64(30000)
+    limits = u32(65536) + u32(10000) + u32(4194304) + u32(64)
+    config = (
+        u16(3) + sequence(entries) + timing + limits + u8(1) + scenario_exchange_genesis()
+        + u64(1000)
+    )
+    chain_id = h("protocol-config", config)
+    context = chain_id + u16(3)
+    emit("genesis_config", config)
+    emit("chain_id", chain_id)
+    emit("context", context)
+
+    block = bytes([0x44]) * 32
+    lthash_root = bytes([0x33]) * 32
+    tree_root = bytes([0x55]) * 32
+    next_set_hash = h("validator-set", u64(1) + sequence(entries))
+
+    def claim(height, commitment, root):
+        extra = next_set_hash if height % 1000 == 0 else b""
+        return u64(height) + block + u8(commitment) + root + extra
+
+    for height in (990, 1000):
+        c = claim(height, 2, tree_root)
+        statement = context + u64(0) + c
+        signature = sign(validators[0]["sk"], "state-signature", statement)
+        emit(f"tree_statement_{height}", statement)
+        emit(f"msg_tree_vote_{height}", u8(8) + u64(0) + c + validators[0]["id"] + signature)
+
+    every = u128((1 << len(validators)) - 1)
+
+    def certificate(c):
+        statement = context + u64(0) + c
+        signatures = [sign(v["sk"], "state-signature", statement) for v in validators]
+        return u64(0) + c + every + b"\x00" + b"".join(signatures)
+
+    lthash_cert = certificate(claim(1000, 1, lthash_root))
+    tree_cert = certificate(claim(1000, 2, tree_root))
+    emit("tree_certificate_1000", tree_cert)
+    # The offer: commitment 1's certificate, a snapshot, no blocks, a tip QC
+    # for view 1, no epoch links, then commitment 2's certificate.
+    vote_statement = context + u64(0) + u64(1) + block
+    qc = u64(0) + u64(1) + block + every + b"\x00" + b"".join(
+        sign(v["sk"], "vote-signature", vote_statement) for v in validators
+    )
+    offer = lthash_cert + byte_string(b"snapshot") + sequence([]) + qc + sequence([]) + tree_cert
+    emit("msg_snapshot_response_v3", u8(10) + u64(6) + b"\x01" + offer)
+    return out
+
+
 def build_commitment_v2():
     """docs/orderbook.md, "Commitment version 2" (D-202): keys, paths and
     leaves of each element kind, the root of a small state, proofs of
@@ -1183,6 +1259,7 @@ def main():
         (ORDERBOOK_OUTPUT, build_orderbook()),
         (ZIP215_OUTPUT, build_zip215()),
         (COMMITMENT_V2_OUTPUT, build_commitment_v2()),
+        (V3_OUTPUT, build_v3()),
     ):
         text = render(vectors)
         if not args.check:

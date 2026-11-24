@@ -266,6 +266,12 @@ fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
     db.put_state_cert(Height::new(990), b"not a boundary")
         .unwrap();
     assert_eq!(db.epoch_link(E0).unwrap(), None);
+    // D-203: a commitment 2 certificate at the boundary is not the proof.
+    db.put_tree_cert(Height::new(1_000), b"tree").unwrap();
+    assert_eq!(
+        db.tree_cert(Height::new(1_000)).unwrap(),
+        Some(b"tree".to_vec())
+    );
     db.put_state_cert(Height::new(1_000), b"boundary").unwrap();
     assert_eq!(
         db.epoch_link(E0).unwrap(),
@@ -274,7 +280,7 @@ fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
     );
     db.begin_epoch(world.entries()).unwrap();
     let (cert, next) = db.epoch_link(E0).unwrap().unwrap();
-    assert_eq!(cert, b"boundary");
+    assert_eq!(cert, b"boundary", "commitment 1's, not commitment 2's");
     assert_eq!(next, world.entries());
     assert_eq!(db.epoch_link(E1).unwrap(), None);
 
@@ -290,7 +296,8 @@ fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
             &world.epoch_1_proof(),
             Height::new(1_001),
             b"s",
-            b"c"
+            b"c",
+            None
         )
         .unwrap_err(),
         DbError::ConflictingEpoch(E0)
@@ -305,7 +312,8 @@ fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
             &world.epoch_1_proof(),
             Height::new(1_001),
             b"s",
-            b"c"
+            b"c",
+            None
         )
         .unwrap_err(),
         DbError::ConflictingEpoch(E0)
@@ -320,7 +328,8 @@ fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
             &world.epoch_1_proof(),
             Height::new(1_001),
             b"s",
-            b"c"
+            b"c",
+            None
         )
         .unwrap_err(),
         DbError::UnknownEpoch(e2)
@@ -340,6 +349,7 @@ fn epoch_proofs_are_kept_and_a_conflicting_one_is_refused() {
         Height::new(1_001),
         b"s",
         b"c",
+        None,
     )
     .unwrap();
     assert_eq!(db.finalized_tip().unwrap().0, Height::new(1_001));

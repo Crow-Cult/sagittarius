@@ -278,10 +278,12 @@ certified height by keeping a clone (E8.4).
   `decode_contents` builds it from the contents the commitment 1 root has just checked.
   A node that crashes at any point, during a tree update included, loses only memory;
   the newest snapshot and the finalized blocks above it rebuild the same tree (D-100,
-  D-85). Until version 3 certificates (E8.3), nothing compares a restored tree with a
-  signed root.
-- **Reported, not signed.** The node's `/status` reports `tree_root`, the root at the
-  applied height, on the exchange. Elements change only through transactions, so nodes
+  D-85). On protocol version 3 a checkpoint's restored tree must have the root of the
+  commitment 2 certificate that comes with it, and every node compares its own root
+  with each commitment 2 certificate (D-203).
+- **Reported, and signed on version 3.** The node's `/status` reports `tree_root`, the
+  root at the applied height, on the exchange, and `tree_certified`, the highest height
+  with a commitment 2 certificate; `/certificate/{height}?commitment=2` serves it. Elements change only through transactions, so nodes
   at different heights report the same root once none is in flight.
 
 ## Application genesis (D-123)

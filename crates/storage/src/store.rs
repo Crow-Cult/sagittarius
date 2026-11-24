@@ -12,6 +12,7 @@
 //! | `meta` | `"tip"` | `height u64 ‖ block ID` |
 //! | `snapshots` | height | executor snapshot bytes (D-100), newest two |
 //! | `state_certs` | height | `StateCertificate` (D-127), the newest [`STATE_CERTS_KEPT`] and those at snapshot heights |
+//! | `tree_certs` | height | `StateCertificate` under commitment 2 (protocol version 3, D-203), kept like `state_certs` |
 //!
 //! A finality batch is one durable transaction; inserting a block, indexing
 //! a QC, and pruning are not forced to disk (losing them costs liveness only,
@@ -46,6 +47,8 @@ const FINALIZED: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("finaliz
 const PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("proofs");
 const SNAPSHOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("snapshots");
 const STATE_CERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("state_certs");
+/// D-203: commitment 2 certificates, beside commitment 1's.
+const TREE_CERTS: TableDefinition<u64, &[u8]> = TableDefinition::new("tree_certs");
 /// Epoch records (E6.1, D-160) by epoch number, from the first handoff on
 /// (D-165): each epoch's set and, once ended, its closing block.
 const EPOCHS: TableDefinition<u64, &[u8]> = TableDefinition::new("epochs");
@@ -248,6 +251,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
             txn.open_table(PROOFS).map_err(engine)?;
             txn.open_table(SNAPSHOTS).map_err(engine)?;
             txn.open_table(STATE_CERTS).map_err(engine)?;
+            txn.open_table(TREE_CERTS).map_err(engine)?;
             txn.open_table(EPOCHS).map_err(engine)?;
             txn.open_table(EPOCH_PROOFS).map_err(engine)?;
         }
@@ -727,6 +731,27 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
                 wire.is_v2() && *l > 0 && height.get() > 0 && height.get().is_multiple_of(*l)
             })
             .map(|l| height.get() / l - 1);
+        self.put_cert(STATE_CERTS, closes, height, bytes)
+    }
+
+    /// Stores a commitment 2 certificate's bytes (protocol version 3, D-203)
+    /// as [`BlockDb::put_state_cert`] stores commitment 1's, with the same
+    /// retention; an epoch's proof stays commitment 1's.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn put_tree_cert(&mut self, height: Height, bytes: &[u8]) -> Result<(), DbError> {
+        self.put_cert(TREE_CERTS, None, height, bytes)
+    }
+
+    fn put_cert(
+        &mut self,
+        certs: TableDefinition<'static, u64, &'static [u8]>,
+        closes: Option<u64>,
+        height: Height,
+        bytes: &[u8],
+    ) -> Result<(), DbError> {
         self.write(Durability::Immediate, |txn| {
             if let Some(epoch) = closes {
                 txn.open_table(EPOCH_PROOFS)
@@ -734,7 +759,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
                     .insert(epoch, bytes)
                     .map_err(engine)?;
             }
-            let mut table = txn.open_table(STATE_CERTS).map_err(engine)?;
+            let mut table = txn.open_table(certs).map_err(engine)?;
             table.insert(height.get(), bytes).map_err(engine)?;
             let snapshots: std::collections::BTreeSet<u64> = txn
                 .open_table(SNAPSHOTS)
@@ -763,8 +788,25 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     ///
     /// If the engine fails.
     pub fn state_cert(&self, height: Height) -> Result<Option<Vec<u8>>, DbError> {
+        self.cert_at(STATE_CERTS, height)
+    }
+
+    /// The stored commitment 2 certificate bytes at `height` (D-203).
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn tree_cert(&self, height: Height) -> Result<Option<Vec<u8>>, DbError> {
+        self.cert_at(TREE_CERTS, height)
+    }
+
+    fn cert_at(
+        &self,
+        certs: TableDefinition<'static, u64, &'static [u8]>,
+        height: Height,
+    ) -> Result<Option<Vec<u8>>, DbError> {
         let read = self.db.begin_read().map_err(engine)?;
-        let table = read.open_table(STATE_CERTS).map_err(engine)?;
+        let table = read.open_table(certs).map_err(engine)?;
         Ok(table
             .get(height.get())
             .map_err(engine)?
@@ -777,8 +819,24 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     ///
     /// If the engine fails.
     pub fn latest_state_cert(&self) -> Result<Option<(Height, Vec<u8>)>, DbError> {
+        self.latest_cert(STATE_CERTS)
+    }
+
+    /// The newest stored commitment 2 certificate, with its height (D-203).
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn latest_tree_cert(&self) -> Result<Option<(Height, Vec<u8>)>, DbError> {
+        self.latest_cert(TREE_CERTS)
+    }
+
+    fn latest_cert(
+        &self,
+        certs: TableDefinition<'static, u64, &'static [u8]>,
+    ) -> Result<Option<(Height, Vec<u8>)>, DbError> {
         let read = self.db.begin_read().map_err(engine)?;
-        let table = read.open_table(STATE_CERTS).map_err(engine)?;
+        let table = read.open_table(certs).map_err(engine)?;
         let last = table.last().map_err(engine)?;
         Ok(last.map(|(h, b)| (Height::new(h.value()), b.value().to_vec())))
     }
@@ -867,7 +925,9 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     /// Replaces the finalized history with a certified checkpoint (D-130):
     /// `blocks`, a contiguous finalized range whose last block `proof`
     /// proves final, becomes the whole finalized chain; `snapshot` (at
-    /// `snapshot_height`, inside the range) and `cert` are stored with it.
+    /// `snapshot_height`, inside the range) and `cert` are stored with it,
+    /// and on protocol version 3 `tree_cert`, the commitment 2 certificate
+    /// at the same height (D-203).
     /// Everything older, pending blocks, and other snapshots and
     /// certificates are dropped, in one durable transaction.
     ///
@@ -880,6 +940,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
     /// tip, does not reach above the current tip, or the engine fails; for
     /// `epochs` as [`DbError::ConflictingEpoch`] or [`DbError::UnknownEpoch`]
     /// say. The epochs (D-171) are recorded in the same transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_base(
         &mut self,
         epochs: &[EpochLinkRecord],
@@ -888,6 +949,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
         snapshot_height: Height,
         snapshot: &[u8],
         cert: &[u8],
+        tree_cert: Option<&[u8]>,
     ) -> Result<(), DbError> {
         let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
             return Err(DbError::NotRetained {
@@ -929,7 +991,7 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
                 .map_err(engine)?
                 .retain(|_, _| false)
                 .map_err(engine)?;
-            for table in [PROOFS, SNAPSHOTS, STATE_CERTS] {
+            for table in [PROOFS, SNAPSHOTS, STATE_CERTS, TREE_CERTS] {
                 txn.open_table(table)
                     .map_err(engine)?
                     .retain(|_, _| false)
@@ -953,6 +1015,12 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
                 .map_err(engine)?
                 .insert(snapshot_height.get(), cert)
                 .map_err(engine)?;
+            if let Some(tree_cert) = tree_cert {
+                txn.open_table(TREE_CERTS)
+                    .map_err(engine)?
+                    .insert(snapshot_height.get(), tree_cert)
+                    .map_err(engine)?;
+            }
             txn.open_table(META)
                 .map_err(engine)?
                 .insert(TIP, tip_record.as_slice())

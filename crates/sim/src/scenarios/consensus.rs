@@ -273,10 +273,21 @@ pub enum Violation {
     RootMismatch { height: usize, a: usize, b: usize },
     /// The executor refused a finalized block (out of order or conflicting).
     ExecutionFailed { node: usize, detail: String },
-    /// A node's own state root differs from a certificate (D-127).
-    StateDiverged { node: usize, height: u64 },
-    /// Two nodes hold different state certificates for one height.
-    CertificateConflict { height: u64, a: usize, b: usize },
+    /// A node's own state root differs from a certificate (D-127), under
+    /// commitment 1, or 2 on protocol version 3 (D-203).
+    StateDiverged {
+        node: usize,
+        height: u64,
+        commitment: u8,
+    },
+    /// Two nodes hold different state certificates for one height and
+    /// commitment.
+    CertificateConflict {
+        height: u64,
+        commitment: u8,
+        a: usize,
+        b: usize,
+    },
     /// The exchange broke an engine invariant after a block (D-126).
     BrokenBook {
         node: usize,
@@ -430,6 +441,14 @@ pub struct ConsensusNode<'a> {
     certifies: bool,
     certifier: sagittarius_consensus::StateCertifier,
     pub certified: BTreeMap<u64, sagittarius_types::StateClaim>,
+    /// D-203: on protocol version 3, the commitment 2 claims certified so
+    /// far, and the tree root after each applied height (index 0 is
+    /// height 1).
+    pub tree_certified: BTreeMap<u64, sagittarius_types::StateClaim>,
+    pub tree_roots: Vec<Digest>,
+    /// A fault for tests: this node's commitment 2 root is off by one bit,
+    /// as a tree that is not deterministic would be (D-203).
+    pub tree_fault: bool,
     outgoing_votes: Vec<sagittarius_types::StateVote>,
 }
 
@@ -476,6 +495,9 @@ impl<'a> ConsensusNode<'a> {
             ),
             certifier: sagittarius_consensus::StateCertifier::new(),
             certified: BTreeMap::new(),
+            tree_certified: BTreeMap::new(),
+            tree_roots: Vec::new(),
+            tree_fault: false,
             outgoing_votes: Vec::new(),
         }
     }
@@ -1301,33 +1323,44 @@ impl<'a> ConsensusNode<'a> {
             return;
         }
         let net = self.parts.net;
-        let claim = sagittarius_types::StateClaim {
-            height: block.height(),
-            block_id: block.id(),
-            commitment: sagittarius_types::COMMITMENT_LTHASH,
-            state_root: result.state_root,
-            // D-152: the set execution chose for the next epoch.
-            next_set_hash: self.executor.boundary_set_hash(block.height()),
-        };
-        // D-151 B3: signed for the block's epoch, by a member of its set.
-        let epoch = block.header().epoch;
-        if self
-            .epoch_validator(epoch)
-            .is_none_or(|v| v.certs().set().index_of(&net.id(self.validator)).is_none())
-        {
-            return;
+        // D-203: commitment 1, and from version 3 commitment 2.
+        for &commitment in sagittarius_types::commitments(net.context()) {
+            let state_root = if commitment == sagittarius_types::COMMITMENT_TREE {
+                let Some(&root) = self.tree_roots.last() else {
+                    return;
+                };
+                root
+            } else {
+                result.state_root
+            };
+            let claim = sagittarius_types::StateClaim {
+                height: block.height(),
+                block_id: block.id(),
+                commitment,
+                state_root,
+                // D-152: the set execution chose for the next epoch.
+                next_set_hash: self.executor.boundary_set_hash(block.height()),
+            };
+            // D-151 B3: signed for the block's epoch, by a member of its set.
+            let epoch = block.header().epoch;
+            if self
+                .epoch_validator(epoch)
+                .is_none_or(|v| v.certs().set().index_of(&net.id(self.validator)).is_none())
+            {
+                return;
+            }
+            let vote = sagittarius_types::StateVote::sign(
+                net.signer(self.validator),
+                *net.context(),
+                epoch,
+                claim,
+                net.id(self.validator),
+            );
+            let outcome = self.certifier.own(claim);
+            self.on_certified(outcome);
+            self.outgoing_votes.push(vote);
+            self.on_state_vote(&vote);
         }
-        let vote = sagittarius_types::StateVote::sign(
-            net.signer(self.validator),
-            *net.context(),
-            epoch,
-            claim,
-            net.id(self.validator),
-        );
-        let outcome = self.certifier.own(claim);
-        self.on_certified(outcome);
-        self.outgoing_votes.push(vote);
-        self.on_state_vote(&vote);
     }
 
     fn on_state_vote(&mut self, vote: &sagittarius_types::StateVote) {
@@ -1347,13 +1380,18 @@ impl<'a> ConsensusNode<'a> {
         match outcome {
             sagittarius_consensus::Certified::Nothing => {}
             sagittarius_consensus::Certified::Formed(cert) => {
-                self.certified
-                    .insert(cert.claim().height.get(), *cert.claim());
+                let claim = *cert.claim();
+                if claim.commitment == sagittarius_types::COMMITMENT_TREE {
+                    self.tree_certified.insert(claim.height.get(), claim);
+                } else {
+                    self.certified.insert(claim.height.get(), claim);
+                }
             }
             sagittarius_consensus::Certified::Diverged { ours, .. } => {
                 self.violations.push(Violation::StateDiverged {
                     node: self.index,
                     height: ours.height.get(),
+                    commitment: ours.commitment,
                 });
             }
         }
@@ -1394,6 +1432,15 @@ impl<'a> ConsensusNode<'a> {
                     });
                 }
                 self.roots.push(result.state_root);
+                if let Some(exchange) = self.executor.exchange() {
+                    let mut root = exchange.tree().root();
+                    if self.tree_fault {
+                        let mut bytes = *root.as_bytes();
+                        bytes[0] ^= 1;
+                        root = Digest::new(bytes);
+                    }
+                    self.tree_roots.push(root);
+                }
                 self.certify_own(&block, &result);
                 self.ledger.push(block);
                 Some(result)
@@ -1598,21 +1645,39 @@ pub(crate) fn epoch_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
     out
 }
 
-/// Pairs of nodes holding different certified claims at one height (D-127).
+/// A node's certified claims under `commitment`.
+fn claims<'n>(
+    node: &'n ConsensusNode<'_>,
+    commitment: u8,
+) -> &'n BTreeMap<u64, sagittarius_types::StateClaim> {
+    if commitment == sagittarius_types::COMMITMENT_TREE {
+        &node.tree_certified
+    } else {
+        &node.certified
+    }
+}
+
+/// Pairs of nodes holding different certified claims at one height (D-127),
+/// under either commitment (D-203).
 pub(crate) fn certificate_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
     let mut out = Vec::new();
-    for (i, x) in nodes.iter().enumerate() {
-        for y in nodes.iter().skip(i + 1) {
-            if let Some((&height, _)) = x
-                .certified
-                .iter()
-                .find(|(h, c)| y.certified.get(h).is_some_and(|d| d != *c))
-            {
-                out.push(Violation::CertificateConflict {
-                    height,
-                    a: x.index,
-                    b: y.index,
-                });
+    for commitment in [
+        sagittarius_types::COMMITMENT_LTHASH,
+        sagittarius_types::COMMITMENT_TREE,
+    ] {
+        for (i, x) in nodes.iter().enumerate() {
+            for y in nodes.iter().skip(i + 1) {
+                if let Some((&height, _)) = claims(x, commitment)
+                    .iter()
+                    .find(|(h, c)| claims(y, commitment).get(h).is_some_and(|d| d != *c))
+                {
+                    out.push(Violation::CertificateConflict {
+                        height,
+                        commitment,
+                        a: x.index,
+                        b: y.index,
+                    });
+                }
             }
         }
     }

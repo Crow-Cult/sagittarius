@@ -124,7 +124,7 @@ longer.
 | Simulator without the consensus crates | `cargo clippy -p sagittarius-sim --no-default-features --all-targets --locked -- -D warnings`, `cargo test -p sagittarius-sim --no-default-features --locked` | 1 min |
 | M3 acceptance report | `cargo run -p sagittarius-sim --release --locked -- all --check docs/m3-acceptance.md` | 2 min |
 | Storage as a node builds it | `cargo clippy -p sagittarius-storage --lib --locked -- -D warnings` | seconds |
-| Devnet with a killed node and a set change | `python3 scripts/devnet.py` | 1 min |
+| Devnet with a killed node and a set change | `python3 scripts/devnet.py`, then `python3 scripts/devnet.py --protocol-version 3` (both commitments certified, D-203) | 2 min |
 | Performance harness | `python3 scripts/bench.py --smoke` | 1 min |
 | Dependency policy | `cargo install --locked cargo-deny` once, then `cargo deny check advisories bans licenses sources`, `python3 scripts/check_core_deps.py --self-test`, `python3 scripts/check_core_deps.py` | seconds |
 | Decision records | `python3 scripts/check_adr.py --self-test`, `python3 scripts/check_adr.py`, `python3 scripts/check_verification.py` | seconds |

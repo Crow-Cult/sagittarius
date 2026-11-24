@@ -14,6 +14,11 @@
 //! so it verifies the checkpoint under its own epoch's set, and records
 //! them; a checkpoint at a boundary leaves it at the start of the next
 //! epoch, rooted at the closing block.
+//!
+//! On a version 3 chain the offer also carries the commitment 2 certificate
+//! at the checkpoint's height (D-203); the asker checks that the restored
+//! state tree has the certified root, and stores both certificates. A
+//! checkpoint without both is not offered.
 
 use std::time::Duration;
 
@@ -23,8 +28,8 @@ use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier};
 use sagittarius_network::{Inbound, Transport};
 use sagittarius_storage::{BlockDb, DataDir};
 use sagittarius_types::{
-    BlockId, BlockStore, COMMITMENT_LTHASH, CommitProof, ConsensusMsg, Encode, EpochLink,
-    EpochNumber, Executor, ExecutorSnapshot, HashedIds, Height, MAX_EPOCH_LINKS,
+    BlockId, BlockStore, COMMITMENT_LTHASH, COMMITMENT_TREE, CommitProof, ConsensusMsg, Encode,
+    EpochLink, EpochNumber, Executor, ExecutorSnapshot, HashedIds, Height, MAX_EPOCH_LINKS,
     MAX_SNAPSHOT_BYTES, ParentRef, RequestId, Round, SnapshotOffer, SnapshotRequest,
     SnapshotResponse, StateCertificate, SyncKind, SyncRequest, SyncResponse, ValidatedBlock,
     ValidatorEntry, ValidatorId, ValidatorSet, VerifiedStateCert, decode_exact_with, entries_hash,
@@ -116,6 +121,20 @@ fn offer_within(
         else {
             continue;
         };
+        // D-203: on version 3 the tree's certificate goes with it.
+        let tree_certificate = if genesis.context().is_v3() {
+            let Some(tree) = store
+                .tree_cert(height)
+                .ok()
+                .flatten()
+                .and_then(|b| decode_exact_with::<StateCertificate>(&b, &genesis.wire()).ok())
+            else {
+                continue;
+            };
+            Some(tree)
+        } else {
+            None
+        };
         let from = Height::new(height.get().saturating_sub(WINDOW - 1).max(1));
         let range = serve_committed(
             store,
@@ -157,6 +176,7 @@ fn offer_within(
                 blocks: range.blocks,
                 tip_qc,
                 epochs,
+                tree_certificate,
             })),
         };
     }
@@ -169,6 +189,9 @@ pub(crate) struct Checked {
     pub proof: CommitProof,
     pub snapshot: ExecutorSnapshot,
     pub cert: VerifiedStateCert,
+    /// On version 3, the commitment 2 certificate at the same height
+    /// (D-203).
+    pub tree_cert: Option<VerifiedStateCert>,
     /// The epochs to record first (D-171): the epoch that closed, its
     /// closing block, the next set, and the boundary certificate.
     pub epochs: Vec<(EpochNumber, BlockId, Vec<ValidatorEntry>, Vec<u8>)>,
@@ -267,13 +290,49 @@ pub(crate) fn check(
     executor
         .restore(&snapshot)
         .map_err(|e| format!("snapshot: {e}"))?;
+    let tree_cert = check_tree(genesis, validator, offer, &claim, &executor)?;
     Ok(Checked {
         blocks,
         proof: committed.proof,
         snapshot,
         cert,
+        tree_cert,
         epochs,
     })
+}
+
+/// D-203: on version 3 the offer's commitment 2 certificate is for the
+/// checkpoint's height and block, under the same epoch's set, and the tree
+/// `executor` restored has its root; before version 3 there is none.
+fn check_tree(
+    genesis: &ValidatedGenesis,
+    validator: &Validator,
+    offer: &SnapshotOffer,
+    claim: &sagittarius_types::StateClaim,
+    executor: &AppExecutor<Blake3Hasher, Ed25519Verifier>,
+) -> Result<Option<VerifiedStateCert>, String> {
+    match (&offer.tree_certificate, genesis.context().is_v3()) {
+        (None, false) => Ok(None),
+        (Some(tree), true) => {
+            let tree = validator
+                .certs()
+                .verify_state_cert(tree)
+                .map_err(|e| format!("tree certificate: {e}"))?;
+            let at = tree.claim();
+            if at.commitment != COMMITMENT_TREE
+                || at.height != claim.height
+                || at.block_id != claim.block_id
+            {
+                return Err("the tree certificate is not for the checkpoint".into());
+            }
+            let restored = executor.exchange().map(|e| e.tree().root());
+            if restored != Some(at.state_root) {
+                return Err("the restored tree is not the certified one".into());
+            }
+            Ok(Some(tree))
+        }
+        _ => Err("the tree certificate's presence does not match the version".into()),
+    }
 }
 
 /// How long to wait for one offer; the wait for a first connected peer is
@@ -343,6 +402,11 @@ pub(crate) async fn at_start(
                     height,
                     &checked.snapshot.to_bytes(),
                     &checked.cert.cert().to_canonical_bytes(),
+                    checked
+                        .tree_cert
+                        .as_ref()
+                        .map(|t| t.cert().to_canonical_bytes())
+                        .as_deref(),
                 )?;
                 tracing::info!(
                     from = %peer,
@@ -439,6 +503,7 @@ mod tests {
             blocks: chain[10..24].iter().map(ValidatedBlock::to_block).collect(),
             tip_qc: net.full_qc(chain[23].round(), chain[23].id()),
             epochs: None,
+            tree_certificate: None,
         }
     }
 
@@ -485,6 +550,129 @@ mod tests {
         assert!(
             check(net.genesis(), &net.block_validator(), &thin).is_err(),
             "less than a window of history"
+        );
+    }
+
+    /// D-203: a version 3 checkpoint at 20 carries the commitment 2
+    /// certificate; the asker refuses it missing, for another height or
+    /// block or commitment, or for a root the restored tree does not have.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_version_3_checkpoint_carries_the_tree_certificate() {
+        let net = TestNetwork::with_version(
+            &[1, 1, 1, 1],
+            sagittarius_types::Timing::DEFAULT,
+            sagittarius_types::ProtocolLimits::DEFAULT,
+            sagittarius_config::Application::Exchange(
+                sagittarius_orderbook::ExchangeGenesis::devnet([], 0, None),
+            ),
+            Some(sagittarius_types::PROTOCOL_V3),
+        );
+        let chain = net.epoch_chain(30);
+        let mut exec = AppExecutor::new(net.genesis(), Blake3Hasher, Ed25519Verifier);
+        for block in &chain[..20] {
+            exec.apply_committed(block).unwrap();
+        }
+        let snapshot = exec.snapshot().unwrap();
+        let validator = net.block_validator();
+        let lthash = StateClaim {
+            height: snapshot.height,
+            block_id: snapshot.block_id,
+            commitment: COMMITMENT_LTHASH,
+            state_root: snapshot.state_root,
+            next_set_hash: None,
+        };
+        let tree = StateClaim {
+            commitment: COMMITMENT_TREE,
+            state_root: exec.exchange().unwrap().tree().root(),
+            ..lthash
+        };
+        let good = SnapshotOffer {
+            certificate: certify(&net, &validator, lthash),
+            snapshot: snapshot.to_bytes(),
+            blocks: chain[10..24].iter().map(ValidatedBlock::to_block).collect(),
+            tip_qc: net.qc_in(EpochNumber::ZERO, chain[23].round(), chain[23].id(), 0..4),
+            epochs: Some(Vec::new()),
+            tree_certificate: Some(certify(&net, &validator, tree)),
+        };
+        let checked = check(net.genesis(), &validator, &good).unwrap();
+        assert_eq!(checked.tree_cert.unwrap().claim(), &tree);
+        // The offer's encoding carries it on version 3.
+        let response = SnapshotResponse {
+            request_id: RequestId::new(1),
+            offer: Some(Box::new(good.clone())),
+        };
+        let decoded: SnapshotResponse =
+            decode_exact_with(&response.to_canonical_bytes(), &net.wire()).unwrap();
+        assert_eq!(decoded, response);
+
+        let refused = |offer: &SnapshotOffer| {
+            check(net.genesis(), &validator, offer)
+                .err()
+                .expect("refused")
+        };
+        let missing = SnapshotOffer {
+            tree_certificate: None,
+            ..good.clone()
+        };
+        assert!(refused(&missing).contains("presence"));
+        let forged = SnapshotOffer {
+            tree_certificate: Some(certify(
+                &net,
+                &validator,
+                StateClaim {
+                    state_root: sagittarius_types::Digest::new([1; 32]),
+                    ..tree
+                },
+            )),
+            ..good.clone()
+        };
+        assert!(
+            refused(&forged).contains("restored tree"),
+            "{}",
+            refused(&forged)
+        );
+        for other in [
+            StateClaim {
+                height: Height::new(10),
+                ..tree
+            },
+            StateClaim {
+                block_id: chain[18].id(),
+                ..tree
+            },
+            lthash,
+        ] {
+            let offer = SnapshotOffer {
+                tree_certificate: Some(certify(&net, &validator, other)),
+                ..good.clone()
+            };
+            assert!(
+                refused(&offer).contains("not for the checkpoint"),
+                "{other:?}"
+            );
+        }
+        // Signed by too few: not a certificate.
+        let mut thin = good.clone();
+        if let Some(t) = thin.tree_certificate.as_mut() {
+            t.claim.state_root = sagittarius_types::Digest::new([2; 32]);
+        }
+        assert!(
+            refused(&thin).contains("tree certificate:"),
+            "{}",
+            refused(&thin)
+        );
+        // A version 2 asker refuses an offer that carries one.
+        let v2 = TestNetwork::v2(&[1, 1, 1, 1]);
+        let (v2_offer, _) = offer_at_1500(&v2);
+        let with_tree = SnapshotOffer {
+            tree_certificate: Some(v2_offer.certificate.clone()),
+            ..v2_offer
+        };
+        assert!(
+            check(v2.genesis(), &v2.block_validator(), &with_tree)
+                .err()
+                .is_some_and(|e| e.contains("presence"))
         );
     }
 
@@ -558,6 +746,7 @@ mod tests {
                 certificate: link,
                 validators: net.entries(),
             }]),
+            tree_certificate: None,
         };
         (offer, chain)
     }
@@ -635,6 +824,7 @@ mod tests {
                 checked.snapshot.height,
                 &checked.snapshot.to_bytes(),
                 &checked.cert.cert().to_canonical_bytes(),
+                None,
             )
             .unwrap();
         let from_epoch_0 = SnapshotRequest {
@@ -725,6 +915,7 @@ mod tests {
                 certificate: cert,
                 validators: net.entries(),
             }]),
+            tree_certificate: None,
         };
         let checked = check(net.genesis(), &validator, &offer).unwrap();
         assert_eq!(checked.blocks.last().unwrap().id(), chain[999].id());
@@ -744,6 +935,7 @@ mod tests {
                 checked.snapshot.height,
                 &checked.snapshot.to_bytes(),
                 &checked.cert.cert().to_canonical_bytes(),
+                None,
             )
             .unwrap();
         assert_eq!(store.epoch(), EpochNumber::new(1));

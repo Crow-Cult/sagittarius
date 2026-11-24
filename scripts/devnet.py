@@ -14,6 +14,9 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
 - every node holds the same state certificate at a common certified height (D-127);
 - on the exchange, every node reports the same commitment version 2 tree root
   once the transactions are in, the SIGKILLed one included (D-202, D-204);
+- on version 3, every node also holds the same commitment 2 certificate at a
+  common height, for the same block as commitment 1's, and at the epoch
+  boundary both name the same next set (D-203);
 - the survivors stop cleanly on SIGTERM.
 
 On version 2 (the default, D-174) the chain has 1,000 blocks per epoch, and a
@@ -33,6 +36,9 @@ committing on all five.
     scripts/devnet.py --binary PATH   use an existing binary
     scripts/devnet.py --dir PATH      keep keys, configs, data, and logs there
     scripts/devnet.py --app key-value the toy key-value application instead
+    scripts/devnet.py --protocol-version 3
+                                      a version 3 chain (D-203, exchange only):
+                                      both commitments certified
     scripts/devnet.py --protocol-version 2
                                       a version 2 chain (D-154): every committed
                                       transaction also reports its block time
@@ -313,7 +319,27 @@ def same_certificates(nodes):
     return height
 
 
-def boundary_certificates(nodes, boundary=1000):
+def tree_certificates(nodes):
+    """D-203: on version 3, one commitment 2 claim per certified height on
+    every node, for the block commitment 1's certificate names there."""
+    height = min(n.status()["tree_certified"] for n in nodes)
+    if height == 0:
+        raise RuntimeError("no commitment 2 certificate formed")
+    claims = set()
+    for node in nodes:
+        code, tree = http(node.api, "GET", f"/certificate/{height}?commitment=2")
+        if code != 200 or tree["commitment"] != 2:
+            raise RuntimeError(f"v{node.index} has no tree certificate at {height}: {tree}")
+        code, lthash = http(node.api, "GET", f"/certificate/{height}")
+        if code == 200 and lthash["block_id"] != tree["block_id"]:
+            raise RuntimeError(f"v{node.index}: the two certificates at {height} differ in block")
+        claims.add((tree["block_id"], tree["state_root"], tree["next_set_hash"]))
+    if len(claims) != 1:
+        raise RuntimeError(f"tree certificates disagree at {height}: {claims}")
+    return height
+
+
+def boundary_certificates(nodes, boundary=1000, tree=False):
     """D-159: on version 2 the claim at a boundary height names the next set's
     hash, the same on every node. False if not every node certified it yet."""
     if min(n.status()["certified"] for n in nodes) < boundary:
@@ -324,6 +350,11 @@ def boundary_certificates(nodes, boundary=1000):
         if code != 200 or not body.get("next_set_hash"):
             raise RuntimeError(f"v{node.index}: boundary certificate {code} {body}")
         hashes.add(body["next_set_hash"])
+        if tree:
+            code, body = http(node.api, "GET", f"/certificate/{boundary}?commitment=2")
+            if code != 200:
+                raise RuntimeError(f"v{node.index}: boundary tree certificate {code} {body}")
+            hashes.add(body["next_set_hash"])
     if len(hashes) != 1:
         raise RuntimeError(f"boundary certificates disagree: {hashes}")
     return True
@@ -386,6 +417,7 @@ def scenario(binary, workdir, keep, app, version="2"):
     nodes, genesis, client = setup(binary, workdir, app=app, version=version,
                                    extra=1 if membership else 0)
     timed = int(version) >= 2
+    certifies_tree = int(version) >= 3
     client_dir = Path(client["dir"])
     everyone = nodes
     joiner = nodes[NODES] if membership else None
@@ -454,13 +486,21 @@ def scenario(binary, workdir, keep, app, version="2"):
         if app == "exchange":
             wait("the same tree root on all four", lambda: same_tree(nodes))
             log(f"all four report tree root {nodes[0].status()['tree_root'][:16]}…")
-        if timed and boundary_certificates(nodes):
+        if certifies_tree:
+            tree_at = tree_certificates(nodes)
+            log(f"all four hold the same tree certificate at height {tree_at}")
+        if timed and boundary_certificates(nodes, tree=certifies_tree):
             log("all four certified the epoch boundary at 1000 with the next set's hash")
 
         if membership:
             wait(f"epoch {epoch} with v{joiner.index} proposing and v3 following",
                  lambda: check_membership(everyone, joiner, leaver, epoch))
             log(f"epoch {epoch} runs with v{joiner.index} in and v3 following")
+            # The boundary has passed, so its certificates exist by now.
+            wait("the boundary certificates at 1000 on all four",
+                 lambda: boundary_certificates(nodes, tree=certifies_tree))
+            log("all four certified the epoch boundary at 1000 with the next set's hash"
+                + (", under both commitments" if certifies_tree else ""))
             later = [submit(binary, genesis, client_dir, n, everyone[n % len(everyone)], app)
                      for n in range(30, 40)]
             wait("10 transactions after the change on all five",
@@ -562,7 +602,7 @@ def main():
                         help="no checks: run four validators, write their endpoints to FILE")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
-    parser.add_argument("--protocol-version", choices=["0", "1", "2"], default="2",
+    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3"], default="2",
                         help="the genesis protocol version (default: 2, D-174)")
     args = parser.parse_args()
 

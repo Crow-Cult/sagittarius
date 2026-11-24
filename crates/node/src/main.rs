@@ -6,7 +6,7 @@
 //!                  [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
 //!                  [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]...
 //!                  [--fund-amount N] [--faucet PUBKEY]
-//!                  [--protocol-version 0|1|2] [--epoch-length N]
+//!                  [--protocol-version 0|1|2|3] [--epoch-length N]
 //! sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
 //!                  | (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:H:TX:ACTION
 //!                     | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
@@ -44,7 +44,7 @@ const USAGE: &str = "usage:
   sagittarius-node keygen --out DIR
   sagittarius-node genesis --out FILE --validator PUBKEY[:POWER]... [--delta-ms N] [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
                    [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]... [--fund-amount N] [--faucet PUBKEY]
-                   [--protocol-version 0|1|2 (default 2)] [--epoch-length N (version 2; a multiple of 1000; default 10000)]
+                   [--protocol-version 0|1|2|3 (default 2; 3 needs --app exchange)] [--epoch-length N (version 2 and 3; a multiple of 1000; default 10000)]
   sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
                    or, on an exchange: (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:HEIGHT:TX:ACTION
                    | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...

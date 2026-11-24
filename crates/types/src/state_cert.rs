@@ -9,6 +9,7 @@
 //! SnapshotResponse = request_id u64 ‖ Option<SnapshotOffer>
 //! SnapshotOffer    = StateCertificate ‖ snapshot Bytes ‖ Vec<Block> ‖ tip_qc QuorumCertificate
 //!                    ‖ epochs Vec<EpochLink> (version 2)
+//!                    ‖ tree_certificate StateCertificate (version 3)
 //! EpochLink        = StateCertificate (at a boundary) ‖ next validators Vec<ValidatorEntry>
 //! ```
 //!
@@ -16,7 +17,10 @@
 //! the QC proof format over a [`StateStatement`]: signatures from a quorum
 //! of stake, in ascending index order. Commitment 1 is the `LtHash16` state
 //! root (D-99); a later commitment can change what the root means without
-//! touching certificates already issued.
+//! touching certificates already issued. From protocol version 3 every
+//! certified height has a second certificate, under commitment 2, the state
+//! tree's root (D-202, D-203); its claim is encoded the same way, the next
+//! set's hash included at a boundary.
 
 use crate::bitmap::SignerBitmap;
 use crate::block::Block;
@@ -35,6 +39,19 @@ use crate::statement::Statement;
 pub const CERTIFY_EVERY: u64 = 10;
 /// Commitment version 1: the `LtHash16` state root (D-129).
 pub const COMMITMENT_LTHASH: u8 = 1;
+/// Commitment version 2: the state tree's root (D-202), certified from
+/// protocol version 3 (D-203).
+pub const COMMITMENT_TREE: u8 = 2;
+
+/// The commitments a chain certifies at every certified height, in order:
+/// commitment 1, and from version 3 commitment 2 (D-203).
+pub fn commitments(context: &ProtocolContext) -> &'static [u8] {
+    if context.is_v3() {
+        &[COMMITMENT_LTHASH, COMMITMENT_TREE]
+    } else {
+        &[COMMITMENT_LTHASH]
+    }
+}
 /// The largest executor snapshot one offer carries (D-130).
 pub const MAX_SNAPSHOT_BYTES: u64 = 128 << 20;
 
@@ -258,6 +275,9 @@ impl<V: Verifier> CertVerifier<V> {
         if !is_certified_height(claim.height) {
             return Err(CertError::UncertifiedHeight(claim.height.get()));
         }
+        if !commitments(self.context()).contains(&claim.commitment) {
+            return Err(CertError::UnknownCommitment(claim.commitment));
+        }
         Ok(())
     }
 
@@ -415,6 +435,9 @@ pub struct SnapshotOffer {
     /// From version 2: one link per epoch from the asker's to the
     /// checkpoint's, in order (D-171). Absent before.
     pub epochs: Option<Vec<EpochLink>>,
+    /// From version 3: the commitment 2 certificate at the checkpoint's
+    /// height, for the restored tree's root (D-203). Absent before.
+    pub tree_certificate: Option<StateCertificate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,6 +459,9 @@ impl Encode for SnapshotResponse {
                 offer.tip_qc.encode(out);
                 if let Some(epochs) = &offer.epochs {
                     epochs.encode(out);
+                }
+                if let Some(tree) = &offer.tree_certificate {
+                    tree.encode(out);
                 }
             }
         }
@@ -477,12 +503,18 @@ impl DecodeWith for SnapshotResponse {
                 } else {
                     None
                 };
+                let tree_certificate = if wire.is_v3() {
+                    Some(StateCertificate::decode_with(reader, wire)?)
+                } else {
+                    None
+                };
                 Some(Box::new(SnapshotOffer {
                     certificate,
                     snapshot,
                     blocks,
                     tip_qc,
                     epochs,
+                    tree_certificate,
                 }))
             }
             tag => {

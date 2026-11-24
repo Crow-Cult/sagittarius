@@ -297,6 +297,9 @@ pub enum CertError {
     /// A state vote or certificate for a height that is not certified
     /// (zero, or not a multiple of `CERTIFY_EVERY`, D-128).
     UncertifiedHeight(u64),
+    /// A state claim under a commitment this chain does not certify: 1
+    /// always, 2 from version 3 (D-203).
+    UnknownCommitment(u8),
 }
 
 impl fmt::Display for CertError {
@@ -324,6 +327,9 @@ impl fmt::Display for CertError {
             }
             Self::MixedStatements => write!(f, "statements differ in context, epoch, or view"),
             Self::UncertifiedHeight(h) => write!(f, "height {h} is not a certified height"),
+            Self::UnknownCommitment(c) => {
+                write!(f, "commitment {c} is not certified on this chain")
+            }
         }
     }
 }

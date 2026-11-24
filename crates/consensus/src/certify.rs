@@ -1,5 +1,8 @@
 //! State certificates (D-127): collecting validators' state votes into a
-//! certificate, and checking a node's own roots against certificates.
+//! certificate, and checking a node's own roots against certificates. Each
+//! certified height has one slot per commitment the chain certifies (one,
+//! or two from protocol version 3, D-203): votes, certificates and own
+//! claims are kept, and duplicate votes found, per height and commitment.
 //!
 //! Outside the reducer: blocks, votes and the safety rules never depend on
 //! it. Pure and deterministic; the node runtime and the simulator feed it
@@ -15,8 +18,18 @@ use sagittarius_types::{
 /// own executed height; others are dropped (a node that far behind catches
 /// up by sync, not by certificates).
 pub const VOTES_AHEAD: u64 = 1_000;
-/// Formed certificates and own claims remembered for comparison.
+/// Formed certificates and own claims remembered for comparison, per
+/// commitment.
 pub const KEPT: usize = 256;
+/// The most commitments a height has (D-203).
+const COMMITMENTS: usize = 2;
+
+/// A certified height and a commitment.
+type Slot = (Height, u8);
+
+fn slot(claim: &StateClaim) -> Slot {
+    (claim.height, claim.commitment)
+}
 
 /// What adding a vote or an own claim found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,12 +48,14 @@ pub enum Certified {
 
 #[derive(Clone, Debug, Default)]
 pub struct StateCertifier {
-    /// Votes by height, then by validator index (the first vote counts).
-    votes: BTreeMap<Height, BTreeMap<usize, VerifiedStateVote>>,
-    certified: BTreeMap<Height, VerifiedStateCert>,
+    /// Votes by height and commitment, then by validator index (the first
+    /// vote counts).
+    votes: BTreeMap<Slot, BTreeMap<usize, VerifiedStateVote>>,
+    certified: BTreeMap<Slot, VerifiedStateCert>,
     /// This node's own claims, for comparison with certificates.
-    ours: BTreeMap<Height, StateClaim>,
-    /// Votes from one validator for two claims at one height.
+    ours: BTreeMap<Slot, StateClaim>,
+    /// Votes from one validator for two claims at one height and
+    /// commitment.
     pub conflicting: u64,
 }
 
@@ -49,22 +64,27 @@ impl StateCertifier {
         Self::default()
     }
 
-    /// The certificate at `height`, if this node formed or stored one.
-    pub fn certified(&self, height: Height) -> Option<&VerifiedStateCert> {
-        self.certified.get(&height)
+    /// The certificate at `height` under `commitment`, if this node formed
+    /// or stored one.
+    pub fn certified(&self, height: Height, commitment: u8) -> Option<&VerifiedStateCert> {
+        self.certified.get(&(height, commitment))
     }
 
-    /// The highest certified height formed here.
-    pub fn latest(&self) -> Option<Height> {
-        self.certified.keys().next_back().copied()
+    /// The highest height certified here under `commitment`.
+    pub fn latest(&self, commitment: u8) -> Option<Height> {
+        self.certified
+            .keys()
+            .rev()
+            .find(|(_, c)| *c == commitment)
+            .map(|(h, _)| *h)
     }
 
     /// Records this node's own claim (after executing a certified height)
     /// and compares it with a certificate already formed.
     pub fn own(&mut self, claim: StateClaim) -> Certified {
-        self.ours.insert(claim.height, claim);
+        self.ours.insert(slot(&claim), claim);
         trim(&mut self.ours);
-        match self.certified.get(&claim.height) {
+        match self.certified.get(&slot(&claim)) {
             Some(cert) if *cert.claim() != claim => Certified::Diverged {
                 ours: claim,
                 certified: *cert.claim(),
@@ -80,13 +100,14 @@ impl StateCertifier {
         vote: VerifiedStateVote,
         applied: Height,
     ) -> Certified {
-        let height = vote.claim().height;
-        if self.certified.contains_key(&height)
+        let at_slot = slot(vote.claim());
+        let height = at_slot.0;
+        if self.certified.contains_key(&at_slot)
             || height.get() > applied.get().saturating_add(VOTES_AHEAD)
         {
             return Certified::Nothing;
         }
-        let at = self.votes.entry(height).or_default();
+        let at = self.votes.entry(at_slot).or_default();
         match at.get(&vote.index()) {
             Some(first) if first.claim() != vote.claim() => {
                 self.conflicting += 1;
@@ -105,13 +126,13 @@ impl StateCertifier {
         let Ok(cert) = certs.assemble_state_cert(&same) else {
             return Certified::Nothing;
         };
-        self.votes.remove(&height);
+        self.votes.remove(&at_slot);
         // Heights far below what this node executed will not form here.
         let floor = Height::new(applied.get().saturating_sub(VOTES_AHEAD));
-        self.votes = self.votes.split_off(&floor);
-        self.certified.insert(height, cert.clone());
+        self.votes = self.votes.split_off(&(floor, 0));
+        self.certified.insert(at_slot, cert.clone());
         trim(&mut self.certified);
-        match self.ours.get(&height) {
+        match self.ours.get(&at_slot) {
             Some(ours) if ours != cert.claim() => Certified::Diverged {
                 ours: *ours,
                 certified: *cert.claim(),
@@ -123,9 +144,9 @@ impl StateCertifier {
     /// Adopts a certificate verified elsewhere (a stored one at start-up,
     /// or one received with a checkpoint).
     pub fn adopt(&mut self, cert: VerifiedStateCert) {
-        let height = cert.claim().height;
-        self.votes.remove(&height);
-        self.certified.insert(height, cert);
+        let at = slot(cert.claim());
+        self.votes.remove(&at);
+        self.certified.insert(at, cert);
         trim(&mut self.certified);
     }
 
@@ -133,14 +154,14 @@ impl StateCertifier {
     /// committed range) as if it had formed here: compared with this
     /// node's own claim at its height, if any.
     pub fn received(&mut self, cert: VerifiedStateCert) -> Certified {
-        let height = cert.claim().height;
-        if self.certified.contains_key(&height) {
+        let at = slot(cert.claim());
+        if self.certified.contains_key(&at) {
             return Certified::Nothing;
         }
-        self.votes.remove(&height);
-        self.certified.insert(height, cert.clone());
+        self.votes.remove(&at);
+        self.certified.insert(at, cert.clone());
         trim(&mut self.certified);
-        match self.ours.get(&height) {
+        match self.ours.get(&at) {
             Some(ours) if ours != cert.claim() => Certified::Diverged {
                 ours: *ours,
                 certified: *cert.claim(),
@@ -149,15 +170,16 @@ impl StateCertifier {
         }
     }
 
-    /// Heights with votes waiting for a quorum.
+    /// Heights and commitments with votes waiting for a quorum.
     pub fn open(&self) -> usize {
         self.votes.len()
     }
 }
 
-/// Keeps the newest [`KEPT`] entries.
-fn trim<T>(map: &mut BTreeMap<Height, T>) {
-    while map.len() > KEPT {
+/// Keeps the newest [`KEPT`] entries per commitment, about: the newest
+/// `KEPT` times the most commitments a height has.
+fn trim<T>(map: &mut BTreeMap<Slot, T>) {
+    while map.len() > KEPT * COMMITMENTS {
         map.pop_first();
     }
 }

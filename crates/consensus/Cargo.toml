@@ -14,6 +14,9 @@ sagittarius-pacemaker.workspace = true
 
 [dev-dependencies]
 sagittarius-crypto.workspace = true
+# A protocol version 3 network runs the exchange (D-203).
+sagittarius-config.workspace = true
+sagittarius-orderbook.workspace = true
 sagittarius-testkit.workspace = true
 proptest.workspace = true
 

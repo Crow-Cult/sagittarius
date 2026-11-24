@@ -298,6 +298,12 @@ impl Wire {
         self.protocol_version >= crate::context::PROTOCOL_V2
     }
 
+    /// Version 3 and later: certified checkpoints also carry the commitment
+    /// 2 certificate (D-203).
+    pub const fn is_v3(&self) -> bool {
+        self.protocol_version >= crate::context::PROTOCOL_V3
+    }
+
     pub fn decode_limits(&self) -> DecodeLimits {
         self.limits.decode_limits()
     }

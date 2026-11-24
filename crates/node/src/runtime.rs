@@ -39,12 +39,12 @@ use sagittarius_safety::{SafetyConfig, SafetyRecord, SafetyRules};
 use sagittarius_storage::journal::COMPACT_AT;
 use sagittarius_storage::{BlockDb, DataDir, DbError, DirError, Journal, JournalError};
 use sagittarius_types::{
-    BlockId, BlockStore, COMMITMENT_LTHASH, CommitId, ConsensusMsg, DecodeLimits, Digest, Encode,
-    EpochNumber, ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height, InlinePayload,
-    Millis, ParentRef, Payload, RequestId, Round, SafetyJournal, SetChange, StateCertificate,
-    StateClaim, StateVote, SyncKind, SyncRequest, SyncResponse, TimerId, Transaction, TxId,
-    ValidatedBlock, ValidatorId, ValidatorIdScheme, ValidatorSet, account_id, decode_exact,
-    decode_exact_with, is_certified_height,
+    BlockId, BlockStore, COMMITMENT_LTHASH, COMMITMENT_TREE, CommitId, ConsensusMsg, DecodeLimits,
+    Digest, Encode, EpochNumber, ExecutionResult, Executor, ExecutorSnapshot, FetchId, Height,
+    InlinePayload, Millis, ParentRef, Payload, RequestId, Round, SafetyJournal, SetChange,
+    StateCertificate, StateClaim, StateVote, SyncKind, SyncRequest, SyncResponse, TimerId,
+    Transaction, TxId, ValidatedBlock, ValidatorId, ValidatorIdScheme, ValidatorSet, account_id,
+    commitments, decode_exact, decode_exact_with, is_certified_height,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -253,6 +253,9 @@ pub struct Status {
     /// formed since start.
     pub certified: u64,
     pub state_certs: u64,
+    /// D-203: the same for commitment 2, on protocol version 3.
+    pub tree_certified: u64,
+    pub tree_certs: u64,
     /// D-130: the certified checkpoint height this node synced from at
     /// start-up, 0 if none.
     pub synced_from: u64,
@@ -1345,8 +1348,18 @@ impl Runtime<'_> {
             ApiRequest::Validators { reply } => {
                 let _ = reply.send(self.validators_json());
             }
-            ApiRequest::Certificate { height, reply } => {
-                let _ = reply.send(self.store.state_cert(Height::new(height)).ok().flatten());
+            ApiRequest::Certificate {
+                height,
+                commitment,
+                reply,
+            } => {
+                let height = Height::new(height);
+                let stored = if commitment == COMMITMENT_TREE {
+                    self.store.tree_cert(height)
+                } else {
+                    self.store.state_cert(height)
+                };
+                let _ = reply.send(stored.ok().flatten());
             }
             ApiRequest::Lookup { id, reply } => {
                 let answer = if let Some((height, time, receipt)) = self.committed.txs.get(&id) {
@@ -1644,19 +1657,33 @@ impl Runtime<'_> {
         };
         let cap = self.genesis.limits().max_sync_response_bytes();
         let mut size = response.to_canonical_bytes().len() as u64 + 4;
+        // D-203: on version 3, each height's commitment 2 certificate
+        // follows its commitment 1 certificate.
+        let tree = self.genesis.context().is_v3();
         let first = low.saturating_sub(CERT_LOOKBACK).max(1);
         for height in (first..=high).filter(|h| is_certified_height(Height::new(*h))) {
-            let Ok(Some(bytes)) = self.store.state_cert(Height::new(height)) else {
-                continue;
-            };
-            let Ok(cert) = decode_exact_with::<StateCertificate>(&bytes, &wire) else {
-                continue;
-            };
-            size += bytes.len() as u64;
-            if size > cap {
-                break;
+            let height = Height::new(height);
+            let stored = [
+                self.store.state_cert(height),
+                if tree {
+                    self.store.tree_cert(height)
+                } else {
+                    Ok(None)
+                },
+            ];
+            for found in stored {
+                let Ok(Some(bytes)) = found else {
+                    continue;
+                };
+                let Ok(cert) = decode_exact_with::<StateCertificate>(&bytes, &wire) else {
+                    continue;
+                };
+                size += bytes.len() as u64;
+                if size > cap {
+                    return;
+                }
+                response.certificates.push(cert);
             }
-            response.certificates.push(cert);
         }
     }
 
@@ -1686,7 +1713,9 @@ impl Runtime<'_> {
     }
 
     /// D-127: after executing a certified height, sign the state root, send
-    /// it to every validator, and count it towards the certificate.
+    /// it to every validator, and count it towards the certificate; on
+    /// protocol version 3 the same for the state tree's root under
+    /// commitment 2 (D-203).
     fn certify_own(
         &mut self,
         block: &ValidatedBlock,
@@ -1695,18 +1724,35 @@ impl Runtime<'_> {
         if !is_certified_height(block.height()) {
             return Ok(());
         }
-        let claim = StateClaim {
-            height: block.height(),
-            block_id: block.id(),
-            commitment: COMMITMENT_LTHASH,
-            state_root: result.state_root,
-            // D-152: the set execution chose for the next epoch.
-            next_set_hash: self.executor.boundary_set_hash(block.height()),
-        };
-        // Every node compares its own root with the certificate (D-177:
-        // followers too); a member also signs it.
-        let outcome = self.certifier.own(claim);
-        self.on_certified(outcome)?;
+        let mut claims = Vec::with_capacity(2);
+        for &commitment in commitments(self.genesis.context()) {
+            let state_root = if commitment == COMMITMENT_TREE {
+                // Version 3 runs the exchange, which keeps the tree.
+                let Some(exchange) = self.executor.exchange() else {
+                    return Err(NodeError::Execution(
+                        "protocol version 3 without the exchange's tree".into(),
+                    ));
+                };
+                exchange.tree().root()
+            } else {
+                result.state_root
+            };
+            claims.push(StateClaim {
+                height: block.height(),
+                block_id: block.id(),
+                commitment,
+                state_root,
+                // D-152: the set execution chose for the next epoch; the
+                // same on both claims.
+                next_set_hash: self.executor.boundary_set_hash(block.height()),
+            });
+        }
+        // Every node compares its own roots with the certificates (D-177:
+        // followers too); a member also signs them.
+        for &claim in &claims {
+            let outcome = self.certifier.own(claim);
+            self.on_certified(outcome)?;
+        }
         // D-151 B3: signed by the block's epoch's validators.
         let epoch = block.header().epoch;
         if self
@@ -1715,9 +1761,12 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
-        let vote = StateVote::sign(self.signer, *self.genesis.context(), epoch, claim, self.me);
-        let _ = self.transport.broadcast(&ConsensusMsg::StateVote(vote));
-        self.on_state_vote(&vote)
+        for claim in claims {
+            let vote = StateVote::sign(self.signer, *self.genesis.context(), epoch, claim, self.me);
+            let _ = self.transport.broadcast(&ConsensusMsg::StateVote(vote));
+            self.on_state_vote(&vote)?;
+        }
+        Ok(())
     }
 
     /// The validator of `epoch` as the store records it (D-165).
@@ -1745,24 +1794,35 @@ impl Runtime<'_> {
             Certified::Nothing => Ok(()),
             Certified::Formed(cert) => {
                 let height = cert.claim().height;
-                self.store
-                    .put_state_cert(height, &cert.cert().to_canonical_bytes())?;
-                self.status.certified = self.status.certified.max(height.get());
-                self.status.state_certs += 1;
-                tracing::debug!(height = height.get(), "state certified");
+                let bytes = cert.cert().to_canonical_bytes();
+                if cert.claim().commitment == COMMITMENT_TREE {
+                    self.store.put_tree_cert(height, &bytes)?;
+                    self.status.tree_certified = self.status.tree_certified.max(height.get());
+                    self.status.tree_certs += 1;
+                } else {
+                    self.store.put_state_cert(height, &bytes)?;
+                    self.status.certified = self.status.certified.max(height.get());
+                    self.status.state_certs += 1;
+                }
+                tracing::debug!(
+                    height = height.get(),
+                    commitment = cert.claim().commitment,
+                    "state certified"
+                );
                 Ok(())
             }
             Certified::Diverged { ours, certified } => {
                 tracing::error!(
                     height = ours.height.get(),
+                    commitment = ours.commitment,
                     ours = %ours.state_root,
                     certified = %certified.state_root,
                     "own state root differs from the certificate: stopping"
                 );
                 self.status.halted = true;
                 Err(NodeError::Execution(format!(
-                    "state root at height {} differs from its certificate",
-                    ours.height
+                    "state root at height {} under commitment {} differs from its certificate",
+                    ours.height, ours.commitment
                 )))
             }
         }
@@ -1771,17 +1831,30 @@ impl Runtime<'_> {
     /// The newest stored certificate, verified, so the status and the
     /// comparison with own roots start from it.
     fn adopt_stored_certificate(&mut self) {
-        let Ok(Some((height, bytes))) = self.store.latest_state_cert() else {
-            return;
-        };
-        let cert = decode_exact_with::<StateCertificate>(&bytes, &self.genesis.wire())
-            .ok()
-            .and_then(|c| {
-                let validator = self.store_validator(c.epoch)?;
-                validator.certs().verify_state_cert(&c).ok()
-            });
-        if let Some(cert) = cert.filter(|c| c.claim().height == height) {
-            self.status.certified = height.get();
+        let stored = [
+            (COMMITMENT_LTHASH, self.store.latest_state_cert()),
+            (COMMITMENT_TREE, self.store.latest_tree_cert()),
+        ];
+        for (commitment, found) in stored {
+            let Ok(Some((height, bytes))) = found else {
+                continue;
+            };
+            let cert = decode_exact_with::<StateCertificate>(&bytes, &self.genesis.wire())
+                .ok()
+                .and_then(|c| {
+                    let validator = self.store_validator(c.epoch)?;
+                    validator.certs().verify_state_cert(&c).ok()
+                });
+            let Some(cert) =
+                cert.filter(|c| c.claim().height == height && c.claim().commitment == commitment)
+            else {
+                continue;
+            };
+            if commitment == COMMITMENT_TREE {
+                self.status.tree_certified = height.get();
+            } else {
+                self.status.certified = height.get();
+            }
             self.certifier.adopt(cert);
         }
     }
