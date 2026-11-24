@@ -538,7 +538,12 @@ executing one, every validator signs its claim and sends the vote to every
 validator; each node assembles a certificate once votes from a quorum of stake
 agree on one claim, stores it, and stops if its own claim at that height
 differs (D-127). Commitment 1 is the state root `BLAKE3(StateRoot, height ‖
-block_id ‖ accumulator)` of D-99 and D-124 (D-129). Votes for a height already
+block_id ‖ accumulator)` of D-99 and D-124 (D-129). Commitment 2 (D-202) is the
+root of the sparse Merkle tree over the exchange's elements (`orderbook.md`),
+bare: the statement already names the height and the block. On protocol version 3
+(D-203, from M8's E8.3) every validator signs both claims at each certified height,
+one certificate per commitment; version 2 chains sign commitment 1 only, and the
+boundary claims that prove epoch changes (D-152) stay commitment 1. Votes for a height already
 certified, more than 1,000 heights ahead of the node, or a second vote from one
 validator for one height are dropped. Nothing here feeds the reducer, so the
 safety argument and the TLA+ model are unchanged; a certificate's trust is a

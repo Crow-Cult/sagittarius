@@ -199,6 +199,67 @@ need a Merkle commitment (commitment version 2). The snapshot (D-100) gains vers
 nonces, balances, supplies and orders, each `u32`-counted in key order; markets
 and assets come from genesis.
 
+### Commitment version 2 (D-202, D-203)
+
+A compact binary sparse Merkle tree over the same elements, beside the LtHash16 root,
+which stays commitment 1 for snapshot checks (D-136). It proves one element, or that an
+element is absent, against a root a quorum of validators signed. Chains at protocol
+version 3 certify it (D-203); version 2 chains do not have it.
+
+```text
+key      = the element's identity prefix:
+             0x01 ‖ account [32]                       (nonce)
+             0x02 ‖ account [32] ‖ asset u32           (balance)
+             0x03 ‖ asset u32                          (supply)
+             0x04 ‖ market u32 ‖ OrderId               (order: height u64 ‖ tx_index u32 ‖ action_index u16)
+path     = BLAKE3(StateKey, key)                 256 bits, read from the most significant bit
+leaf     = BLAKE3(StateLeaf, path ‖ element)     the whole element, as above
+node     = BLAKE3(StateNode, left ‖ right)
+EMPTY    = 32 zero bytes
+
+subtree(elements, depth) = EMPTY                                  no element
+                         = leaf of that element                   exactly one element
+                         = node(subtree(bit depth = 0, depth + 1),
+                                subtree(bit depth = 1, depth + 1)) otherwise
+root     = subtree(all elements, 0)              EMPTY for an empty state
+```
+
+| Domain | Context string |
+| --- | --- |
+| StateKey | `sagittarius 2026-11-24 v0 state-key` |
+| StateLeaf | `sagittarius 2026-11-24 v0 state-leaf` |
+| StateNode | `sagittarius 2026-11-24 v0 state-node` |
+
+A lone element sits at the shortest prefix of its path that no other element shares, so
+a state of `n` elements is about `log2 n` levels deep, and an update rehashes that many
+nodes. The tree is a function of the set of elements: the order of insertion does not
+matter, and an element removed leaves no trace.
+
+A proof answers "what is under this key" for a root:
+
+```text
+StateProof = siblings Vec<[32]> (at most 256, from the root down) ‖ end
+end        = 0x00                                 the path ends in an empty subtree
+           | 0x01 ‖ element Bytes (at most 128)   the path ends at this element's leaf
+```
+
+To check a proof for `key` against `root`: let `p = path(key)` and `d` the number of
+siblings. Start from EMPTY, or, for an element `e` at the end, from `leaf(path(key(e)), e)`
+after checking that `path(key(e))` agrees with `p` on its first `d` bits. Then for `i`
+from `d - 1` down to 0, hash with `siblings[i]` on the side bit `i` of `p` does not take:
+`node(h, siblings[i])` when the bit is 0, `node(siblings[i], h)` when it is 1. The proof
+holds if the result is `root`. The element is present, with that value, when the end is
+an element whose key is `key`; otherwise it is absent, either because its subtree is
+empty or because the only element there is another one. Any other outcome refuses the
+proof. A proof is not checked against a height on its own: the root comes from a
+version 2 state certificate (`protocol.md`), which names the height and the block.
+
+Golden vectors: `crates/orderbook/tests/vectors/commitment_v2.txt`, written by the
+independent reference in `tools/vectors/gen.py`: each kind's key, path and leaf; the root
+of an eleven-element state, including two balances whose paths share 13 bits; proofs of
+presence, of absence at an empty subtree and at another element, three proofs that must
+fail; the root a block later; and a signed version 2 statement.
+
 ## Application genesis (D-123)
 
 A protocol version 1 genesis config ends with an application section, so the

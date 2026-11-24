@@ -915,6 +915,25 @@ price taken from the oldest trade, buy and sell swapped, oldest first, and curso
 as text, each caught by the component tests. The whole suite (12 tests) passed twice after
 the last change (2026-11-24).
 
+## M8 coverage
+
+### Commitment version 2 specification (E8.1)
+
+| Requirement | Evidence |
+| --- | --- |
+| The tree, its keys, leaves, nodes and root are specified and reproducible (D-202) | `crates/orderbook/tests/vectors/commitment_v2.txt`, written by `tools/vectors/gen.py` from `docs/orderbook.md` and checked by `gen.py --check` in CI: the empty root; each element kind's key, path and leaf; the root of a one-element state (its leaf) and of an eleven-element state with two paths sharing 13 bits; the root one block later. |
+| Proofs show presence and absence, and nothing else | The same file: a member proof of 3 siblings and one of 14, absence at an empty subtree and at another element's leaf; three proofs the reference refuses (a flipped sibling bit, a changed value, an element off the asked path). The generator refuses to write a proof that does not verify, a tampered one that does, or a root that depends on the order of the elements. |
+| The reference is sound beyond the fixed cases | A randomized run of the reference over 60 states of up to 40 elements (2026-11-24): every member proven with its value; flipped and truncated proofs refused; absent keys proven absent, never present; a member never proven absent: 4,619 checks. |
+| What a validator signs | `cv2_statement`, its digest and an Ed25519 signature: a protocol version 3 context, commitment byte 2 and the bare tree root (D-202, D-203). |
+
+Deliberate faults in the reference verifier: no root comparison, the sides of a node
+swapped, another element taken as present, a leaf hashed without its path, and no bound on
+the siblings are each caught by the generator (the bound once the generator checked it).
+Dropping the check that an ending element lies on the asked path changes no outcome, since
+such an element already fails to reach the root; it stays as an explicit early refusal.
+The Rust tree (E8.2) recomputes every entry; until then the vectors are the specification's
+second, independent reading.
+
 ## Simulator contract
 
 ```text

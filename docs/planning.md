@@ -36,7 +36,7 @@ decisions log.
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
-| M8 | Verified state in the browser (D-136, D-197 to D-199) | Planned (2026-11-24), after M7 closes and W2 | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
+| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 done (2026-11-24); next E8.2, the tree in execution | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
@@ -148,8 +148,8 @@ In order, the work that unblocks the most:
 35. ~~W2, the landing page, before M8.~~ Done (2026-11-24): Fathom's landing at `/`, the
     markets at `/markets`, the Deep Ocean & Ice theme, dark by default (D-200, D-201).
 36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
-    (2026-11-24), D-197 to D-199 `proposed`; they start once M7's steps are done and W2 is
-    merged.
+    (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); next
+    E8.2, the tree in execution against the vectors.
 
 ---
 
@@ -1294,14 +1294,26 @@ Starts once M7's steps are done and W2 is merged. Owner: protocol (E8.1 to E8.3)
 
 ### E8.1 Specification, decisions and vectors
 
-- [ ] Commitment version 2 (refines D-136): the tree (depth, leaf and node hashing with their
+- [x] Commitment version 2 (refines D-136): the tree (depth, leaf and node hashing with their
       domains, the empty subtree), the key of each element kind (nonce: account; balance:
       account and asset; supply: asset; order: market and order ID) and its value (the element's
       encoding), proofs of membership and of absence.
-- [ ] Certifying it: a version 2 `StateStatement` beside version 1 at each certified height
+- [x] Certifying it: a version 2 `StateStatement` beside version 1 at each certified height
       (D-127, D-129), and how a chain turns it on (a protocol version or a genesis flag).
-- [ ] Rows in `docs/protocol.md`; golden vectors from the independent Python generator
+- [x] Rows in `docs/protocol.md`; golden vectors from the independent Python generator
       (`tools/vectors/`): roots, proofs of each kind and of absence, statements.
+
+Done (2026-11-24): [D-202](adr/D-202-commitment-version-2-is-a-compact-binary-sparse-merkle-tree.md),
+a compact binary sparse Merkle tree over the exchange's four element kinds, keyed by each
+element's identity prefix, with three new hash domains; the bare tree root is signed under
+commitment byte 2; proofs are the siblings from the root down and what ends the path, and
+prove presence or absence (`docs/orderbook.md`, "Commitment version 2").
+[D-203](adr/D-203-protocol-version-3-certifies-commitment-version-2.md) `proposed`: protocol
+version 3 signs both commitments at every certified height, boundary claims stay commitment 1,
+and version 3 requires the exchange; E8.3 builds and accepts it.
+`crates/orderbook/tests/vectors/commitment_v2.txt`: 35 vectors from the independent reference
+in `tools/vectors/gen.py`, which refuses to write proofs that do not verify or tampered proofs
+that do; a randomized check of the reference passed 4,619 cases.
 
 ### E8.2 The tree in execution
 

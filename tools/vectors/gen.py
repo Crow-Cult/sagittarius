@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Golden vectors for Sagittarius protocol versions 0 and 2 and the order book.
+"""Golden vectors for Sagittarius protocol versions 0 and 2, the order book and its
+commitment version 2.
 
 An independent implementation of the encodings in docs/protocol.md and
 docs/orderbook.md, written from the specs rather than from the Rust code. It
-writes crates/testkit/tests/vectors/v0.txt, crates/testkit/tests/vectors/v2.txt
-and crates/orderbook/tests/vectors/orderbook.txt as `name hex` lines; the Rust
+writes crates/testkit/tests/vectors/v0.txt, crates/testkit/tests/vectors/v2.txt,
+crates/orderbook/tests/vectors/orderbook.txt and
+crates/orderbook/tests/vectors/commitment_v2.txt as `name hex` lines; the Rust
 tests crates/testkit/tests/vectors.rs and crates/orderbook/tests/vectors.rs
 recompute every entry.
 
@@ -27,6 +29,8 @@ OUTPUT = ROOT / "crates/testkit/tests/vectors/v0.txt"
 V2_OUTPUT = ROOT / "crates/testkit/tests/vectors/v2.txt"
 ORDERBOOK_OUTPUT = ROOT / "crates/orderbook/tests/vectors/orderbook.txt"
 ZIP215_OUTPUT = ROOT / "crates/crypto/tests/vectors/zip215.txt"
+# M8, E8.1 (D-202): read by the Rust tests from E8.2 and the SDK from E8.5.
+COMMITMENT_V2_OUTPUT = ROOT / "crates/orderbook/tests/vectors/commitment_v2.txt"
 
 CONTEXTS = {
     "validator-id": "sagittarius 2026-10-30 v0 validator-id",
@@ -46,6 +50,10 @@ CONTEXTS = {
     "state-element": "sagittarius 2026-11-04 v0 state-element",
     "state-signature": "sagittarius 2026-11-07 v0 state-signature",
     "set-change-signature": "sagittarius 2026-11-13 v0 set-change-signature",
+    # Commitment version 2 (D-202).
+    "state-key": "sagittarius 2026-11-24 v0 state-key",
+    "state-leaf": "sagittarius 2026-11-24 v0 state-leaf",
+    "state-node": "sagittarius 2026-11-24 v0 state-node",
 }
 
 
@@ -892,6 +900,271 @@ def build_zip215():
     return out
 
 
+# --- Commitment version 2 (D-202) -------------------------------------------
+#
+# A compact binary sparse Merkle tree over the exchange's state elements
+# (docs/orderbook.md). Each element's key is its identity prefix; its path is
+# BLAKE3(state-key, key), read from the most significant bit. A subtree with
+# no element is EMPTY (32 zero bytes); a subtree with one element is that
+# element's leaf, BLAKE3(state-leaf, path || element), wherever it sits; any
+# other subtree is BLAKE3(state-node, left || right), split on the next bit.
+
+SMT_EMPTY = bytes(32)
+SMT_MAX_SIBLINGS = 256
+SMT_MAX_ELEMENT = 128
+
+
+def smt_key(element):
+    """The identity prefix of an element: what names it, not what it holds."""
+    tag = element[0]
+    length = {1: 1 + 32, 2: 1 + 32 + 4, 3: 1 + 4, 4: 1 + 4 + 14}.get(tag)
+    if length is None or len(element) <= length:
+        raise ValueError(f"not a state element: {element.hex()}")
+    return element[:length]
+
+
+def smt_path(key):
+    return h("state-key", key)
+
+
+def smt_bit(path, i):
+    return (path[i // 8] >> (7 - i % 8)) & 1
+
+
+def smt_leaf(path, element):
+    return h("state-leaf", path + element)
+
+
+def smt_node(left, right):
+    return h("state-node", left + right)
+
+
+def smt_subtree(items, depth):
+    """`items` are (path, element) pairs that agree on their first `depth` bits."""
+    if not items:
+        return SMT_EMPTY
+    if len(items) == 1:
+        return smt_leaf(*items[0])
+    left = [x for x in items if smt_bit(x[0], depth) == 0]
+    right = [x for x in items if smt_bit(x[0], depth) == 1]
+    return smt_node(smt_subtree(left, depth + 1), smt_subtree(right, depth + 1))
+
+
+def smt_items(elements):
+    items = [(smt_path(smt_key(e)), e) for e in elements]
+    if len({path for path, _ in items}) != len(items):
+        raise ValueError("two elements with one key")
+    return sorted(items)
+
+
+def smt_root(elements):
+    return smt_subtree(smt_items(elements), 0)
+
+
+def smt_prove(elements, key):
+    """Siblings from the root down, then what ends the path: the empty
+    subtree, or the one leaf of its subtree (the element, or another one)."""
+    path = smt_path(key)
+    current = smt_items(elements)
+    siblings = []
+    while len(current) > 1:
+        depth = len(siblings)
+        bit = smt_bit(path, depth)
+        siblings.append(smt_subtree([x for x in current if smt_bit(x[0], depth) != bit], depth + 1))
+        current = [x for x in current if smt_bit(x[0], depth) == bit]
+    terminal = current[0][1] if current else None
+    return siblings, terminal
+
+
+def smt_encode_proof(siblings, terminal):
+    end = u8(0) if terminal is None else u8(1) + byte_string(terminal)
+    return sequence(siblings) + end
+
+
+def smt_verify(root, key, siblings, terminal):
+    """The element under `key` if the proof holds and it is present, None if
+    the proof holds and it is absent; ValueError if the proof does not hold."""
+    path = smt_path(key)
+    depth = len(siblings)
+    if depth > SMT_MAX_SIBLINGS:
+        raise ValueError("too many siblings")
+    if terminal is None:
+        node = SMT_EMPTY
+    else:
+        if len(terminal) > SMT_MAX_ELEMENT:
+            raise ValueError("element too long")
+        other = smt_path(smt_key(terminal))
+        # The leaf ending the path must lie under it: same first `depth` bits.
+        if any(smt_bit(other, i) != smt_bit(path, i) for i in range(depth)):
+            raise ValueError("the leaf is not on the path")
+        node = smt_leaf(other, terminal)
+    for i in reversed(range(depth)):
+        sibling = siblings[i]
+        node = smt_node(node, sibling) if smt_bit(path, i) == 0 else smt_node(sibling, node)
+    if node != root:
+        raise ValueError("the proof does not reach the root")
+    if terminal is not None and smt_key(terminal) == key:
+        return terminal
+    return None
+
+
+def build_commitment_v2():
+    """docs/orderbook.md, "Commitment version 2" (D-202): keys, paths and
+    leaves of each element kind, the root of a small state, proofs of
+    presence and of absence, proofs that must fail, the root after a block,
+    and the version 2 statement a validator signs (protocol version 3)."""
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    def nonce(account, n):
+        return u8(1) + account + u64(n)
+
+    def balance(account, asset, available, locked):
+        return u8(2) + account + u32(asset) + u64(available) + u64(locked)
+
+    def supply(asset, amount):
+        return u8(3) + u32(asset) + u64(amount)
+
+    def order(market, height, tx, action, owner, side, price, remaining):
+        return (
+            u8(4) + u32(market) + u64(height) + u32(tx) + u16(action)
+            + owner + u8(side) + u64(price) + u64(remaining)
+        )
+
+    a, b = bytes([0x0A]) * 32, bytes([0x0B]) * 32
+    btc, usdc = 0, 1
+    examples = {
+        "nonce": nonce(a, 1),
+        "balance": balance(a, btc, 970_000, 0),
+        "supply": supply(btc, 1_000_000),
+        "order": order(0, 1, 2, 0, b, 0, 6_520_000, 1),
+    }
+    emit("cv2_empty_root", SMT_EMPTY)
+    for kind, element in examples.items():
+        key = smt_key(element)
+        emit(f"cv2_key_{kind}", key)
+        emit(f"cv2_path_{kind}", smt_path(key))
+        emit(f"cv2_leaf_{kind}", smt_leaf(smt_path(key), element))
+    emit("cv2_root_single", smt_root([examples["nonce"]]))
+    assert smt_root([examples["nonce"]]) == smt_leaf(smt_path(smt_key(examples["nonce"])), examples["nonce"])
+
+    # Two accounts whose balance paths share a long prefix: the first pair,
+    # in account order, of the first 300 accounts with the longest prefix.
+    def account(i):
+        return i.to_bytes(32, "big")
+
+    def shared(x, y):
+        n = 0
+        while n < 256 and smt_bit(x, n) == smt_bit(y, n):
+            n += 1
+        return n
+
+    paths = [smt_path(smt_key(balance(account(i), usdc, 1, 0))) for i in range(300)]
+    best = max(
+        ((shared(paths[i], paths[j]), i, j) for i in range(300) for j in range(i + 1, 300)),
+        key=lambda t: (t[0], -t[1], -t[2]),
+    )
+    prefix, deep_i, deep_j = best
+    deep_a = balance(account(deep_i), usdc, 250_000_000, 0)
+    deep_b = balance(account(deep_j), usdc, 125_000_000, 5_000_000)
+    emit("cv2_deep_prefix", u16(prefix))
+
+    state = [
+        nonce(a, 1),
+        nonce(b, 1),
+        balance(a, btc, 970_000, 0),
+        balance(a, usdc, 19_520_000, 0),
+        balance(b, btc, 30_000, 0),
+        balance(b, usdc, 80_440_000, 6_520_000),
+        supply(btc, 1_000_000),
+        supply(usdc, 100_000_000),
+        order(0, 1, 2, 0, b, 0, 6_520_000, 1),
+        deep_a,
+        deep_b,
+    ]
+    root = smt_root(state)
+    emit("cv2_state", sequence([byte_string(e) for _, e in smt_items(state)]))
+    emit("cv2_root", root)
+    # The root depends on the set, not the order the elements came in.
+    assert smt_root(list(reversed(state))) == root
+
+    def proof_vectors(name, key, expect):
+        siblings, terminal = smt_prove(state, key)
+        assert smt_verify(root, key, siblings, terminal) == expect
+        emit(f"cv2_{name}_key", key)
+        emit(f"cv2_{name}_proof", smt_encode_proof(siblings, terminal))
+        return siblings, terminal
+
+    proof_vectors("member_order", smt_key(examples["order"]), examples["order"])
+    deep_siblings, _ = proof_vectors("member_deep", smt_key(deep_a), deep_a)
+    assert len(deep_siblings) > prefix
+
+    # Absent keys: the first account (from 0x100) whose balance key ends on
+    # an empty subtree, and the first that ends on another element's leaf.
+    def absent_ending(want_empty):
+        for i in range(0x100, 0x10000):
+            key = smt_key(balance(account(i), btc, 1, 0))
+            siblings, terminal = smt_prove(state, key)
+            if (terminal is None) == want_empty:
+                return key
+        raise RuntimeError("no such key")
+
+    proof_vectors("absent_empty", absent_ending(True), None)
+    _, other = proof_vectors("absent_leaf", absent_ending(False), None)
+    assert other is not None
+
+    # Proofs that must fail: a flipped sibling bit; a present element with a
+    # changed value; another element's leaf off the path asked about.
+    siblings, terminal = smt_prove(state, smt_key(examples["order"]))
+    flipped = [bytes([siblings[0][0] ^ 1]) + siblings[0][1:]] + siblings[1:]
+    changed = order(0, 1, 2, 0, b, 0, 6_520_000, 2)
+    bad = [
+        ("invalid_sibling", smt_key(examples["order"]), flipped, terminal),
+        ("invalid_value", smt_key(examples["order"]), siblings, changed),
+    ]
+    off_key = absent_ending(True)
+    off_siblings, _ = smt_prove(state, off_key)
+    bad.append(("invalid_off_path", off_key, off_siblings, deep_a))
+    for name, key, sibs, term in bad:
+        try:
+            smt_verify(root, key, sibs, term)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{name} verified")
+        emit(f"cv2_{name}_key", key)
+        emit(f"cv2_{name}_proof", smt_encode_proof(sibs, term))
+
+    # The bounds: more than 256 siblings, or an element over 128 bytes, is
+    # refused before any hashing.
+    for sibs, term in ([SMT_EMPTY] * 257, None), ([], u8(1) + a + bytes(100)):
+        try:
+            smt_verify(root, smt_key(examples["nonce"]), sibs, term)
+        except ValueError as error:
+            assert "too many" in str(error) or "too long" in str(error), error
+        else:
+            raise AssertionError("an oversized proof verified")
+
+    # One block later: A's balance changes, B's nonce element is unchanged,
+    # the order fills and leaves, a new order rests.
+    after = [e for e in state if e not in (balance(a, btc, 970_000, 0), examples["order"])]
+    after += [balance(a, btc, 960_000, 10_000), order(0, 2, 0, 0, a, 1, 6_530_000, 1)]
+    emit("cv2_root_after", smt_root(after))
+
+    # The version 2 statement (protocol version 3, D-203): the bare tree root
+    # under commitment 2, signed like version 1's (D-127).
+    context = bytes([0x33]) * 32 + u16(3)
+    claim = u64(10) + bytes([0x44]) * 32 + u8(2) + root
+    statement = context + u64(0) + claim
+    sk, pk = keypair(1)
+    emit("cv2_statement", statement)
+    emit("cv2_statement_digest", h("state-signature", statement))
+    emit("cv2_statement_signature", pk + sign(sk, "state-signature", statement))
+    return out
+
+
 def render(vectors):
     lines = ["# Generated by tools/vectors/gen.py. Do not edit."]
     lines += [f"{name} {value.hex()}" for name, value in vectors]
@@ -909,6 +1182,7 @@ def main():
         (V2_OUTPUT, build_v2()),
         (ORDERBOOK_OUTPUT, build_orderbook()),
         (ZIP215_OUTPUT, build_zip215()),
+        (COMMITMENT_V2_OUTPUT, build_commitment_v2()),
     ):
         text = render(vectors)
         if not args.check:
