@@ -281,6 +281,11 @@ certified height by keeping a clone (E8.4).
   D-85). On protocol version 3 a checkpoint's restored tree must have the root of the
   commitment 2 certificate that comes with it, and every node compares its own root
   with each commitment 2 certificate (D-203).
+- **Proven to clients.** The node keeps the tree at each certified height until its
+  commitment 2 certificate forms, then the newest certified one, and proves an account's
+  nonce and balances and an order by ID from it (D-205): `/proof/account/{id}`,
+  `/proof/order/{market}/{h.t.a}`. The element keys are `element::nonce_key`,
+  `balance_key` and `order_key`.
 - **Reported, and signed on version 3.** The node's `/status` reports `tree_root`, the
   root at the applied height, on the exchange, and `tree_certified`, the highest height
   with a commitment 2 certificate; `/certificate/{height}?commitment=2` serves it. Elements change only through transactions, so nodes

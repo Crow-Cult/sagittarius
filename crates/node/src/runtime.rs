@@ -605,6 +605,23 @@ struct Boot {
     last_result: Option<ExecutionResult>,
     replayed: u64,
     checkpoint: Height,
+    /// D-205: the tree at the certified heights restored or replayed.
+    versions: crate::proofs::Versions,
+}
+
+/// D-205: keeps the tree at a certified height on version 3.
+fn keep_version(
+    versions: &mut crate::proofs::Versions,
+    genesis: &ValidatedGenesis,
+    executor: &Exec,
+    height: Height,
+) {
+    if genesis.context().is_v3()
+        && is_certified_height(height)
+        && let Some(exchange) = executor.exchange()
+    {
+        versions.keep(height, exchange.tree().clone());
+    }
 }
 
 fn boot(
@@ -629,6 +646,8 @@ fn boot(
         last_result = Some(result.clone());
     }
     let checkpoint = checkpoint.map_or(Height::ZERO, |(b, _)| b.height());
+    let mut versions = crate::proofs::Versions::default();
+    keep_version(&mut versions, genesis, &executor, checkpoint);
     let mut from = checkpoint.get() + 1;
     while from <= tip.get() {
         let to = (from + REPLAY_CHUNK - 1).min(tip.get());
@@ -650,6 +669,7 @@ fn boot(
             index.add(&block, &result, genesis);
             last_result = Some(result);
             replayed += 1;
+            keep_version(&mut versions, genesis, &executor, block.height());
         }
         from = to + 1;
     }
@@ -702,6 +722,7 @@ fn boot(
         last_result,
         replayed,
         checkpoint,
+        versions,
     })
 }
 
@@ -875,6 +896,7 @@ async fn run(
         checkpoint_every: spec.checkpoint_every,
         me,
         certifier: StateCertifier::new(),
+        versions: boot.versions,
         status: Status {
             replayed: boot.replayed,
             checkpoint: boot.checkpoint.get(),
@@ -965,6 +987,8 @@ struct Runtime<'a> {
     /// D-127: this validator, and the state certificates it assembles.
     me: ValidatorId,
     certifier: StateCertifier,
+    /// D-205: the state tree at certified heights, for proofs.
+    versions: crate::proofs::Versions,
     /// Held for the node's lifetime: the lock on the data directory.
     _dir: DataDir,
 }
@@ -1322,6 +1346,27 @@ impl Runtime<'_> {
             }
             ApiRequest::Block { height, reply } => {
                 let _ = reply.send(self.store.finalized_at(Height::new(height)).ok().flatten());
+            }
+            ApiRequest::Proof { query, reply } => {
+                let tree = self.versions.newest().map(|(height, tree)| {
+                    (height, tree, self.store.tree_cert(height).ok().flatten())
+                });
+                let store = &self.store;
+                let link = |epoch| store.epoch_link(epoch).ok().flatten();
+                let view = crate::proofs::View {
+                    hasher: &Blake3Hasher,
+                    config: self
+                        .executor
+                        .exchange()
+                        .map(sagittarius_orderbook::Exchange::config),
+                    certifies_tree: self.genesis.context().is_v3(),
+                    has_epochs: self.genesis.context().is_v2(),
+                    tree,
+                    wire: self.genesis.wire(),
+                    epoch: self.store.epoch(),
+                    link: &link,
+                };
+                let _ = reply.send(crate::proofs::answer(&view, &query));
             }
             ApiRequest::Read { read, reply } => {
                 let view = crate::reads::View {
@@ -1797,6 +1842,7 @@ impl Runtime<'_> {
                 let bytes = cert.cert().to_canonical_bytes();
                 if cert.claim().commitment == COMMITMENT_TREE {
                     self.store.put_tree_cert(height, &bytes)?;
+                    self.versions.certified(height);
                     self.status.tree_certified = self.status.tree_certified.max(height.get());
                     self.status.tree_certs += 1;
                 } else {
@@ -1852,6 +1898,7 @@ impl Runtime<'_> {
             };
             if commitment == COMMITMENT_TREE {
                 self.status.tree_certified = height.get();
+                self.versions.certified(height);
             } else {
                 self.status.certified = height.get();
             }
@@ -2107,6 +2154,12 @@ impl Runtime<'_> {
             self.status.tree_root = self.executor.exchange().map(|e| e.tree().root());
             self.record_committed(block, &result);
             self.checkpoint(block.height())?;
+            keep_version(
+                &mut self.versions,
+                self.genesis,
+                &self.executor,
+                block.height(),
+            );
             self.certify_own(block, &result)?;
             last = Some(result);
         }

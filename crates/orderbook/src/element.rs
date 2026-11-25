@@ -39,6 +39,29 @@ pub fn key(element: &[u8]) -> Option<&[u8]> {
     (element.len() > len).then(|| &element[..len])
 }
 
+/// The key of an account's nonce element, whether or not it exists.
+pub fn nonce_key(account: &AccountId) -> Vec<u8> {
+    let mut out = vec![NONCE];
+    account.encode(&mut out);
+    out
+}
+
+/// The key of an account's balance of `asset`, whether or not it exists.
+pub fn balance_key(account: &AccountId, asset: AssetId) -> Vec<u8> {
+    let mut out = vec![BALANCE];
+    account.encode(&mut out);
+    asset.encode(&mut out);
+    out
+}
+
+/// The key of order `id` in `market`, whether or not it rests.
+pub fn order_key(market: MarketId, id: OrderId) -> Vec<u8> {
+    let mut out = vec![ORDER];
+    market.encode(&mut out);
+    id.encode(&mut out);
+    out
+}
+
 pub fn nonce(account: &AccountId, nonce: u64) -> Vec<u8> {
     let mut out = vec![NONCE];
     account.encode(&mut out);
@@ -78,4 +101,30 @@ pub fn order(
     price.encode(&mut out);
     remaining.encode(&mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sagittarius_types::Digest;
+
+    /// The key builders give exactly the prefix [`key`] takes from an
+    /// element (D-202).
+    #[test]
+    fn keys_are_the_elements_identity_prefixes() {
+        let a = AccountId::new(Digest::new([7; 32]));
+        let id = OrderId::new(5, 6, 7);
+        assert_eq!(key(&nonce(&a, 3)), Some(nonce_key(&a).as_slice()));
+        assert_eq!(
+            key(&balance(&a, AssetId(2), 4, 5)),
+            Some(balance_key(&a, AssetId(2)).as_slice())
+        );
+        assert_eq!(
+            key(&order(MarketId(1), id, &a, Side::Ask, 9, 8)),
+            Some(order_key(MarketId(1), id).as_slice())
+        );
+        assert_eq!(key(&supply(AssetId(1), 9)).map(<[u8]>::len), Some(5));
+        assert_eq!(key(&[0x05, 0]), None);
+        assert_eq!(key(&nonce_key(&a)), None, "a key alone is not an element");
+    }
 }

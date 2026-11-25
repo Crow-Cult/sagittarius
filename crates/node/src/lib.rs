@@ -16,6 +16,7 @@ pub mod config;
 pub mod fetch;
 pub mod keys;
 pub mod preverify;
+pub mod proofs;
 pub mod reads;
 pub mod runtime;
 pub mod samples;

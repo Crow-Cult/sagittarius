@@ -14,6 +14,7 @@
 //! | `GET /account/{id}/trades?limit=N` | | `200 {"trades", ...}`: the account's newest fills (D-133) |
 //! | `GET /trades/{market}?after=CURSOR&limit=N` | | `200 {"trades", "next", "truncated"}`: fills after the cursor, or the newest (D-134); each fill carries its block's `time` (milliseconds, `null` before version 2) |
 //! | `GET /certificate/{height}?commitment=1\|2` | | `200 {"height", "block_id", "commitment", "state_root", "next_set_hash", "signers", "bytes"}`: the state certificate (D-127) under commitment 1 (the default) or, on protocol version 3, 2 (D-203), or `404`; `400` for another commitment; `next_set_hash` is set at version 2 boundary heights (D-159), else `null` |
+//! | `GET /proof/account/{id}`, `GET /proof/order/{market}/{h.t.a}`, `GET /epochs?from=E` | | state proofs at the newest certified height and epoch links for light clients (D-205; see the `proofs` module) |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
@@ -107,6 +108,11 @@ pub(crate) enum ApiRequest {
     /// D-131: an order-book read; the answer's status and body.
     Read {
         read: crate::reads::Read,
+        reply: oneshot::Sender<(u16, Value)>,
+    },
+    /// D-205: a state proof or epoch links for a light client.
+    Proof {
+        query: crate::proofs::Query,
         reply: oneshot::Sender<(u16, Value)>,
     },
     /// D-173: a set-change entry; what the node did with it, and its next
@@ -506,6 +512,56 @@ fn account_param(text: &str) -> Result<sagittarius_types::AccountId, Box<Respons
                 "expected a 32-byte hex account ID",
             ))
         })
+}
+
+async fn proof(api: &Api, query: crate::proofs::Query) -> Response {
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::Proof { query, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok((code, body)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(body),
+        )
+            .into_response(),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+async fn proof_account(State(api): State<Api>, Path(id): Path<String>) -> Response {
+    match account_param(&id) {
+        Ok(account) => proof(&api, crate::proofs::Query::Account(account)).await,
+        Err(e) => *e,
+    }
+}
+
+async fn proof_order(
+    State(api): State<Api>,
+    Path((market, order)): Path<(u32, String)>,
+) -> Response {
+    let Some(id) = crate::reads::parse_order_id(&order) else {
+        return error(StatusCode::BAD_REQUEST, "expected an order ID as h.t.a");
+    };
+    let market = sagittarius_orderbook::MarketId(market);
+    proof(&api, crate::proofs::Query::Order { market, id }).await
+}
+
+async fn epochs(State(api): State<Api>, RawQuery(query): RawQuery) -> Response {
+    let from = match param(query.as_deref(), "from") {
+        None => 0,
+        Some(text) => match text.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "from is an epoch number"),
+        },
+    };
+    let from = sagittarius_types::EpochNumber::new(from);
+    proof(&api, crate::proofs::Query::Epochs { from }).await
 }
 
 async fn read(api: &Api, read: crate::reads::Read) -> Response {
@@ -972,6 +1028,9 @@ pub(crate) async fn serve(
         .route("/book/{market}", get(book))
         .route("/order/{height}/{tx}/{action}", get(order))
         .route("/account/{id}", get(account))
+        .route("/proof/account/{id}", get(proof_account))
+        .route("/proof/order/{market}/{order}", get(proof_order))
+        .route("/epochs", get(epochs))
         .route("/account/{id}/orders", get(account_orders))
         .route("/account/{id}/trades", get(account_trades))
         .route("/trades/{market}", get(trades))

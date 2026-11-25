@@ -78,6 +78,11 @@ describe("the allowlist", () => {
       `account/${A}/trades?limit=10`,
       "order/1/2/0",
       "block/3",
+      "certificate/10?commitment=2",
+      `proof/account/${A}`,
+      "proof/order/0/1.2.0",
+      "epochs?from=3",
+      "epochs",
       `tx/${A}`,
     ]
     for (const path of reads) {
@@ -123,6 +128,12 @@ describe("the allowlist", () => {
       "book/-1",
       "..%2Fmetrics",
       "",
+      "proof/account/XYZ",
+      "proof/order/0/1.2",
+      "proof/order/0/1/2/0",
+      "proof/order/x/1.2.0",
+      "proof",
+      "epochs/0",
     ]) {
       const response = await p.handle(...request(path))
       expect({ path, status: response.status }).toEqual({ path, status: 404 })
@@ -141,6 +152,12 @@ describe("the allowlist", () => {
       "book/0?other=1",
       "trades/0?after=1.2.3",
       "status?x=1",
+      "certificate/10?commitment=3",
+      "certificate/10?commitment=02",
+      "epochs?from=-1",
+      "epochs?from=01",
+      "epochs?limit=5",
+      `proof/account/${A}?at=10`,
     ]) {
       expect({
         path,

@@ -29,7 +29,8 @@ const ORDER_ID = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}$`)
 const CURSOR = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}\\.${NUM}$`)
 
 /** What the browser may reach: the node's order-book reads, status,
- * blocks, certificates, transaction lookups and submission (D-180). */
+ * blocks, certificates under either commitment, state proofs and epoch
+ * links (D-205), transaction lookups and submission (D-180). */
 export const ROUTES: readonly Route[] = [
   { method: "GET", path: /^status$/, query: {}, kind: "read" },
   { method: "GET", path: /^markets$/, query: {}, kind: "read" },
@@ -78,7 +79,27 @@ export const ROUTES: readonly Route[] = [
   {
     method: "GET",
     path: new RegExp(`^certificate/${NUM}$`),
+    query: { commitment: /^[12]$/ },
+    kind: "read",
+  },
+  // D-205: what a light client verifies. Each answer is bounded: an
+  // account's proof by the asset count, links by the node's page of 16.
+  {
+    method: "GET",
+    path: new RegExp(`^proof/account/${ID}$`),
     query: {},
+    kind: "read",
+  },
+  {
+    method: "GET",
+    path: new RegExp(`^proof/order/${NUM}/${NUM}\\.${NUM}\\.${NUM}$`),
+    query: {},
+    kind: "read",
+  },
+  {
+    method: "GET",
+    path: /^epochs$/,
+    query: { from: new RegExp(`^${NUM}$`) },
     kind: "read",
   },
   { method: "GET", path: new RegExp(`^tx/${ID}$`), query: {}, kind: "read" },

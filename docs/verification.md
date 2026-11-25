@@ -831,7 +831,7 @@ accepted.
 
 | Requirement | Evidence |
 | --- | --- |
-| The browser reaches only the allowlist, and nothing can point the proxy elsewhere (D-180) | `web/app/lib/node-proxy.test.ts`: every allowed read and the submission forwarded with their checked query; 13 other paths (the node's `/txs`, `/set-change`, `/validators`, `/samples`, `/metrics`, malformed IDs and numbers, an encoded `../`) and 6 bad queries refused before the node; another method 405; no request header forwarded. |
+| The browser reaches only the allowlist, and nothing can point the proxy elsewhere (D-180) | `web/app/lib/node-proxy.test.ts`: every allowed read and the submission forwarded with their checked query (since E8.4 also the proof routes, epoch links and `?commitment=`, D-205); 13 other paths (the node's `/txs`, `/set-change`, `/validators`, `/samples`, `/metrics`, malformed IDs and numbers, an encoded `../`) and 6 bad queries refused before the node; another method 405; no request header forwarded. |
 | Its limits hold | The same file: per client and in total, reads and submissions counted apart, `Retry-After`, bodies over the limit whole or streamed, non-JSON bodies, an answer over the limit, a slow node, no node. |
 | The client reads exactly (D-193) | `web/sdk/test/client.test.ts`: integers beyond 2^53 exact, malformed JSON refused, contexts from the version 0, 1 and 2 genesis vectors, every call against answers shaped as the node writes them, receipts from their bytes, errors and wrong shapes refused. |
 | It works against a node | `web/app/scripts/devnet-smoke.ts` on a devnet (2026-11-23), in process and through `next start`: status, markets, book and account read; an ask signed, submitted, committed, found resting and cancelled; `/metrics` refused. |
@@ -993,6 +993,27 @@ them.
 Found on the way: E8.2's `node/tests/exchange::a_validator_killed_mid_load_rebuilds_the_same_tree`
 killed its validator before the node's first checkpoint once in a workspace run, and
 asserted a restore from one; it now waits for the first checkpoint before the kill.
+
+### Proof API (E8.4)
+
+| Requirement | Evidence |
+| --- | --- |
+| An account's nonce and balances, proven at the newest certified height | `node/tests/proofs::proofs_of_an_account_and_its_orders_verify_from_genesis`: on a version 3 cluster, the answer's commitment 2 certificate verifies under the genesis set and names the answer's height, block and root; the nonce and both balances prove against it, a changed sibling does not, and each proven element and value is what the store replays to at that height; a stranger's nonce and both balances are proven absent. |
+| An order by ID, or its absence | The same test: alice's three resting orders, each proven with its owner, side and remaining size as replayed; an order that never was proven absent; an unknown market 404, a malformed order ID or account 400. |
+| Proofs answer from a certified version | `node::proofs::tests::versions_keep_the_newest_certified_tree_and_the_pending_above_it` (the newest certified tree only, never going back, a certificate that forms before the height executes, the pending versions bounded at 100); the end-to-end test restarts one node alone, with no quorum to certify anything new, and it answers from the tree it rebuilt while replaying. |
+| Epoch links for clients (D-171, D-198) | `node/tests/proofs::a_client_learns_the_next_set_by_its_link_and_checks_a_later_proof`: across the boundary at 1,000, `/epochs?from=0` holds epoch 0's link; its boundary certificate verifies under the genesis set and names the hash of the next set it carries; a proof certified in epoch 1 verifies under that set and not under genesis's. `node::proofs::tests::epoch_links_come_in_pages` (pages of 16, `next`, a missing link 404, 404 without epochs, no proofs before version 3); `node/tests/proofs::version_2_serves_epoch_links_but_no_proofs`. |
+| The app's proxy allows them, checked (D-180) | `web/app/lib/node-proxy.test.ts`: the three routes and `?commitment=2` forwarded; malformed accounts, order IDs, epochs and commitments refused before the node. |
+| Keys | `orderbook::element::tests::keys_are_the_elements_identity_prefixes`: the key builders are exactly the prefixes D-202 takes from an element. |
+
+Mutants, each caught: versions never kept, kept versions not noted as certified when a
+certificate forms or at start, versions not kept while replaying at start (the
+end-to-end tests); older versions kept, versions below the certified height kept, no cap on
+pending ones, the kept tree not compared with its certificate, an order looked up in the
+first market whatever the market asked, links past the page, no next page, a missing link
+skipped (the unit tests); only held balances listed, `locked` read at the wrong offset (the
+end-to-end test); the proxy dropping `?commitment` (its test). Two survived the first run
+(the tree-against-certificate check and the market), which the second market in
+`node::proofs::tests::proofs_check_the_kept_tree_and_take_the_market_asked` now catches.
 
 ## Simulator contract
 
