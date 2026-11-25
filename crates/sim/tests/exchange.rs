@@ -219,3 +219,34 @@ fn the_checker_finds_conflicting_certificates_under_either_commitment() {
         );
     }
 }
+
+/// E8.7 (D-203): on version 3 the checker also requires commitment 2
+/// certificates to have formed, and both commitments at a height to name
+/// one block.
+#[test]
+fn the_checker_requires_tree_certificates_naming_the_same_blocks() {
+    let setup = Setup::exchange(&[1, 1, 1, 1], FAST, 8).at_version(&[1, 1, 1, 1], 3);
+    let parts = setup.parts();
+    let mut c = run_v3(&parts, 14, 40, |_| {});
+    assert!(check(&c).is_empty(), "{:?}", check(&c));
+    let node = c.node_mut(2);
+    let (&height, claim) = node
+        .tree_certified
+        .iter_mut()
+        .next()
+        .expect("a certified height");
+    let mut id = *claim.block_id.as_bytes();
+    id[0] ^= 1;
+    claim.block_id = sagittarius_types::BlockId::new(sagittarius_types::Digest::new(id));
+    let violations = check(&c);
+    assert!(
+        violations.contains(&Violation::CommitmentsSplit { node: 2, height }),
+        "{violations:?}"
+    );
+    c.node_mut(2).tree_certified.clear();
+    let violations = check(&c);
+    assert!(
+        violations.contains(&Violation::NoTreeCertificates { node: 2 }),
+        "{violations:?}"
+    );
+}

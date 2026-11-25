@@ -2,8 +2,9 @@
 """Measures the M4 performance baseline and writes docs/m4-baseline.md (D-94 to D-97).
 
 Conditions (D-94): four equal validators as release-build processes on this
-host over loopback, default genesis timing and limits, protocol version 2
-with 1,000 blocks per epoch (D-174), so every step crosses epoch
+host over loopback, default genesis timing and limits, the node's default
+protocol version (3 on the exchange, D-207: both state commitments
+certified; 2 on key-value) with 1,000 blocks per epoch, so every step crosses epoch
 boundaries. Workload (D-95, D-125): the `sagittarius-node load` generator,
 open loop, fresh accounts per step (funded at genesis), rates stepping up
 until a target fails. On the exchange
@@ -397,7 +398,9 @@ def report(cond, steps, out, seconds, recovery=None):
         "| Topology | 4 equal validators, separate processes, one host, loopback TCP |",
         f"| Genesis timing | {cond['timing']} |",
         "| Limits | protocol defaults (10,000 transactions and 4 MiB per block) |",
-        "| Protocol | version 2, 1,000 blocks per epoch (D-174): runs cross epoch boundaries |",
+        f"| Protocol | version {devnet.default_version(cond['app'])}"
+        f"{' (D-207: commitments 1 and 2 certified)' if cond['app'] == 'exchange' else ' (D-174)'}"
+        ", 1,000 blocks per epoch: runs cross epoch boundaries |",
         f"| Workload | open-loop `sagittarius-node load`, fresh accounts per step (at least "
         f"256, and rate / 8), {WORKLOAD[cond['app']]}, {seconds} s per step; each "
         "account sends to one of the four validators in order, in batches every 50 ms, and "

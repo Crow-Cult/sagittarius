@@ -314,6 +314,42 @@ pub fn catalog() -> Vec<Fixture> {
                 ("byzantine.5", "split=1 withhold=votes,newviews,timeouts"),
             ],
         ),
+        // E8.7 (D-203, D-207): the exchange's default, protocol version 3,
+        // certifies both commitments. The scenarios that stress
+        // certificates again on it: an epoch boundary, a set change there,
+        // crashes on both sides of it, and a Byzantine leader. Every honest
+        // node must certify commitment 2 too, for the same blocks.
+        with(
+            scenario("tree-epoch-handoff", 36, &four, 1_100),
+            &[("app", "exchange"), ("version", "3")],
+        ),
+        with(
+            scenario("tree-set-change", 37, &four, 1_100),
+            &[
+                ("app", "exchange"),
+                ("version", "3"),
+                ("set_change.0", "1,2,3,4"),
+            ],
+        ),
+        with(
+            scenario("tree-epoch-crashes", 38, &four, 1_100),
+            &[
+                ("app", "exchange"),
+                ("version", "3"),
+                ("crash.0", "0@25040..25290"),
+                ("crash.1", "1@25047..25049"),
+                ("crash.2", "2@25350..26500"),
+                ("crash.3", "3@25150..25152"),
+            ],
+        ),
+        with(
+            scenario("tree-byzantine-leader", 39, &four, 60),
+            &[
+                ("app", "exchange"),
+                ("version", "3"),
+                ("byzantine.3", "split=0 withhold=votes"),
+            ],
+        ),
         with(
             scenario("beyond-the-bound", 18, &four, 30),
             &[
@@ -412,6 +448,18 @@ pub fn about(name: &str) -> &'static str {
         }
         "epoch-byzantine-outgoing" => {
             "The validator a set change removes is twinned and equivocates until the boundary; epoch 1 runs without it."
+        }
+        "tree-epoch-handoff" => {
+            "The exchange on protocol version 3 (D-207's default) across the first epoch boundary: both commitments certified on every honest node, for the same blocks."
+        }
+        "tree-set-change" => {
+            "As epoch-set-change, on the exchange at version 3: the new powers take over at the boundary, and commitment 2 is certified on both sides of it."
+        }
+        "tree-epoch-crashes" => {
+            "As epoch-crashes, on the exchange at version 3: nodes rebuild their trees from journals and stores and certify commitment 2 again."
+        }
+        "tree-byzantine-leader" => {
+            "The exchange at version 3 with a Byzantine leader that shows proposals to one node and withholds votes: tree certificates still form."
         }
         "beyond-the-bound" => {
             "Experiment: two Byzantine validators of four (3B >= W). Expected to fork."

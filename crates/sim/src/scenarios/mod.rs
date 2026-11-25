@@ -99,6 +99,7 @@ pub fn check<Net: Network<ConsensusMsg>>(
     violations.extend(consensus::root_violations(&nodes));
     violations.extend(consensus::epoch_violations(&nodes));
     violations.extend(consensus::certificate_violations(&nodes));
+    violations.extend(consensus::tree_certificate_violations(&nodes));
     violations.extend(consensus::attribution_violations(&nodes));
     violations
 }

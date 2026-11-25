@@ -35,13 +35,13 @@ is private.
 ```sh
 export SAG=/tmp/sagittarius
 rm -rf "$SAG"
-python3 scripts/devnet.py --release --serve "$SAG/endpoints.json" --dir "$SAG/devnet" \
-  --protocol-version 3
+python3 scripts/devnet.py --release --serve "$SAG/endpoints.json" --dir "$SAG/devnet"
 ```
 
 It builds `sagittarius-node` in release mode, makes keys and a genesis, and starts four
-validators on localhost: the exchange with a BTC/USDC market, protocol version 3 (both
-state commitments certified, so the app can verify your balances and orders, D-203), epochs
+validators on localhost: the exchange with a BTC/USDC market, protocol version 3 (the
+default, D-207: both state commitments certified, so the app can verify your balances and
+orders), epochs
 of 1,000 blocks, and a client key that is funded and is the faucet. It is ready when it prints
 `[devnet] serving; endpoints in …/endpoints.json`. Leave it running;
 **Ctrl-C** stops all four validators and removes `endpoints.json`.
@@ -131,7 +131,7 @@ longer.
 | Simulator without the consensus crates | `cargo clippy -p sagittarius-sim --no-default-features --all-targets --locked -- -D warnings`, `cargo test -p sagittarius-sim --no-default-features --locked` | 1 min |
 | M3 acceptance report | `cargo run -p sagittarius-sim --release --locked -- all --check docs/m3-acceptance.md` | 2 min |
 | Storage as a node builds it | `cargo clippy -p sagittarius-storage --lib --locked -- -D warnings` | seconds |
-| Devnet with a killed node and a set change | `python3 scripts/devnet.py`, then `python3 scripts/devnet.py --protocol-version 3` (both commitments certified, D-203) | 2 min |
+| Devnet with a killed node and a set change | `python3 scripts/devnet.py --light-client` (version 3, the default: both commitments certified and checked by the SDK's light client, D-207, D-198), then `python3 scripts/devnet.py --protocol-version 2` | 2 min |
 | Performance harness | `python3 scripts/bench.py --smoke` | 1 min |
 | Dependency policy | `cargo install --locked cargo-deny` once, then `cargo deny check advisories bans licenses sources`, `python3 scripts/check_core_deps.py --self-test`, `python3 scripts/check_core_deps.py` | seconds |
 | Decision records | `python3 scripts/check_adr.py --self-test`, `python3 scripts/check_adr.py`, `python3 scripts/check_verification.py` | seconds |

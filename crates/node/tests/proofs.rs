@@ -401,3 +401,99 @@ async fn a_client_learns_the_next_set_by_its_link_and_checks_a_later_proof() {
         node.stop().await.unwrap();
     }
 }
+
+/// E8.7 (D-197, D-205): an honest change is provable within ten heights. A
+/// transaction committed at height c is proven by the node at the first
+/// certified height at or above c, at most c + 9 (`CERTIFY_EVERY`), as soon
+/// as that height's commitment 2 certificate forms (the node then reports it
+/// as its newest), so the light client marks it verified at its next look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_is_proven_at_the_first_certified_height_after_its_block() {
+    let cluster = v3_cluster("proof-latency");
+    let mut nodes = Vec::new();
+    for i in 0..4 {
+        nodes.push(cluster.start(i).await);
+    }
+    reach(&mut nodes[0], 2).await;
+    let path = format!("/proof/account/{}", hex(alice_id().as_bytes()));
+    // Watch the node's proofs from before the change, as fast as it answers.
+    let node = nodes[1].api_addr.unwrap();
+    let watching = {
+        let path = path.clone();
+        tokio::spawn(async move {
+            // (proof height, proven nonce, the node's newest tree
+            // certificate just before the proof was asked for)
+            let mut seen: Vec<(u64, u64, u64)> = Vec::new();
+            let mut after = 0;
+            let deadline = tokio::time::Instant::now() + WAIT;
+            while tokio::time::Instant::now() < deadline {
+                let (_, status) = get_at(node, "/status").await;
+                let newest = status["tree_certified"].as_u64().unwrap_or(0);
+                let (code, body) = get_at(node, &path).await;
+                if code == 200 {
+                    let height = body["height"].as_u64().unwrap();
+                    let nonce = body["nonce"]["value"].as_u64().unwrap();
+                    if seen.last() != Some(&(height, nonce, newest)) {
+                        seen.push((height, nonce, newest));
+                    }
+                    // Keep watching a while after the change is proven.
+                    if nonce == 1 && seen.len() > 1 {
+                        after += 1;
+                        if after > 50 {
+                            return seen;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            panic!("the change was never proven: {seen:?}");
+        })
+    };
+    let body = Body::new(vec![Action::Place {
+        market: DEVNET_MARKET,
+        side: Side::Ask,
+        price: 6_500_000,
+        size: 1,
+        tif: Tif::Gtc,
+    }])
+    .to_canonical_bytes();
+    let tx = Transaction::sign(&alice(), cluster.net.context(), 0, body);
+    let id = hex(tx.id(&Blake3Hasher, cluster.net.context()).as_bytes());
+    post(
+        &nodes[0],
+        &format!("{{\"tx\": \"{}\"}}", hex(&tx.to_canonical_bytes())),
+    )
+    .await;
+    let seen = watching.await.unwrap();
+    let committed = loop {
+        let (code, status) = get(&nodes[1], &format!("/tx/{id}")).await;
+        if code == 200 && status["status"] == "committed" {
+            break status["height"].as_u64().unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let first_certified = committed.div_ceil(10) * 10;
+    let &(proven_at, _, _) = seen.iter().find(|(_, nonce, _)| *nonce == 1).unwrap();
+    // Every proof below the change's block holds the old nonce, and the
+    // first that covers it is at the first certified height after it.
+    assert!(
+        seen.iter()
+            .all(|&(h, nonce, _)| (h < committed) == (nonce == 0)),
+        "committed at {committed}: {seen:?}"
+    );
+    // That proof is served while its certificate is the node's newest: as
+    // soon as it forms, not a certificate later.
+    assert!(
+        seen.iter()
+            .any(|&(h, _, newest)| h == first_certified && newest == first_certified),
+        "committed at {committed}: {seen:?}"
+    );
+    assert_eq!(
+        proven_at, first_certified,
+        "committed at {committed}, proven at {proven_at}: {seen:?}"
+    );
+    assert!(proven_at - committed < 10);
+    for node in nodes {
+        node.stop().await.unwrap();
+    }
+}

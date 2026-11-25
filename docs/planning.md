@@ -36,7 +36,7 @@ decisions log.
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
-| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 to E8.6 done (2026-11-25); next E8.7, the exit gate | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
+| M8 | Verified state in the browser (D-136, D-197 to D-199) | Done (2026-11-25): E8.1 to E8.7; new exchange chains are version 3 (D-207); a lying node is caught in CI | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
@@ -151,7 +151,8 @@ In order, the work that unblocks the most:
     (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); E8.2
     done (2026-11-24, D-204); E8.3 done (2026-11-25, D-203 accepted); E8.4 done (2026-11-25,
     D-205), with two node fixes its light client found (D-206); E8.5 done (2026-11-25, D-198
-    accepted); E8.6 done (2026-11-25, D-197 and D-199 accepted); next E8.7, the exit gate.
+    accepted); E8.6 done (2026-11-25, D-197 and D-199 accepted); E8.7 done (2026-11-25,
+    D-207): M8 is done. Next: T1, the public testnet.
 
 ---
 
@@ -1424,14 +1425,27 @@ refused. See [verification](verification.md#screens-e86).
 
 ### E8.7 Exit gate
 
-- [ ] End to end: a node that lies about a balance, an order or a link is caught and shown;
+- [x] End to end: a node that lies about a balance, an order or a link is caught and shown;
       the honest path shows values turning verified within ten heights.
-- [ ] The baseline meets its targets with version 2 on; the M3 report and the simulator's
+- [x] The baseline meets its targets with version 2 on; the M3 report and the simulator's
       scenarios pass with version 2 statements.
 
 Done when: on the devnet, the browser shows its account's balances, nonce and orders verified
 against the current set's certified root, learnt from genesis, and the end-to-end suite
 catches a lying node in CI.
+
+Done (2026-11-25): [D-207](adr/D-207-version-3-by-default-on-the-exchange.md), superseding
+D-174: new exchange chains are protocol version 3 by default (both commitments certified),
+key-value chains version 2; the devnet and the baseline follow, and CI runs a version 2
+exchange devnet beside the default. "Within ten heights" is tested twice, since the e2e
+devnet makes about 100 blocks a second against a half-second poll: a node proves a change at
+the first certified height after its block (`node/tests/proofs`), and the browser shows a
+funded balance verified within 5 s of first showing it (`web/e2e/tests/verify.spec.ts`).
+The end-to-end suite catches a node lying about a balance, an order (signing pauses again),
+and an epoch link (every value refused). The simulator gains four version 3 exchange
+scenarios and checks that commitment 2 certificates form, for the same blocks as
+commitment 1's; the M3 report passes 38 of 38. The baseline, re-measured on version 3,
+meets every target. See [verification](verification.md#exit-gate-e87).
 
 ---
 

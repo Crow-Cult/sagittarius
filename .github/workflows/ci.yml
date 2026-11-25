@@ -51,11 +51,12 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
         working-directory: web
-      - run: python3 scripts/devnet.py
-      # D-203: the same scenario on protocol version 3, both commitments
-      # certified, until new chains default to it (E8.7); D-198: the SDK's
-      # light client then checks every node from genesis.
-      - run: python3 scripts/devnet.py --protocol-version 3 --light-client
+      # D-207: the exchange's default, protocol version 3, both commitments
+      # certified; D-198: the SDK's light client then checks every node from
+      # genesis.
+      - run: python3 scripts/devnet.py --light-client
+      # Version 2 chains stay valid: commitment 1 alone (D-174).
+      - run: python3 scripts/devnet.py --protocol-version 2
       # D-97: the baseline harness keeps working (no targets judged in CI).
       - run: python3 scripts/bench.py --smoke
 

@@ -1,17 +1,16 @@
 ---
 id: D-174
 title: Version 2 by default: the genesis builder and sagittarius-node genesis choose protocol
-status: accepted
+status: superseded
 date: 2026-11-22
 deciders: [maintainer]
 area: execution
 kind: code
 refines: []
 supersedes: [D-158]
-superseded_by: []
+superseded_by: [D-207]
 enforced_by:
-  - config::genesis::tests::the_builder_defaults_to_version_2
-  - node/tests/cli::an_exchange_genesis_and_order_transactions
+  - review
 ---
 
 # D-174: Version 2 by default: the genesis builder and sagittarius-node genesis choose protocol
@@ -34,7 +33,6 @@ New chains get epochs and block times without a flag, while the version 0 and 1 
 
 ## Confirmation
 
-Checked by:
-
-- `config::genesis::tests::the_builder_defaults_to_version_2`
-- `node/tests/cli::an_exchange_genesis_and_order_transactions`
+Superseded by [D-207](D-207-version-3-by-default-on-the-exchange.md) (E8.7), which
+keeps version 2 as the key-value application's default and makes version 3 the
+exchange's; its tests replace this record's.

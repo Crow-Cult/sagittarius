@@ -34,22 +34,36 @@ export function run(): Run {
   return JSON.parse(readFileSync(STATE, "utf8")) as Run
 }
 
-/**
- * E8.6: the app's node inflates `account`'s available balance of `asset` by
- * `add` units in its live answers; `undefined` stops it.
- */
-export async function lie(
-  account: string,
-  change?: { asset: number; add: bigint }
-): Promise<void> {
+async function tellLiar(body: object): Promise<void> {
   const response = await fetch(`${run().liar}/__lie`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(
-      change ? { account, asset: change.asset, add: change.add.toString() } : { account }
-    ),
+    body: JSON.stringify(body),
   })
   if (!response.ok) throw new Error(`the liar answered ${response.status}`)
+}
+
+/**
+ * E8.6: the app's node inflates `account`'s available balance of `asset` by
+ * `add` units in its live answers (E8.7: or its first listed order's size by
+ * `order` lots); `undefined` stops it.
+ */
+export async function lie(
+  account: string,
+  change?: { asset: number; add: bigint } | { order: bigint }
+): Promise<void> {
+  await tellLiar(
+    change === undefined
+      ? { account }
+      : "order" in change
+        ? { account, order: change.order.toString() }
+        : { account, asset: change.asset, add: change.add.toString() }
+  )
+}
+
+/** E8.7: the app's node serves epoch links with a signature byte changed. */
+export async function forgeLinks(on: boolean): Promise<void> {
+  await tellLiar({ epochs: on })
 }
 
 export function clients(): NodeClient[] {

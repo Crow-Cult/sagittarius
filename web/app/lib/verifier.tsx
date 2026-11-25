@@ -139,6 +139,12 @@ function setCache() {
     : new IndexedDbSetCache()
 }
 
+/** E8.7: the node's epoch links did not verify (D-198). */
+class LinkRefused extends Error {}
+
+/** What a refused link is reported as. */
+export const LINK_FIELD = "epoch link"
+
 /** A proof answer the node could not give: wait for the next certificate. */
 function unanswered(error: unknown): boolean {
   return !(error instanceof Refused)
@@ -212,12 +218,15 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
       } else if (key[2] === "orders" && key[3] === ORDERS_SHOWN) {
         const page = data as OrdersPage
         shownOrders.current.record(page.height, page)
+        if (page.height % CERTIFY_EVERY === 0n) {
+          aim.current = { height: page.height, until: Date.now() + AIM_MS }
+        }
       }
     })
   }, [queryClient, account])
 
-  // Prove what is shown each time the certified height advances, and the
-  // account again while an answer for a certified height awaits its proof.
+  // Prove what is shown each time the certified height advances, and again
+  // while an answer for a certified height awaits its proof.
   useEffect(() => {
     if (!client || !account) return
     let running = false
@@ -228,7 +237,12 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
 
     async function synced(epoch: bigint) {
       if (epoch > (client as LightClient).epoch) {
-        await (client as LightClient).sync((from) => node.epochs(from))
+        try {
+          await (client as LightClient).sync((from) => node.epochs(from))
+        } catch (error) {
+          if (error instanceof Refused) throw new LinkRefused(error.message)
+          throw error
+        }
       }
     }
 
@@ -240,13 +254,30 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
         target !== null &&
         target.height > lastProven &&
         Date.now() < target.until
-      const full = live.certified > lastCertified
-      if (!full && !aiming) return
+      const advanced = live.certified > lastCertified
+      if (!advanced && !aiming) return
       running = true
       const lies: Lie[] = []
       const refused = new Map<string, string>()
       let proven: VerifiedAccount | undefined
       const orders = new Map<string, VerifiedOrder>()
+      const page = queryClient.getQueryData<OrdersPage>([
+        "account",
+        account,
+        "orders",
+        ORDERS_SHOWN,
+      ])
+      // E8.7: a link that does not verify leaves nothing checkable: every
+      // value shown is refused, under the link.
+      let linkRefused = false
+      const refuseAll = (error: LinkRefused) => {
+        linkRefused = true
+        const reason = `the node served an epoch link that does not verify: ${error.message}`
+        refused.set(fields.all, reason)
+        if (!lies.some((l) => l.field === LINK_FIELD)) {
+          lies.push({ field: LINK_FIELD, reason })
+        }
+      }
       try {
         try {
           const answer = await node.accountProof(account as string)
@@ -261,22 +292,19 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
             if (!stopped) setFailed(true)
             return
           }
-          if (unanswered(error)) return
-          const reason = `the account's proof was refused: ${(error as Error).message}`
-          refused.set(fields.nonce, reason)
-          for (const b of live.balances)
-            refused.set(fields.balance(b.asset), reason)
-          lies.push({ field: "account proof", reason })
+          if (error instanceof LinkRefused) refuseAll(error)
+          else if (unanswered(error)) return
+          else {
+            const reason = `the account's proof was refused: ${(error as Error).message}`
+            refused.set(fields.nonce, reason)
+            for (const b of live.balances)
+              refused.set(fields.balance(b.asset), reason)
+            lies.push({ field: "account proof", reason })
+          }
         }
-        const page = queryClient.getQueryData<OrdersPage>([
-          "account",
-          account,
-          "orders",
-          ORDERS_SHOWN,
-        ])
         const upTo = proven?.height ?? live.certified
         await Promise.all(
-          (full ? (page?.orders ?? []) : [])
+          (linkRefused ? [] : (page?.orders ?? []))
             .filter((o) => o.order.height <= upTo)
             .map(async (o) => {
               const field = fields.order(o.market, o.order)
@@ -295,6 +323,7 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
                 )
                 if (lie) lies.push(lie)
               } catch (error) {
+                if (error instanceof LinkRefused) return refuseAll(error)
                 if (unanswered(error)) return
                 const reason = `the order's proof was refused: ${(error as Error).message}`
                 refused.set(field, reason)
@@ -302,7 +331,7 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
               }
             })
         )
-        if (full) lastCertified = live.certified
+        if (advanced) lastCertified = live.certified
         for (const lie of lies) refused.set(lie.field, lie.reason)
         if (stopped) return
         setHeld((h) => {
@@ -312,7 +341,7 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
             verification: {
               state: "ready",
               account: proven ?? before.account,
-              orders: full ? orders : before.orders,
+              orders,
               refused: new Map([...before.refused, ...refused]),
             },
           }

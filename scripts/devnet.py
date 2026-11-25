@@ -25,7 +25,9 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
   `web/node_modules`);
 - the survivors stop cleanly on SIGTERM.
 
-On version 2 (the default, D-174) the chain has 1,000 blocks per epoch, and a
+The protocol version is the node's default unless asked for: 3 on the
+exchange (D-207), 2 on the key-value application (D-174). From version 2
+the chain has 1,000 blocks per epoch, and a
 fifth process with a key outside the genesis set starts as a follower (D-153).
 While the client trades, `set-change propose`, `sign` (by all four) and
 `submit` move the fifth key into the next epoch's set and v3 out of it
@@ -42,15 +44,12 @@ committing on all five.
     scripts/devnet.py --binary PATH   use an existing binary
     scripts/devnet.py --dir PATH      keep keys, configs, data, and logs there
     scripts/devnet.py --app key-value the toy key-value application instead
-    scripts/devnet.py --protocol-version 3
-                                      a version 3 chain (D-203, exchange only):
-                                      both commitments certified
     scripts/devnet.py --protocol-version 2
-                                      a version 2 chain (D-154): every committed
-                                      transaction also reports its block time
-    scripts/devnet.py --protocol-version 3 --light-client
-                                      also check every node with the SDK's
-                                      light client (E8.5, D-198)
+                                      a version 2 exchange (D-154), commitment 1
+                                      alone; version 3 is the default (D-207)
+    scripts/devnet.py --light-client  also check every node of the version 3
+                                      exchange with the SDK's light client
+                                      (E8.5, D-198)
 
 Standard library only.
 """
@@ -79,10 +78,39 @@ def log(message):
     print(f"[devnet] {message}", flush=True)
 
 
+# Ports this process gave out: a probe frees its port at once, so two calls
+# must not pick the same one before the nodes bind them.
+HANDED_OUT = set()
+
+
+def ephemeral_low():
+    """The lowest port the kernel gives outgoing connections (Linux; macOS
+    starts higher)."""
+    try:
+        return int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 32768
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A free port below the ephemeral range. A node killed and started
+    again binds its ports anew; a port the kernel can also hand to outgoing
+    connections may meanwhile be some connection's source port, and the
+    restarted node then fails to bind it and exits (seen in the end-to-end
+    suite's restart test, E8.7)."""
+    high = min(ephemeral_low(), 49152) - 1
+    for _ in range(200):
+        port = random.randint(20000, high)
+        if port in HANDED_OUT:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            HANDED_OUT.add(port)
+            return port
+    raise RuntimeError("no free port below the ephemeral range")
 
 
 def run(binary, *args):
@@ -203,13 +231,20 @@ FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
 EPOCH_LENGTH = 1000
 
 
-def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version="2", extra=0):
+def default_version(app):
+    """The node's default protocol version for `app` (D-174, D-207)."""
+    return "3" if app == "exchange" else "2"
+
+
+def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version=None, extra=0):
     """Keys, genesis and configs. On the exchange (D-125) the client key is
     funded and is the faucet, and each `fund` entry (`SEED:COUNT`) funds the
-    load generator's accounts of that seed. `version` is the protocol version,
+    load generator's accounts of that seed. `version` is the protocol version
+    (the node's default for `app` unless given),
     2 by default (D-174), with 1,000 blocks per epoch so runs cross
     boundaries. `extra` more nodes get keys outside the genesis set and
     configs that dial the validators: they follow (D-153)."""
+    version = version or default_version(app)
     identities = []
     for i in range(NODES + extra):
         identities.append(run(binary, "keygen", "--out", workdir / f"v{i}" / "keys"))
@@ -445,7 +480,8 @@ def light_check(genesis, client_dir, binary, nonce, epoch, nodes):
     return reports
 
 
-def scenario(binary, workdir, keep, app, version="2", light_client=False):
+def scenario(binary, workdir, keep, app, version=None, light_client=False):
+    version = version or default_version(app)
     membership = int(version) >= 2
     nodes, genesis, client = setup(binary, workdir, app=app, version=version,
                                    extra=1 if membership else 0)
@@ -584,7 +620,7 @@ def scenario(binary, workdir, keep, app, version="2", light_client=False):
     log(f"all {len(codes)} nodes stopped cleanly")
 
 
-def serve(binary, workdir, endpoints, version="2"):
+def serve(binary, workdir, endpoints, version=None):
     """Four validators on the exchange, for tests that drive them (W1.6).
     `endpoints` gets, once every node finalizes: each node's API, process
     ID, command and log, the genesis and the client (faucet) key. A test may
@@ -644,13 +680,15 @@ def main():
                         help="no checks: run four validators, write their endpoints to FILE")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
-    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3"], default="2",
-                        help="the genesis protocol version (default: 2, D-174)")
+    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3"],
+                        help="the genesis protocol version (default: the node's, 3 on the "
+                             "exchange and 2 on key-value; D-174, D-207)")
     parser.add_argument("--light-client", action="store_true",
                         help="version 3: check every node with the SDK's light client (D-198)")
     args = parser.parse_args()
-    if args.light_client and args.protocol_version != "3":
-        parser.error("--light-client needs --protocol-version 3")
+    version = args.protocol_version or default_version(args.app)
+    if args.light_client and version != "3":
+        parser.error("--light-client needs protocol version 3 (the exchange's default)")
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))

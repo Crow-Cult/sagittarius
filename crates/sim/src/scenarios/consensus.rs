@@ -280,6 +280,12 @@ pub enum Violation {
         height: u64,
         commitment: u8,
     },
+    /// D-203, E8.7: a certifying node on protocol version 3 ended the run
+    /// with commitment 1 certificates and none under commitment 2.
+    NoTreeCertificates { node: NodeIndex },
+    /// D-203: the two commitments' certificates at one height name
+    /// different blocks.
+    CommitmentsSplit { node: NodeIndex, height: u64 },
     /// Two nodes hold different state certificates for one height and
     /// commitment.
     CertificateConflict {
@@ -1679,6 +1685,43 @@ pub(crate) fn certificate_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violat
                     });
                 }
             }
+        }
+    }
+    out
+}
+
+/// D-203, E8.7: on protocol version 3, a node that certified commitment 1
+/// certified commitment 2 too, and at a height certified under both, both
+/// name the same block. A run where commitment 2 never certified would
+/// otherwise pass the other checks unnoticed.
+pub(crate) fn tree_certificate_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for node in nodes {
+        let net = node.parts.net;
+        if !node.certifies
+            || !sagittarius_types::commitments(net.context())
+                .contains(&sagittarius_types::COMMITMENT_TREE)
+        {
+            continue;
+        }
+        // A node whose own tree root diverged stores no commitment 2
+        // certificate, and already says why.
+        let diverged = node.violations.iter().any(|v| {
+            matches!(v, Violation::StateDiverged { commitment, .. }
+                if *commitment == sagittarius_types::COMMITMENT_TREE)
+        });
+        if !diverged && !node.certified.is_empty() && node.tree_certified.is_empty() {
+            out.push(Violation::NoTreeCertificates { node: node.index });
+        }
+        if let Some((&height, _)) = node.tree_certified.iter().find(|(h, c)| {
+            node.certified
+                .get(h)
+                .is_some_and(|d| d.block_id != c.block_id)
+        }) {
+            out.push(Violation::CommitmentsSplit {
+                node: node.index,
+                height,
+            });
         }
     }
     out

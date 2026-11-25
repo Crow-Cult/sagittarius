@@ -244,12 +244,18 @@ impl GenesisBuilder {
         self
     }
 
-    /// Unless overridden, version 2 for both applications (D-174):
-    /// block timestamps and epochs. Versions 0 and 1 stay available for
-    /// existing chains. The epoch length is set exactly from version 2.
+    /// Unless overridden, version 3 for the exchange (D-207): both state
+    /// commitments certified, so clients can verify the exchange's state;
+    /// version 2 for the key-value application, which has no state tree
+    /// (D-174). Versions 0 to 2 stay available for existing chains. The
+    /// epoch length is set exactly from version 2.
     pub fn build(mut self) -> GenesisConfig {
         self.validators.sort_by_key(|entry| entry.id);
-        let protocol_version = self.protocol_version.unwrap_or(PROTOCOL_V2);
+        let default = match self.application {
+            Application::Exchange(_) => PROTOCOL_V3,
+            Application::KeyValue => PROTOCOL_V2,
+        };
+        let protocol_version = self.protocol_version.unwrap_or(default);
         let epoch_length = (protocol_version >= PROTOCOL_V2)
             .then(|| self.epoch_length.unwrap_or(DEFAULT_EPOCH_LENGTH));
         GenesisConfig {
@@ -428,21 +434,27 @@ mod tests {
             .build()
     }
 
-    /// D-174: new chains are version 2 with 10,000 blocks per epoch, for
-    /// either application, unless a version is asked for.
+    /// D-207 (refining D-174): new exchange chains are version 3, new
+    /// key-value chains version 2, both with 10,000 blocks per epoch,
+    /// unless a version is asked for.
     #[test]
-    fn the_builder_defaults_to_version_2() {
+    fn the_builder_defaults_to_version_3_for_the_exchange_and_2_otherwise() {
         let validators =
             |b: GenesisBuilder| (1..=4).fold(b, |b, i| b.validator(key(i), u64::from(i)));
         let kv = validators(GenesisConfig::builder()).build();
         let ex = validators(GenesisConfig::builder())
             .exchange(exchange())
             .build();
-        for cfg in [kv, ex] {
-            assert_eq!(cfg.protocol_version, PROTOCOL_V2);
+        for (cfg, version) in [(kv, PROTOCOL_V2), (ex, PROTOCOL_V3)] {
+            assert_eq!(cfg.protocol_version, version);
             assert_eq!(cfg.epoch_length, Some(DEFAULT_EPOCH_LENGTH));
             assert!(cfg.validate().is_ok());
         }
+        let ex2 = validators(GenesisConfig::builder())
+            .exchange(exchange())
+            .protocol_version(PROTOCOL_V2)
+            .build();
+        assert_eq!(ex2.protocol_version, PROTOCOL_V2);
         let old = validators(GenesisConfig::builder())
             .protocol_version(0)
             .build();

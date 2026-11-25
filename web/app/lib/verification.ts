@@ -62,6 +62,9 @@ export class Shown<T> {
 
 /** Keys naming each verifiable value, for refused marks. */
 export const fields = {
+  /** E8.7: every value, when nothing the node shows can be checked (a
+   * forged epoch link). */
+  all: "*",
   nonce: "nonce",
   balance: (asset: number) => `balance:${asset}`,
   order: (market: number, id: OrderId) =>
@@ -172,6 +175,9 @@ export interface AccountMarks {
   readonly nonce: Mark
   /** By asset ID. */
   readonly balances: ReadonlyMap<number, Mark>
+  /** Any asset `balances` does not name: unverified, or refused with
+   * everything (E8.7). */
+  readonly other: Mark
 }
 
 function verifiedIf(same: boolean, height: bigint): Mark {
@@ -214,7 +220,7 @@ export function accountMarks(
   // whichever answer is newer.
   const usable = live !== undefined && proven !== undefined
   const mark = (field: string, same: () => boolean): Mark => {
-    const reason = refused.get(field)
+    const reason = refused.get(field) ?? refused.get(fields.all)
     if (reason !== undefined) return { kind: "refused", reason }
     return usable ? verifiedIf(same(), proven.height) : UNVERIFIED
   }
@@ -236,9 +242,11 @@ export function accountMarks(
       )
     }
   }
+  const all = refused.get(fields.all)
   return {
     nonce: mark(fields.nonce, () => live?.nonce === proven?.nonce),
     balances,
+    other: all === undefined ? UNVERIFIED : { kind: "refused", reason: all },
   }
 }
 
@@ -248,7 +256,9 @@ export function orderMark(
   proven: VerifiedOrder | undefined,
   refused: ReadonlyMap<string, string>
 ): Mark {
-  const reason = refused.get(fields.order(live.market, live.order))
+  const reason =
+    refused.get(fields.order(live.market, live.order)) ??
+    refused.get(fields.all)
   if (reason !== undefined) return { kind: "refused", reason }
   if (!proven || proven.resting === null) return UNVERIFIED
   return verifiedIf(restingEquals(proven.resting, live), proven.height)

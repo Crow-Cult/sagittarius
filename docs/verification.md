@@ -733,8 +733,8 @@ then the keys outside the genesis set.
 | Handoff under partition, crashes and a Byzantine outgoing member | `epoch-partition` (validator 3 cut off across the boundary while the joining node is down: epoch 1 has no quorum until the joiner restarts, then 3 catches up into epoch 1), `epoch-byzantine-outgoing` (the removed validator twinned and equivocating until the boundary; 6 equivocations caught), `epoch-crashes` (E6.4: every node crashes around the boundary). Each with the D-50 liveness bound after GST and the fork, regression and forged-attribution oracles at every event. |
 | Followers in the simulator (D-175) | `sim/tests/epochs::a_key_outside_the_set_follows_across_the_boundary` (a key outside the set follows across a boundary that leaves it out, signs nothing, is sent none of the set's broadcasts, and reaches the validators' roots). |
 | Submission (D-173) | `node::set_change::tests::a_proposal_round_trips_signs_and_assembles_in_set_order` (a tampered file refused, a key outside the set cannot sign, signatures assembled in set order), `node::set_change::tests::the_pool_is_bounded_proposes_for_the_next_epoch_and_prunes`; the swap test above (accepted, then known or already pending; a truncated and a wrong-epoch entry refused with execution's reason; gossiped to the other three; an epoch 0 change gossiped in epoch 1 refused and not held; `GET /validators` and `/status` after the boundary); `network::frame::tests::a_set_change_frame_is_version_2_only`; the golden vector `msg_set_change`. |
-| Devnet | `scripts/devnet.py`: on version 2 (the default) a fifth process follows; `set-change propose`, `sign` by all four and `submit` move it in and v3 out while the client trades; every node reports the new set, the fifth proposes, v3 follows, and 10 more transactions commit on all five. Version 1 runs the earlier checks unchanged. |
-| Version 2 by default (D-174) | `config::genesis::tests::the_builder_defaults_to_version_2`, `node/tests/cli::an_exchange_genesis_and_order_transactions` (version 2 and 10,000-block epochs unless asked; versions 0 and 1 on request). The [baseline](m4-baseline.md), rerun at 1,000-block epochs, meets every target. |
+| Devnet | `scripts/devnet.py`: from version 2 (since E8.7 the exchange's default is version 3, D-207) a fifth process follows; `set-change propose`, `sign` by all four and `submit` move it in and v3 out while the client trades; every node reports the new set, the fifth proposes, v3 follows, and 10 more transactions commit on all five. Version 1 runs the earlier checks unchanged. |
+| Version 2 by default (D-174; superseded by D-207 in E8.7) | `node/tests/cli::an_exchange_genesis_and_order_transactions` (versions 2 and 1 on request). The [baseline](m4-baseline.md), rerun at 1,000-block epochs, met every target; since E8.7 the defaults are D-207's (see "Exit gate (E8.7)"). |
 
 Negative controls (mutants), each caught by the tests named above: a node that does not
 gossip an accepted entry, never prunes its entries, keeps them once a set is pending, holds
@@ -975,7 +975,7 @@ covers the store the restore reads.
 | Storage | `storage/tests/store::certificates_of_both_commitments_are_kept_newest_and_at_snapshots`, `storage/tests/store::a_certified_checkpoint_becomes_the_new_finalized_base` (the tree certificate replaced with the base), `storage/tests/epochs::epoch_proofs_are_kept_and_a_conflicting_one_is_refused` (a tree certificate at a boundary is not the epoch's proof). |
 | The simulator: a root mismatch and a lying validator | `sim/tests/exchange::version_3_certifies_the_tree_root_beside_the_lthash_root` (every node certifies both, each its own root, one block per height); `sim/tests/exchange::a_node_with_a_wrong_tree_root_diverges_under_commitment_2_only` (the only violations are that node's `StateDiverged` under commitment 2; the others certify without it); `sim/tests/exchange::a_validator_that_signs_a_wrong_tree_root_is_outvoted` (`lie-tree`: wrong roots re-signed with its own key never certify, and no honest node diverges); `sim/tests/exchange::the_checker_finds_conflicting_certificates_under_either_commitment`. |
 | Genesis and encodings | `config::genesis::tests::rejects_each_class_of_invalid_genesis` (version 3 needs the exchange; version 4 is refused); `testkit/tests/vectors_v3::rust_matches_independent_python_v3_vectors` and `testkit/tests/vectors_v3::every_v3_golden_encoding_is_the_only_encoding_of_its_value`: the version 3 genesis, commitment 2 votes below and at a boundary, the commitment 2 certificate and a snapshot response carrying it, from `build_v3` in `tools/vectors/gen.py`, each the only encoding of its value. |
-| Real processes | `scripts/devnet.py --protocol-version 3` in CI: after a SIGKILL and restart and a set change, all four hold one commitment 2 claim at a common height, for commitment 1's block, and both certificates at the boundary name the same next set. |
+| Real processes | `scripts/devnet.py` in CI (version 3 is the default since E8.7, D-207): after a SIGKILL and restart and a set change, all four hold one commitment 2 claim at a common height, for commitment 1's block, and both certificates at the boundary name the same next set. |
 
 Mutants, each caught: no commitment check on votes and certificates; version 3
 certifying commitment 1 only; one certifier slot per height whatever the commitment
@@ -1046,7 +1046,7 @@ runs of 5.
 | The genesis set, from the chain context (D-198) | `web/app/lib/chain-route.test.ts`: `/api/chain` serves the genesis configuration's bytes beside the chain ID they hash to; the light client opens from them, and refuses them under another chain ID. |
 | Links followed across set changes, forgeries refused, the cache resumed (D-198) | `web/sdk/test/light.test.ts`, on a chain built in the test with its own keys and two set changes: followed a page at a time; a link below quorum, signed by the next set, carrying a set it does not name, at another boundary or off a boundary, under commitment 2, naming another epoch, carrying an ID that is not its key's, with a signer beyond the set, or out of order refused; a node whose links end before its epoch refused; the cache resumes from the newest epoch, and one that is not this chain's or does not decode is ignored. |
 | Proof answers verified, lies refused (D-197, D-205) | The same file: an account's nonce and balances and an order, present and absent, verified; a value shown higher or lower, a changed element, a hidden balance, a balance left out, another key, another root, a certificate over another root, a flipped sibling, a superseded set's certificate, a commitment 1 certificate, an epoch not synced, and an order shown changed or hidden all refused. |
-| On real nodes, across a change of membership | `scripts/devnet.py --protocol-version 3 --light-client` (CI's devnet job): on all five nodes, from the genesis file alone, the client follows the link into epoch 1 with its changed set and verifies the client's proven nonce (40) and its 40 resting orders by ID; a changed nonce is refused. This check found D-206's two node defects. |
+| On real nodes, across a change of membership | `scripts/devnet.py --light-client` (CI's devnet job; version 3 is the default since E8.7): on all five nodes, from the genesis file alone, the client follows the link into epoch 1 with its changed set and verifies the client's proven nonce (40) and its 40 resting orders by ID; a changed nonce is refused. This check found D-206's two node defects. |
 
 Mutants, 24 in the SDK, each caught but one: a link under any commitment, at any height,
 naming any next set, out of order; the chain ID unchecked; a cache not checked against
@@ -1082,6 +1082,33 @@ the aim at certified heights survives, since the test catches the lie without it
 16 s once); it raises how often a lie is caught, which one run cannot measure. The wallet's
 own refusal to sign while paused sits behind the disabled controls and is not tested
 separately.
+
+### Exit gate (E8.7)
+
+| Requirement | Evidence |
+| --- | --- |
+| New exchange chains are version 3; key-value chains version 2 (D-207) | `config::genesis::tests::the_builder_defaults_to_version_3_for_the_exchange_and_2_otherwise`; `node/tests/cli::an_exchange_genesis_and_order_transactions` (version 3 and 10,000-block epochs unless asked; versions 2 and 1 on request); `scripts/devnet.py` uses the node's default, and CI runs it with `--light-client` and with `--protocol-version 2`. |
+| A node lying about a balance, an order or a link is caught and shown | `web/e2e/tests/verify.spec.ts`: the liar in front of the app's node inflates a balance (refused, signing paused until confirmed), then the size of a resting order once it is verified (refused, and signing pauses again: another value); in a fresh browser it serves epoch links with a signature byte changed, and every value shown is refused under the link. Rules: `web/app/lib/verification.test.ts` (refusing everything covers values not yet shown). |
+| Honest values turn verified within ten heights | The node: `node/tests/proofs::a_change_is_proven_at_the_first_certified_height_after_its_block` (a change committed at height c is first proven at the first certified height at or above c, at most c + 9; every earlier proof holds the old value; five repeated runs). The browser: `verify.spec.ts` shows a funded balance verified within 5 s of first showing it (the e2e devnet makes about 100 blocks a second, so ten heights is a tenth of a second there; at a realistic block rate the browser's next look after a certificate follows within a certificate interval). |
+| The simulator's scenarios pass with commitment 2 certified | `docs/m3-acceptance.md` (38 of 38): `tree-epoch-handoff`, `tree-set-change`, `tree-epoch-crashes` and `tree-byzantine-leader` run the exchange at version 3; every run now also fails if a certifying node ends without commitment 2 certificates, or with the two commitments naming different blocks at one height (`sim/tests/exchange::the_checker_requires_tree_certificates_naming_the_same_blocks`). |
+| The baseline meets its targets on version 3 | [`docs/m4-baseline.md`](m4-baseline.md), re-measured on version 3: 3,959 tx/s sustained, submission-to-receipt p99 306 ms, proposal-to-finality p99 118 ms, timed-out views p99 1,255 ms, catch-up of 1,025 blocks in 3.41 s; every target met. |
+
+Found on the way: the restart test's validator twice failed to come back in a full run
+(after E8.6 added the liar and the faster verifier, which open many more connections). A
+node killed and started again binds its ports anew, and `scripts/devnet.py` chose them from
+the kernel's ephemeral range, where an outgoing connection may meanwhile hold the same port
+as its source: the bind then fails with "Address already in use" (reproduced directly) and
+the node exits. `devnet.py` now picks ports below the ephemeral range, never twice. The
+failing runs' logs were gone, so this is the likely cause, not a confirmed one.
+
+Mutants, 8 in this gate, each caught: the exchange's default back to version 2 (the
+builder's and the CLI's tests), the simulator allowing a run without commitment 2
+certificates or with the two commitments naming different blocks (its checker test),
+proofs served a certificate late (`node/tests/proofs`, once it also required the proof to be
+served while its certificate is the node's newest: the first form, which checked heights
+only, let it survive), refusing everything ignored for account values, orders or assets not
+yet shown (the rules' tests), and a refused link ignored by the verifier (the end-to-end
+link test).
 
 ## Simulator contract
 

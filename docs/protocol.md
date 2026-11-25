@@ -466,8 +466,9 @@ Version 3 is version 2 with commitment 2 certified: at every certified height ea
 validator signs the state tree's root (D-202) beside the `LtHash16` root, and certified
 checkpoints carry both certificates ("State certificates and checkpoint sync" below).
 Nothing else in the encodings changes: the genesis is version 2's with
-`protocol_version` 3, and it must run the exchange, whose state the tree is. Version 3
-is opt-in until M8 closes (E8.7); version 2 chains are unchanged.
+`protocol_version` 3, and it must run the exchange, whose state the tree is. Since M8
+closed (E8.7) version 3 is the exchange's default (D-207); the key-value application keeps
+version 2, and version 2 chains are unchanged.
 
 ```text
 StateClaim (commitment 2) = height ‖ block_id ‖ 0x02 ‖ tree root [32] ‖ next_set_hash (boundary heights)

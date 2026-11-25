@@ -44,7 +44,7 @@ const USAGE: &str = "usage:
   sagittarius-node keygen --out DIR
   sagittarius-node genesis --out FILE --validator PUBKEY[:POWER]... [--delta-ms N] [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
                    [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]... [--fund-amount N] [--faucet PUBKEY]
-                   [--protocol-version 0|1|2|3 (default 2; 3 needs --app exchange)] [--epoch-length N (version 2 and 3; a multiple of 1000; default 10000)]
+                   [--protocol-version 0|1|2|3 (default 3 on the exchange, 2 on key-value; 3 needs --app exchange)] [--epoch-length N (version 2 and 3; a multiple of 1000; default 10000)]
   sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
                    or, on an exchange: (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:HEIGHT:TX:ACTION
                    | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
@@ -208,7 +208,7 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         "exchange" => builder = builder.exchange(exchange_genesis(&f)?),
         other => return Err(usage(format!("unknown --app {other:?}"))),
     }
-    // D-154, D-174: version 2 (block timestamps, epochs) unless asked.
+    // D-174, D-207: version 3 on the exchange, 2 on key-value, unless asked.
     if let Some(version) = optional(&f, "protocol-version")? {
         builder = builder.protocol_version(version);
     }

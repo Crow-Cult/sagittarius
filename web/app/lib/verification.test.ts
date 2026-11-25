@@ -90,6 +90,22 @@ describe("the account's marks", () => {
     expect(m.balances.get(0)).toEqual({ kind: "verified", height: 120n })
   })
 
+  test("refusing everything refuses every value, those not yet shown too (E8.7)", () => {
+    const all = new Map([[fields.all, "a forged link"]])
+    const m = accountMarks(live(124n, { balances: [] }), proven, all)
+    expect(m.nonce).toEqual({ kind: "refused", reason: "a forged link" })
+    expect([...m.balances.values()]).toEqual([
+      { kind: "refused", reason: "a forged link" },
+      { kind: "refused", reason: "a forged link" },
+    ])
+    // With nothing proven or shown, any asset is refused all the same.
+    expect(accountMarks(undefined, undefined, all).other).toEqual({
+      kind: "refused",
+      reason: "a forged link",
+    })
+    expect(accountMarks(undefined, undefined, NONE).other).toEqual(UNVERIFIED)
+  })
+
   test("an asset only the node shows is never verified", () => {
     const m = accountMarks(
       live(124n, {
@@ -194,6 +210,9 @@ describe("orders", () => {
       kind: "refused",
       reason: "a lie",
     })
+    expect(
+      orderMark(order, provenOrder, new Map([[fields.all, "a forged link"]]))
+    ).toEqual({ kind: "refused", reason: "a forged link" })
   })
 
   test("a listed order the root does not hold, or holds otherwise, at that height is a lie", () => {

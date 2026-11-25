@@ -16,7 +16,6 @@ import { Label } from "@/components/ui/label"
 import { useAccount } from "@/lib/account"
 import { useMarkets } from "@/lib/queries"
 import { useTrust } from "@/lib/trust"
-import { UNVERIFIED } from "@/lib/verification"
 import { useAccountMarks } from "@/lib/verifier"
 import { useWallet } from "@/lib/wallet"
 
@@ -215,7 +214,7 @@ function Balances({ account }: { account: string }) {
                 <tr key={a.id}>
                   <td className="py-1">
                     <VerifiedMark
-                      mark={marks.balances.get(a.id) ?? UNVERIFIED}
+                      mark={marks.balances.get(a.id) ?? marks.other}
                     />
                   </td>
                   <td className="py-1">{a.symbol}</td>
