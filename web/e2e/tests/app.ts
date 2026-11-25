@@ -68,7 +68,8 @@ export async function shownBalance(page: Page, symbol: string): Promise<string> 
     .filter({
       has: page.getByRole("cell", { name: symbol, exact: true }),
     })
-  return ((await row.getByRole("cell").nth(1).textContent()) ?? "").trim()
+  // Cells: the mark (E8.6), the asset, available, in orders.
+  return ((await row.getByRole("cell").nth(2).textContent()) ?? "").trim()
 }
 
 /** Press Tab until the focused element matches `css` (and `text`, if given). */

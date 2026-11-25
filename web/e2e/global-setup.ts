@@ -79,6 +79,9 @@ export default async function globalSetup() {
       binary,
       "--serve",
       endpoints,
+      // E8.6: proofs need commitment 2 certified (D-203).
+      "--protocol-version",
+      "3",
       "--dir",
       join(work, "devnet"),
     ],
@@ -91,6 +94,7 @@ export default async function globalSetup() {
     }
   )
   let app: ChildProcess | undefined
+  let liar: ChildProcess | undefined
   try {
     const served = await until(
       "the devnet",
@@ -102,13 +106,25 @@ export default async function globalSetup() {
     )
     const port = await freePort()
     const url = `http://127.0.0.1:${port}`
-    // The app reads from the first validator; the restart test restarts it.
+    // The app reads from the first validator, through the liar (E8.6), which
+    // forwards everything until a test asks it to lie; the restart test
+    // restarts that validator.
     const appNode = served.nodes[0]
+    const liarPort = await freePort()
+    liar = spawn("bun", [join(HERE, "liar.ts"), String(liarPort), `http://${appNode.api}`], {
+      stdio: ["ignore", openSync(join(work, "liar.log"), "a"), openSync(join(work, "liar.log"), "a")],
+    })
+    const liarUrl = `http://127.0.0.1:${liarPort}`
+    await until(
+      "the liar",
+      async () => ((await fetch(`${liarUrl}/status`)).ok ? true : undefined),
+      30_000
+    )
     app = spawn("bun", ["run", "start", "-p", String(port), "-H", "127.0.0.1"], {
       cwd: join(ROOT, "web/app"),
       env: {
         ...process.env,
-        SAGITTARIUS_NODE_API: `http://${appNode.api}`,
+        SAGITTARIUS_NODE_API: liarUrl,
         SAGITTARIUS_GENESIS: served.genesis,
         SAGITTARIUS_FAUCET_KEY_FILE: served.client_key,
       },
@@ -119,17 +135,19 @@ export default async function globalSetup() {
       async () => ((await fetch(`${url}/api/chain`)).ok ? true : undefined),
       60_000
     )
-    const run: Run = { url, work, appNode: 0, ...served, restarted: [] }
+    const run: Run = { url, work, appNode: 0, liar: liarUrl, ...served, restarted: [] }
     mkdirSync(dirname(STATE), { recursive: true })
     writeFileSync(STATE, JSON.stringify(run, null, 2))
     process.env.SAGITTARIUS_E2E_URL = url
   } catch (error) {
     stop(app)
+    stop(liar)
     stop(devnet)
     throw error
   }
   return async () => {
     stop(app)
+    stop(liar)
     // Nodes a test started again are not devnet.py's children.
     const run = JSON.parse(readFileSync(STATE, "utf8")) as Run
     for (const pid of run.restarted) {

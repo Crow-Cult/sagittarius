@@ -35,12 +35,14 @@ is private.
 ```sh
 export SAG=/tmp/sagittarius
 rm -rf "$SAG"
-python3 scripts/devnet.py --release --serve "$SAG/endpoints.json" --dir "$SAG/devnet"
+python3 scripts/devnet.py --release --serve "$SAG/endpoints.json" --dir "$SAG/devnet" \
+  --protocol-version 3
 ```
 
 It builds `sagittarius-node` in release mode, makes keys and a genesis, and starts four
-validators on localhost: the exchange with a BTC/USDC market, protocol version 2, epochs of
-1,000 blocks, and a client key that is funded and is the faucet. It is ready when it prints
+validators on localhost: the exchange with a BTC/USDC market, protocol version 3 (both
+state commitments certified, so the app can verify your balances and orders, D-203), epochs
+of 1,000 blocks, and a client key that is funded and is the faucet. It is ready when it prints
 `[devnet] serving; endpoints in …/endpoints.json`. Leave it running;
 **Ctrl-C** stops all four validators and removes `endpoints.json`.
 
@@ -92,6 +94,11 @@ For a production build instead of the development server: `bun run build`, then
    order's receipt; **Your orders** lists what rests, with **Cancel**.
 
 Every panel shows the height its data reflects and how far the validators have certified it.
+Each balance, the nonce and each of your orders carries a mark (D-199): a dashed circle while
+it is the node's word, a green shield once your browser has checked it against a certified
+state root (hover for the height), a red one if the node was caught showing something else.
+If that happens a banner says so, and nothing is signed until you choose to continue. The
+order book, the trades and receipts are the node's word and say so (D-197).
 **d** switches between the dark and light themes.
 
 ## 5. Optional: other traders (terminal 3)

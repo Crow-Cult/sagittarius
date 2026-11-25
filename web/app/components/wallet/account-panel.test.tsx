@@ -102,4 +102,46 @@ describe("the account panel", () => {
     )
     expect(fake.wallet.forget).toHaveBeenCalledTimes(1)
   })
+
+  test("balances and the nonce carry D-199's marks, and funding waits while paused", () => {
+    const marks = () =>
+      render(<AccountPanel />)
+        .getAllByRole("img")
+        .map((m) => m.getAttribute("data-mark"))
+    // BTC, USDC, then the nonce: nothing proven yet.
+    expect(marks()).toEqual(["unverified", "unverified", "unverified"])
+    cleanup()
+    // Proven at 118: BTC and the nonce as shown, USDC not (it changed since).
+    fake.verification = {
+      ...fake.verification,
+      account: {
+        height: 118n,
+        epoch: 0n,
+        nonce: 3n,
+        balances: [
+          { asset: 0, available: 100_000_000n, locked: 0n },
+          { asset: 1, available: 1n, locked: 0n },
+        ],
+      },
+      refused: new Map([["nonce", "the node showed nonce 3 at height 118"]]),
+    }
+    const view = render(<AccountPanel />)
+    expect(
+      view.getAllByRole("img").map((m) => m.getAttribute("aria-label"))
+    ).toEqual([
+      "Verified at height 118 against the certified state",
+      "Unverified: the node's latest word, not yet covered by a certificate",
+      "Refused: the node showed nonce 3 at height 118",
+    ])
+    cleanup()
+    fake.trust = { ...fake.trust, paused: true }
+    const paused = render(<AccountPanel />)
+    expect(
+      (
+        paused.getByRole("button", {
+          name: "Get devnet funds",
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true)
+  })
 })

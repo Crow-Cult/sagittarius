@@ -162,4 +162,25 @@ describe("the order form", () => {
         .disabled
     ).toBe(true)
   })
+
+  test("while signing is paused nothing is sent, and the form says why", () => {
+    fake.trust = {
+      ...fake.trust,
+      lie: { field: "balance:1", reason: "x" },
+      paused: true,
+    }
+    const view = form()
+    fireEvent.change(view.getByLabelText("Price (USDC)"), {
+      target: { value: "64,000" },
+    })
+    const submit = view.container.querySelector(
+      "button[type=submit]"
+    ) as HTMLButtonElement
+    expect(submit.disabled).toBe(true)
+    fireEvent.submit(submit.closest("form") as HTMLFormElement)
+    expect(fake.wallet.submitted).toEqual([])
+    expect(view.getByRole("alert").textContent).toBe(
+      "Signing is paused: the node's answers were refused. Confirm in the banner to continue."
+    )
+  })
 })

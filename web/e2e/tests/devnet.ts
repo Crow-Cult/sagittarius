@@ -21,6 +21,8 @@ export interface Run {
   readonly work: string
   /** Index of the node the app's server reads from. */
   readonly appNode: number
+  /** The liar in front of it (E8.6): `lie` makes it lie. */
+  readonly liar: string
   readonly genesis: string
   readonly client_key: string
   readonly nodes: ServedNode[]
@@ -30,6 +32,24 @@ export interface Run {
 
 export function run(): Run {
   return JSON.parse(readFileSync(STATE, "utf8")) as Run
+}
+
+/**
+ * E8.6: the app's node inflates `account`'s available balance of `asset` by
+ * `add` units in its live answers; `undefined` stops it.
+ */
+export async function lie(
+  account: string,
+  change?: { asset: number; add: bigint }
+): Promise<void> {
+  const response = await fetch(`${run().liar}/__lie`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(
+      change ? { account, asset: change.asset, add: change.add.toString() } : { account }
+    ),
+  })
+  if (!response.ok) throw new Error(`the liar answered ${response.status}`)
 }
 
 export function clients(): NodeClient[] {

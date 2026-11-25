@@ -9,6 +9,8 @@ import {
 } from "@sagittarius/sdk"
 import { mock } from "bun:test"
 
+import type { Trust } from "@/lib/trust"
+import type { Verification } from "@/lib/verifier"
 import type { Wallet } from "@/lib/wallet"
 
 export const BTC: Asset = { id: 0, symbol: "BTC", decimals: 8 }
@@ -45,8 +47,28 @@ function wallet(): Wallet & { submitted: Action[][] } {
   }
 }
 
+function trust(): Trust {
+  return {
+    lie: null,
+    paused: false,
+    report: mock(() => {}),
+    confirm: mock(() => {}),
+  }
+}
+
+function verification(): Verification {
+  return {
+    state: "ready",
+    account: undefined,
+    orders: new Map(),
+    refused: new Map(),
+  }
+}
+
 export const fake = {
   wallet: wallet(),
+  trust: trust(),
+  verification: verification(),
   account: undefined as AccountView | undefined,
   orders: undefined as OrdersPage | undefined,
   markets: undefined as { assets: Asset[]; markets: Market[] } | undefined,
@@ -54,6 +76,8 @@ export const fake = {
 
 export function resetFake() {
   fake.wallet = wallet()
+  fake.trust = trust()
+  fake.verification = verification()
   fake.account = {
     ...STAMP,
     account: ACCOUNT,

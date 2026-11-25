@@ -4,12 +4,17 @@ import type { MarketUnits } from "@sagittarius/sdk"
 
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import type { RestingOrder } from "@sagittarius/sdk"
+
 import { useOpenOrders } from "@/lib/account"
 import { receiptText } from "@/lib/reasons"
+import { useTrust } from "@/lib/trust"
+import { ORDERS_SHOWN, useOrderMark } from "@/lib/verifier"
 import { useWallet } from "@/lib/wallet"
 
 import { Price } from "../market/price"
 import { Stamp } from "../market/stamp"
+import { NodesWord, VerifiedMark } from "../verify/verified-mark"
 
 const STATE_TEXT = {
   queued: "waiting for a nonce",
@@ -21,6 +26,11 @@ const STATE_TEXT = {
   lost: "lost",
 } as const
 
+/** D-199: whether the light client proved this order as listed. */
+function OrderMark({ order }: { order: RestingOrder }) {
+  return <VerifiedMark mark={useOrderMark(order)} />
+}
+
 export function MyOrders({
   market,
   units,
@@ -29,7 +39,8 @@ export function MyOrders({
   units: MarketUnits
 }) {
   const wallet = useWallet()
-  const orders = useOpenOrders(wallet.account)
+  const trust = useTrust()
+  const orders = useOpenOrders(wallet.account, ORDERS_SHOWN)
   if (!wallet.account) return null
   const mine = orders.data?.orders.filter((o) => o.market === market) ?? []
   const recent = wallet.entries.slice(0, 8)
@@ -48,6 +59,9 @@ export function MyOrders({
           <table className="w-full text-xs" aria-label="Open orders">
             <thead>
               <tr className="text-muted-foreground">
+                <th className="w-5 pb-1">
+                  <span className="sr-only">Verified</span>
+                </th>
                 <th className="pb-1 text-left font-medium">Side</th>
                 <th className="pb-1 text-right font-medium">Price</th>
                 <th className="pb-1 text-right font-medium">Remaining</th>
@@ -59,6 +73,9 @@ export function MyOrders({
                 <tr
                   key={`${o.order.height}.${o.order.txIndex}.${o.order.actionIndex}`}
                 >
+                  <td className="py-0.5">
+                    <OrderMark order={o} />
+                  </td>
                   <td className="py-0.5">
                     {o.side === "bid" ? "Buy" : "Sell"}
                   </td>
@@ -72,6 +89,8 @@ export function MyOrders({
                     <Button
                       size="xs"
                       variant="ghost"
+                      disabled={trust.paused}
+                      title={trust.paused ? "Signing is paused" : undefined}
                       onClick={() =>
                         wallet.submit([
                           { kind: "cancel", market, order: o.order },
@@ -93,8 +112,9 @@ export function MyOrders({
         ) : null}
         {recent.length > 0 ? (
           <div>
-            <h3 className="mb-1 text-xs font-medium text-muted-foreground">
-              Sent from this browser
+            <h3 className="mb-1 flex items-baseline justify-between gap-2 text-xs font-medium text-muted-foreground">
+              <span>Sent from this browser</span>
+              <NodesWord />
             </h3>
             <ul className="space-y-1 text-xs" aria-live="polite">
               {recent.map((e) => {

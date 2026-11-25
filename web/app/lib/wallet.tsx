@@ -33,6 +33,8 @@ import {
 import { forgetKey, loadKey, saveKey } from "./keystore"
 import { POLL_MS } from "./market-data"
 import { node } from "./queries"
+import { useTrust } from "./trust"
+import { PAUSED } from "./verification"
 
 /** A transaction the node no longer knows this long after admission is lost. */
 export const LOST_AFTER_MS = 20_000
@@ -75,6 +77,8 @@ async function fetchChain(): Promise<ProtocolContext> {
 
 export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [secret, setSecret] = useState<Uint8Array | null | undefined>(undefined)
+  // D-199: nothing is signed while a caught lie waits for the trader.
+  const { paused } = useTrust()
   // The sequencer lives in a ref; its entries reach React as a snapshot.
   const sequencer = useRef(new Sequencer<Action[]>())
   const [entries, setEntries] = useState<readonly Entry<Action[]>[]>([])
@@ -113,7 +117,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
   /** Reads the nonce when needed, then signs and submits what is ready. */
   const pump = useCallback(async () => {
-    if (!secret || !context || busy.current) return
+    if (!secret || !context || busy.current || paused) return
     busy.current = true
     const s = sequencer.current
     try {
@@ -151,7 +155,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       // A resync can settle entries without sending anything (W1.6).
       refresh()
     }
-  }, [secret, context, refresh])
+  }, [secret, context, refresh, paused])
 
   // Follow admitted transactions to their receipts, at D-182's interval.
   useEffect(() => {
@@ -212,6 +216,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       forget: () => adopt(null),
       fund: async () => {
         if (!account) throw new Error("no key")
+        if (paused) throw new Error(PAUSED)
         const response = await fetch("/api/faucet", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -223,12 +228,23 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         return body.id
       },
       submit: (actions) => {
+        if (paused) throw new Error(PAUSED)
         sequencer.current.add(actions)
         refresh()
         void pump()
       },
     }),
-    [account, context, chain.error, entries, secret, adopt, pump, refresh]
+    [
+      account,
+      context,
+      chain.error,
+      entries,
+      secret,
+      adopt,
+      pump,
+      refresh,
+      paused,
+    ]
   )
 
   return (

@@ -1,16 +1,19 @@
 ---
 id: D-197
 title: The browser verifies account state (balances, nonce, its own orders) against commitment version 2; the book, the tape and receipts stay the node's word
-status: proposed
+status: accepted
 date: 2026-11-24
 deciders: [maintainer]
 area: execution
-kind: intent
+kind: code
 refines: [D-136, D-129]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - web/e2e/tests/verify.spec.ts
+  - web/app/lib/verification.test.ts
+  - web/sdk/test/vectors.test.ts
+  - node/tests/proofs::proofs_of_an_account_and_its_orders_verify_from_genesis
 ---
 
 # D-197: The browser verifies account state (balances, nonce, its own orders) against commitment version 2; the book, the tape and receipts stay the node's word
@@ -62,7 +65,17 @@ outcome is still checked through the balances it leaves.
 
 ## Confirmation
 
-Accepted by the pull request that builds the proof API and the light client
-(M8, E8.4 to E8.6), which names its tests: proofs of each element kind and of
-absence against the golden vectors, and an end-to-end test in which a node
-lies about a balance and the browser refuses it.
+Accepted by the pull requests that build it (M8, E8.4 to E8.6):
+
+- Proofs of each element kind and of absence against the golden vectors:
+  `crates/orderbook/tests/vectors/commitment_v2.txt`, checked by the
+  independent Python generator, the node (`node/tests/proofs`) and the SDK
+  (`web/sdk/test/vectors.test.ts`).
+- A node lies about a balance and the browser refuses it:
+  `web/e2e/tests/verify.spec.ts`. The app's node inflates the trader's USDC
+  balance in its live answers; the light client compares what it showed at
+  a certified height with that height's proof, marks the balance refused,
+  says the node lied, and pauses signing.
+- The rules that compare them: `web/app/lib/verification.test.ts`.
+- The book, the trade tape and receipts are labelled as the node's word on
+  the screens (`web/app/components/verify/verify.test.tsx`).

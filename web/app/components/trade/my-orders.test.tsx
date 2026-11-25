@@ -154,4 +154,44 @@ describe("my orders", () => {
       "Cancel order 7.2.1resending",
     ])
   })
+
+  test("each order carries its mark, and cancel waits while signing is paused", () => {
+    const proven = order(7n, 0, 6_500_000n)
+    fake.orders = {
+      ...(fake.orders as NonNullable<typeof fake.orders>),
+      orders: [proven, order(9n, 0, 6_600_000n)],
+    }
+    fake.verification = {
+      ...fake.verification,
+      orders: new Map([
+        [
+          "order:0:7.0.0",
+          {
+            height: 118n,
+            epoch: 0n,
+            market: 0,
+            order: proven.order,
+            resting: {
+              owner: Uint8Array.from(Buffer.from(ACCOUNT, "hex")),
+              side: "ask" as const,
+              price: 6_500_000n,
+              remaining: 2n,
+            },
+          },
+        ],
+      ]),
+    }
+    const view = render(<MyOrders market={0} units={UNITS} />)
+    expect(
+      view.getAllByRole("img").map((m) => m.getAttribute("data-mark"))
+    ).toEqual(["verified", "unverified"])
+    cleanup()
+    fake.trust = { ...fake.trust, paused: true }
+    fake.wallet = { ...fake.wallet, entries: [entry(1, {})] }
+    const paused = render(<MyOrders market={0} units={UNITS} />)
+    for (const cancel of paused.getAllByRole("button", { name: "Cancel" })) {
+      expect((cancel as HTMLButtonElement).disabled).toBe(true)
+    }
+    expect(paused.getByText("The node's word")).toBeDefined()
+  })
 })

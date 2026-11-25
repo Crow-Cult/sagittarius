@@ -15,9 +15,13 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useAccount } from "@/lib/account"
 import { useMarkets } from "@/lib/queries"
+import { useTrust } from "@/lib/trust"
+import { UNVERIFIED } from "@/lib/verification"
+import { useAccountMarks } from "@/lib/verifier"
 import { useWallet } from "@/lib/wallet"
 
 import { Stamp } from "../market/stamp"
+import { VerifiedMark } from "../verify/verified-mark"
 
 function Message({ text, error }: { text: string | null; error?: boolean }) {
   if (!text) return null
@@ -160,7 +164,9 @@ function KeyActions() {
 
 function Balances({ account }: { account: string }) {
   const wallet = useWallet()
+  const trust = useTrust()
   const info = useAccount(account)
+  const marks = useAccountMarks(info.data)
   const markets = useMarkets()
   const [message, setMessage] = useState<{
     text: string
@@ -194,6 +200,9 @@ function Balances({ account }: { account: string }) {
         <table className="w-full text-sm" aria-label="Balances">
           <thead>
             <tr className="text-xs text-muted-foreground">
+              <th className="w-5 pb-1">
+                <span className="sr-only">Verified</span>
+              </th>
               <th className="pb-1 text-left font-medium">Asset</th>
               <th className="pb-1 text-right font-medium">Available</th>
               <th className="pb-1 text-right font-medium">In orders</th>
@@ -204,6 +213,11 @@ function Balances({ account }: { account: string }) {
               const b = info.data?.balances.find((x) => x.asset === a.id)
               return (
                 <tr key={a.id}>
+                  <td className="py-1">
+                    <VerifiedMark
+                      mark={marks.balances.get(a.id) ?? UNVERIFIED}
+                    />
+                  </td>
                   <td className="py-1">{a.symbol}</td>
                   <td className="py-1 text-right tabular-nums">
                     {formatAmount(b?.available ?? 0n, a)}
@@ -217,10 +231,16 @@ function Balances({ account }: { account: string }) {
           </tbody>
         </table>
         <div className="flex items-center gap-3">
-          <Button size="sm" disabled={busy} onClick={fund}>
+          <Button
+            size="sm"
+            disabled={busy || trust.paused}
+            title={trust.paused ? "Signing is paused" : undefined}
+            onClick={fund}
+          >
             Get devnet funds
           </Button>
-          <span className="text-xs text-muted-foreground">
+          <span className="flex items-center gap-1 text-xs text-muted-foreground">
+            <VerifiedMark mark={marks.nonce} />
             Nonce {info.data?.nonce.toString() ?? "–"} ·{" "}
             {info.data?.openOrders ?? 0} open orders
           </span>

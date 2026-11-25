@@ -1061,6 +1061,28 @@ survives: the encoding carries one signature per signer bit, so such a certifica
 already refused as more signatures than signers in the set; the check is kept as defense in
 depth.
 
+### Screens (E8.6)
+
+| Requirement | Evidence |
+| --- | --- |
+| Each verifiable value carries its mark: unverified, verified at a height, or refused (D-199) | `web/app/components/verify/verify.test.tsx` (each mark, its words and tooltip); `components/wallet/account-panel.test.tsx` (balances and the nonce unverified, verified at the proven height, refused); `components/trade/my-orders.test.tsx` (each order's mark). |
+| A lie is what the node showed for exactly the proven height, and only that (D-199) | `web/app/lib/verification.test.ts`: a nonce, an available or locked amount, or a stray asset shown at that height is a lie; the same values, or another height, are not; a listed order the root does not hold, or holds with another side, price, size or owner is a lie, an unlisted one or another market's is not; a value equal to the proof is verified whichever answer is newer; answers kept first-wins, the newest 128. |
+| A caught lie pauses signing until the trader confirms (D-199) | The same file (the pause's rules: the same value again does not pause again, another does); `components/verify/verify.test.tsx` (the banner's two steps); `components/trade/order-form.test.tsx` (nothing sent while paused, and why); the account panel and the orders (the faucet and cancels disabled). |
+| The book, the tape and receipts say they are the node's word (D-197) | The labels on the order book, the trades and "Sent from this browser" (`components/verify/verify.test.tsx`, `components/trade/my-orders.test.tsx`). |
+| End to end: unverified, then verified; a lying node refused (D-197, D-199) | `web/e2e/tests/verify.spec.ts` on the version 3 devnet: a funded USDC balance is first unverified and turns verified; the liar in front of the app's node (`web/e2e/liar.ts`) then inflates it in the node's live answers; the balance is refused, the banner says the node lied, the screen passes axe, the faucet and the order form are disabled until the trader confirms, and the form sends after. Four full runs of the suite passed, 13 of 13. |
+
+Mutants: 20 in the rules and screens, each caught (the lie compared at any height, the
+nonce, the locked amount or a stray asset unchecked, an order's height, absence, owner or
+size unchecked, an unlisted order counted, refused marks ignored, every value verified,
+the last answer kept or none pruned, a confirmation ignored or not covering its value, the
+form, the faucet or cancels enabled while paused, the banner without its second step); the
+locked amount survived the first run and a test now covers it. Three in the verifier,
+against the end-to-end test: answers not kept by height and lies not reported are caught;
+the aim at certified heights survives, since the test catches the lie without it too (in
+16 s once); it raises how often a lie is caught, which one run cannot measure. The wallet's
+own refusal to sign while paused sits behind the disabled controls and is not tested
+separately.
+
 ## Simulator contract
 
 ```text

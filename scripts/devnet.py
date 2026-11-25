@@ -584,7 +584,7 @@ def scenario(binary, workdir, keep, app, version="2", light_client=False):
     log(f"all {len(codes)} nodes stopped cleanly")
 
 
-def serve(binary, workdir, endpoints):
+def serve(binary, workdir, endpoints, version="2"):
     """Four validators on the exchange, for tests that drive them (W1.6).
     `endpoints` gets, once every node finalizes: each node's API, process
     ID, command and log, the genesis and the client (faucet) key. A test may
@@ -594,7 +594,7 @@ def serve(binary, workdir, endpoints):
     endpoints.unlink(missing_ok=True)
     if (workdir / "genesis.hex").exists():
         raise RuntimeError(f"{workdir} already holds a devnet: remove it or choose another --dir")
-    nodes, genesis, client = setup(binary, workdir)
+    nodes, genesis, client = setup(binary, workdir, version=version)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     signal.signal(signal.SIGINT, lambda *_: stop.append(True))
@@ -657,7 +657,8 @@ def main():
     workdir.mkdir(parents=True, exist_ok=True)
     if args.serve:
         try:
-            serve(binary.resolve(), workdir.resolve(), args.serve.resolve())
+            serve(binary.resolve(), workdir.resolve(), args.serve.resolve(),
+                  args.protocol_version)
         except Exception as error:  # noqa: BLE001 - report and fail
             log(f"FAILED: {error}")
             return 1

@@ -3,6 +3,7 @@
 import type { Level, MarketUnits } from "@sagittarius/sdk"
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { NodesWord } from "@/components/verify/verified-mark"
 import { Skeleton } from "@/components/ui/skeleton"
 import { cumulative, topOfBook } from "@/lib/market-data"
 import { useBook } from "@/lib/queries"
@@ -70,7 +71,10 @@ export function DepthLadder({
     <Card className="gap-2">
       <CardHeader>
         <CardTitle>Order book</CardTitle>
-        <Stamp stamp={data} />
+        <span className="flex flex-wrap items-center justify-end gap-2">
+          <NodesWord />
+          <Stamp stamp={data} />
+        </span>
       </CardHeader>
       <CardContent>
         {!data ? (

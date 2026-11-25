@@ -15,6 +15,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useAccount } from "@/lib/account"
+import { useTrust } from "@/lib/trust"
+import { PAUSED } from "@/lib/verification"
 import { useWallet } from "@/lib/wallet"
 
 const TIFS: { value: TimeInForce; label: string }[] = [
@@ -53,6 +55,7 @@ export function OrderForm({
   takerFeeBps: number
 }) {
   const wallet = useWallet()
+  const trust = useTrust()
   const info = useAccount(wallet.account)
   const [side, setSide] = useState<Side>("bid")
   const [tif, setTif] = useState<TimeInForce>("gtc")
@@ -90,7 +93,7 @@ export function OrderForm({
   const tooSmall = ok && ok.size < minLots
 
   const place = () => {
-    if (!ok || tooSmall) return
+    if (!ok || tooSmall || trust.paused) return
     wallet.submit([
       { kind: "place", market, side, price: ok.price, size: ok.size, tif },
     ])
@@ -206,11 +209,20 @@ export function OrderForm({
             type="submit"
             className="w-full"
             disabled={
-              !ok || Boolean(tooSmall) || !wallet.context || !wallet.account
+              !ok ||
+              Boolean(tooSmall) ||
+              !wallet.context ||
+              !wallet.account ||
+              trust.paused
             }
           >
             {side === "bid" ? "Buy" : "Sell"} {units.base.symbol}
           </Button>
+          {trust.paused ? (
+            <p role="alert" className="text-xs text-destructive">
+              {PAUSED}
+            </p>
+          ) : null}
           {wallet.contextError ? (
             <p role="alert" className="text-xs text-destructive">
               Cannot sign: {wallet.contextError.message}

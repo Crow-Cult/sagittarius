@@ -11,6 +11,21 @@ import { clients, run } from "./devnet.ts"
 const GITHUB = "https://github.com/Crow-Cult/sagittarius"
 
 /** The number under a figure's label in the live strip. */
+/** Several figures read from one moment of the strip: a poll between two
+ * reads would mix two answers. */
+async function figures(page: Page, labels: string[]): Promise<bigint[]> {
+  const texts = await page
+    .getByRole("region", { name: "The Sagittarius devnet, live" })
+    .evaluate((strip, wanted) => {
+      const dts = Array.from(strip.querySelectorAll("dt"))
+      return wanted.map((label) => {
+        const dt = dts.find((d) => d.textContent?.trim() === label)
+        return dt?.nextElementSibling?.textContent ?? ""
+      })
+    }, labels)
+  return texts.map((t) => BigInt(t.replaceAll(",", "").trim()))
+}
+
 async function figure(page: Page, label: string): Promise<bigint> {
   const strip = page.getByRole("region", { name: "The Sagittarius devnet, live" })
   const value = strip.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]")
@@ -45,13 +60,22 @@ test("the landing says what Fathom is and shows the devnet live", async ({ page 
   await expect
     .poll(() => figure(page, "Finalized height"), { timeout: 15_000 })
     .toBeGreaterThan(first)
-  const shown = await figure(page, "Finalized height")
-  const certified = await figure(page, "Certified by validators")
+  const [shown, certified] = (await figures(page, [
+    "Finalized height",
+    "Certified by validators",
+  ])) as [bigint, bigint]
   expect(certified).toBeLessThanOrEqual(shown)
+  // The page is fresh: it passes what the node had finalized a moment ago,
+  // and never what it has not finalized yet. (The chain makes about a
+  // hundred blocks a second here, so a fixed lag in heights would test the
+  // machine, not the page.)
   const node = clients()[run().appNode]
+  const before = (await node?.status())?.committed ?? 0n
+  await expect
+    .poll(() => figure(page, "Finalized height"), { timeout: 15_000 })
+    .toBeGreaterThanOrEqual(before)
   const now = (await node?.status())?.committed ?? 0n
   expect(shown).toBeLessThanOrEqual(now)
-  expect(now - shown).toBeLessThan(100n)
   await expect(strip).toContainText(/Epoch\s*[0-9]/)
   await expect(strip).toContainText(/Last BTC\/USDC/)
 

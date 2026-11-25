@@ -7,6 +7,8 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { mock } from "bun:test"
 
+import { accountMarks, fields, orderMark } from "@/lib/verification"
+
 import { fake } from "./fake"
 
 GlobalRegistrator.register({ url: "http://app.test/" })
@@ -22,4 +24,23 @@ mock.module("@/lib/account", () => ({
 }))
 mock.module("@/lib/queries", () => ({
   useMarkets: () => ({ data: fake.markets }),
+}))
+// E8.6: what the light client proved and refused, and whether signing is
+// paused, are set per test; the marks are computed by the real rules.
+mock.module("@/lib/trust", () => ({
+  useTrust: () => fake.trust,
+  TrustProvider: ({ children }: { children: unknown }) => children,
+}))
+mock.module("@/lib/verifier", () => ({
+  ORDERS_SHOWN: 50,
+  useVerification: () => fake.verification,
+  useAccountMarks: (live: Parameters<typeof accountMarks>[0]) =>
+    accountMarks(live, fake.verification.account, fake.verification.refused),
+  useOrderMark: (order: Parameters<typeof orderMark>[0]) =>
+    orderMark(
+      order,
+      fake.verification.orders.get(fields.order(order.market, order.order)),
+      fake.verification.refused
+    ),
+  VerifierProvider: ({ children }: { children: unknown }) => children,
 }))

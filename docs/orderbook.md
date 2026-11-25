@@ -291,6 +291,9 @@ certified height by keeping a clone (E8.4).
   set, and checks each proof answer: the commitment 2 certificate under the set of the
   epoch its height falls in, every proof against its root, and every value shown against
   the element proven. `verifyAccount` and `verifyOrder` return only values that held.
+  The trading screens (E8.6, D-199) mark each balance, the nonce and each order
+  unverified, verified at a height, or refused, and pause signing when the node is caught
+  showing, for a certified height, something its root does not hold.
 - **Reported, and signed on version 3.** The node's `/status` reports `tree_root`, the
   root at the applied height, on the exchange, and `tree_certified`, the highest height
   with a commitment 2 certificate; `/certificate/{height}?commitment=2` serves it. Elements change only through transactions, so nodes

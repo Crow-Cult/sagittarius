@@ -3,6 +3,7 @@
 import type { MarketUnits } from "@sagittarius/sdk"
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { NodesWord } from "@/components/verify/verified-mark"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useTape } from "@/lib/queries"
 
@@ -31,7 +32,10 @@ export function TradeTape({
     <Card className="gap-2">
       <CardHeader>
         <CardTitle>Trades</CardTitle>
-        <Stamp stamp={data?.stamp} />
+        <span className="flex flex-wrap items-center justify-end gap-2">
+          <NodesWord />
+          <Stamp stamp={data?.stamp} />
+        </span>
       </CardHeader>
       <CardContent>
         {data?.gap ? (
