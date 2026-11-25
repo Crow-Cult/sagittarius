@@ -249,6 +249,40 @@ fn an_invalid_next_set_is_refused_and_changes_nothing() {
     world.check(&db);
 }
 
+/// D-206: once certificate retention drops a boundary's certificate, the
+/// store still hands it to others, as its epoch's proof; a height that is
+/// not a boundary is not.
+#[test]
+fn a_boundary_certificate_outlives_retention_as_its_epoch_proof() {
+    let world = World::new();
+    let tmp = TempDir::new("epochs-retention");
+    std::fs::create_dir_all(tmp.path()).unwrap();
+    let path = tmp.path().join("blocks.redb");
+    let mut db = world.open(&path);
+    world.prepare(&mut db);
+    world.close(&mut db);
+    db.put_state_cert(Height::new(990), b"not a boundary")
+        .unwrap();
+    db.put_state_cert(Height::new(1_000), b"boundary").unwrap();
+    db.begin_epoch(world.entries()).unwrap();
+    let kept = u64::try_from(sagittarius_storage::STATE_CERTS_KEPT).unwrap();
+    for h in 1..=kept {
+        db.put_state_cert(Height::new(1_000 + 10 * h), b"later")
+            .unwrap();
+    }
+    assert_eq!(db.state_cert(Height::new(1_000)).unwrap(), None);
+    assert_eq!(
+        db.served_state_cert(Height::new(1_000)).unwrap(),
+        Some(b"boundary".to_vec())
+    );
+    assert_eq!(db.served_state_cert(Height::new(990)).unwrap(), None);
+    assert_eq!(
+        db.served_state_cert(Height::new(1_000 + 10 * kept))
+            .unwrap(),
+        Some(b"later".to_vec())
+    );
+}
+
 /// D-171: a boundary's certificate is kept as its epoch's proof, which the
 /// store hands out with the next set; a checkpoint install that carries a
 /// different proof for an epoch already held is refused whole.

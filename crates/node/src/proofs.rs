@@ -3,8 +3,10 @@
 //! On protocol version 3 the node keeps the state tree (D-204) as it was
 //! at each certified height it executed, until a commitment 2 certificate
 //! (D-203) forms there; then it keeps the newest certified one and drops
-//! the older. Proofs answer from that version, so every proof checks
-//! against the root the certificate names:
+//! the older. A certificate can form before this node executes its height;
+//! the previous certified version answers until then. Proofs answer from
+//! that version, so every proof checks against the root the certificate
+//! names:
 //!
 //! | Route | Response |
 //! | --- | --- |
@@ -40,10 +42,13 @@ pub const VERSIONS_KEPT: usize = 100;
 /// proxy's answer limit (D-180).
 pub const LINKS_PER_PAGE: u64 = 16;
 
-/// The state tree at certified heights (D-205).
+/// The state tree at certified heights (D-205): the version served, the
+/// newest certified one this node holds, and those pending above it.
 #[derive(Debug, Default)]
 pub(crate) struct Versions {
-    trees: BTreeMap<Height, StateTree>,
+    served: Option<(Height, StateTree)>,
+    pending: BTreeMap<Height, StateTree>,
+    /// The newest height a commitment 2 certificate holds at.
     certified: Option<Height>,
 }
 
@@ -53,31 +58,41 @@ impl Versions {
         if self.certified.is_some_and(|c| height < c) {
             return;
         }
-        self.trees.insert(height, tree);
-        while self.trees.len() > VERSIONS_KEPT {
-            self.trees.pop_first();
+        if self.certified == Some(height) {
+            // Its certificate formed before this node executed it.
+            self.served = Some((height, tree));
+            return;
+        }
+        self.pending.insert(height, tree);
+        while self.pending.len() > VERSIONS_KEPT {
+            self.pending.pop_first();
         }
     }
 
-    /// A commitment 2 certificate holds at `height`: older versions go.
+    /// A commitment 2 certificate holds at `height`. Its version is served
+    /// once held; until then the previous one still answers, so a
+    /// certificate that forms before this node executes its height never
+    /// leaves it without an answer. Versions below it go.
     pub(crate) fn certified(&mut self, height: Height) {
         if self.certified.is_some_and(|c| c >= height) {
             return;
         }
         self.certified = Some(height);
-        self.trees = self.trees.split_off(&height);
+        if let Some(tree) = self.pending.remove(&height) {
+            self.served = Some((height, tree));
+        }
+        self.pending = self.pending.split_off(&height);
     }
 
     /// The newest certified height whose tree is held, and that tree.
     pub(crate) fn newest(&self) -> Option<(Height, &StateTree)> {
-        let height = self.certified?;
-        self.trees.get(&height).map(|t| (height, t))
+        self.served.as_ref().map(|(h, t)| (*h, t))
     }
 
     /// Versions held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.trees.len()
+        self.pending.len() + usize::from(self.served.is_some())
     }
 }
 
@@ -286,15 +301,55 @@ mod tests {
         );
         v.keep(Height::new(10), tree(1));
         assert_eq!(v.len(), 2, "nothing below the certified height is kept");
-        // A certificate formed before this node executed the height.
+        // A certificate formed before this node executed the height: the
+        // previous version answers until it is held.
         v.certified(Height::new(40));
-        assert!(v.newest().is_none());
+        assert_eq!(v.newest().map(|(h, _)| h), Some(Height::new(20)));
         v.keep(Height::new(40), tree(4));
         assert_eq!(v.newest().map(|(h, _)| h), Some(Height::new(40)));
         for h in 1..=u64::try_from(VERSIONS_KEPT).unwrap() + 5 {
             v.keep(Height::new(40 + 10 * h), tree(5));
         }
-        assert_eq!(v.len(), VERSIONS_KEPT, "bounded while certificates stall");
+        assert_eq!(
+            v.len(),
+            VERSIONS_KEPT + 1,
+            "the served version and a bounded pending, while certificates stall"
+        );
+    }
+
+    /// A certificate that forms before this node executes its height (its
+    /// peers' votes reach a quorum first) must not leave the node without
+    /// an answer, nor may a stall of certificates evict the version served:
+    /// found by the light client on the devnet (E8.5).
+    #[test]
+    fn the_served_version_stays_until_the_newly_certified_tree_is_held() {
+        let mut v = Versions::default();
+        let tree = |n: u8| {
+            StateTree::build(
+                &sagittarius_crypto::Blake3Hasher,
+                [([n].as_slice(), [n, n].as_slice())],
+            )
+        };
+        v.keep(Height::new(10), tree(1));
+        v.certified(Height::new(10));
+        v.keep(Height::new(20), tree(2));
+        v.certified(Height::new(30));
+        assert_eq!(
+            v.newest().map(|(h, t)| (h, t.root())),
+            Some((Height::new(10), tree(1).root())),
+            "30 is certified but not executed here: 10 still answers"
+        );
+        v.keep(Height::new(30), tree(3));
+        assert_eq!(v.newest().map(|(h, _)| h), Some(Height::new(30)));
+        assert_eq!(v.len(), 1, "20 was never certified, and 10 is superseded");
+        for h in 1..=u64::try_from(VERSIONS_KEPT).unwrap() + 5 {
+            v.keep(Height::new(30 + 10 * h), tree(5));
+        }
+        assert_eq!(
+            v.newest().map(|(h, _)| h),
+            Some(Height::new(30)),
+            "a stall evicts pending versions, never the one served"
+        );
     }
 
     /// `/epochs` pages: at most [`LINKS_PER_PAGE`] links from the asked

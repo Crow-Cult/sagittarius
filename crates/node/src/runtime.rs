@@ -205,6 +205,8 @@ pub struct Status {
     /// Executor snapshots written since start.
     pub checkpoints_written: u64,
     pub range_fetches: u64,
+    /// D-206: fetches of a missing epoch link.
+    pub link_fetches: u64,
     pub ranges_served: u64,
     pub fetches_failed: u64,
     /// Sync answers refused: not from the peer asked, or too late (D-84).
@@ -426,6 +428,34 @@ struct Follow {
     poll_at: Option<Instant>,
     /// Finality batches written, for their commit IDs.
     commits: u64,
+}
+
+/// D-206: fetches of a missing epoch link: IDs above this bit, apart from
+/// the reducer's and a follower's.
+const LINK_FETCH: u64 = 1 << 61;
+
+/// D-206: the lowest closed epoch whose link (D-171) this node lacks while
+/// it holds the boundary block, fetched as the committed range at that
+/// boundary, whose answer carries the boundary's certificates (D-177). A
+/// validator that joins at a boundary can otherwise miss it for good: its
+/// followed range came before the certificate formed, and the closing set's
+/// votes went to the closing set (D-170).
+#[derive(Debug, Default)]
+struct LinkFetch {
+    missing: Option<EpochNumber>,
+    /// Fetches of `missing` answered without it, for the backoff.
+    tries: u32,
+    /// The fetch in flight.
+    fetch: Option<FetchId>,
+    next: u64,
+    /// When to ask next, while nothing is in flight.
+    at: Option<Instant>,
+}
+
+/// D-206: how long to wait before asking again for a link that `tries`
+/// answers did not carry: 4Δ doubling to 256Δ.
+fn link_backoff(delta: Duration, tries: u32) -> Duration {
+    4 * delta * (1 << tries.clamp(1, 6))
 }
 
 /// D-170: per-peer token buckets for answering sync and checkpoint
@@ -868,6 +898,7 @@ async fn run(
     let mut rt = Runtime {
         consensus: boot.consensus,
         follow: Follow::default(),
+        links: LinkFetch::default(),
         serve: ServeLimits::default(),
         set_changes: crate::set_change::Pool::default(),
         next_epoch: VecDeque::new(),
@@ -911,6 +942,7 @@ async fn run(
     };
     rt.adopt_stored_certificate();
     rt.audience();
+    rt.look_for_missing_link(Duration::ZERO);
     if follower {
         rt.status.started = true;
         rt.follow.poll_at = Some(Instant::now());
@@ -950,6 +982,7 @@ struct Runtime<'a> {
     /// This epoch's consensus, or `None` while following (D-153, D-165).
     consensus: Option<Consensus>,
     follow: Follow,
+    links: LinkFetch,
     serve: ServeLimits,
     /// D-173: set-change entries admitted from operators or gossip, to
     /// propose while their epoch is the executed one and none is pending.
@@ -1131,6 +1164,7 @@ impl Runtime<'_> {
             self.fetches.next_deadline(),
             self.gossip_at,
             self.follow.poll_at,
+            self.links.at,
             self.set_change_gossip_at,
         ]
         .into_iter()
@@ -1156,6 +1190,10 @@ impl Runtime<'_> {
             if self.follow.fetch == Some(fetch) {
                 self.follow.fetch = None;
                 self.follow.poll_at = Some(now);
+            } else if self.links.fetch == Some(fetch) {
+                // Asked again at once, of another peer (the next ID).
+                self.links.fetch = None;
+                self.links.at = Some(now);
             } else {
                 self.pending.push_back(Input::FetchFailed(fetch));
             }
@@ -1163,6 +1201,10 @@ impl Runtime<'_> {
         if self.follow.poll_at.is_some_and(|at| at <= now) {
             self.follow.poll_at = None;
             self.poll();
+        }
+        if self.links.at.is_some_and(|at| at <= now) {
+            self.links.at = None;
+            self.fetch_link();
         }
         if self.gossip_at.is_some_and(|at| at <= now) {
             self.gossip_at = None;
@@ -1557,11 +1599,12 @@ impl Runtime<'_> {
                 if !self.fetches.answer(FetchId::new(r.request_id.get()), from) {
                     return Ok(());
                 }
-                if self.follow.fetch == Some(FetchId::new(r.request_id.get())) {
+                let fetch = Some(FetchId::new(r.request_id.get()));
+                if self.follow.fetch == fetch || self.links.fetch == fetch {
                     let ConsensusMsg::SyncResponse(r) = msg else {
                         return Ok(());
                     };
-                    return self.on_followed(from, &r);
+                    return self.on_own_fetch(from, &r);
                 }
             }
             ConsensusMsg::Proposal(p) => self.mempool.observe_proposal(
@@ -1686,6 +1729,92 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// D-206: finds the lowest closed epoch whose link is missing while its
+    /// boundary block is finalized here, and asks for it after `delay`
+    /// unless a fetch is in flight. A node restored from a checkpoint holds
+    /// no blocks below it, nor needs to: those links came with the offer.
+    fn look_for_missing_link(&mut self, delay: Duration) {
+        let was = self.links.missing.take();
+        let wire = self.genesis.wire();
+        let Some(length) = wire.epoch_length.filter(|l| wire.is_v2() && *l > 0) else {
+            return;
+        };
+        for epoch in 0..self.store.epoch().get() {
+            let epoch = EpochNumber::new(epoch);
+            if !matches!(self.store.epoch_link(epoch), Ok(None)) {
+                continue;
+            }
+            let boundary = Height::new(epoch.get().saturating_add(1).saturating_mul(length));
+            if !matches!(self.store.finalized_at(boundary), Ok(Some(_))) {
+                continue;
+            }
+            if was != Some(epoch) {
+                self.links.tries = 0;
+            }
+            self.links.missing = Some(epoch);
+            if self.links.fetch.is_none() {
+                self.links.at = Some(Instant::now() + delay);
+            }
+            return;
+        }
+    }
+
+    /// D-206: asks a peer for the committed range at the missing link's
+    /// boundary, unless the link arrived meanwhile.
+    fn fetch_link(&mut self) {
+        let Some(epoch) = self.links.missing else {
+            return;
+        };
+        if self.links.fetch.is_some() {
+            return;
+        }
+        if !matches!(self.store.epoch_link(epoch), Ok(None)) {
+            self.look_for_missing_link(Duration::ZERO);
+            return;
+        }
+        let Some(length) = self.genesis.wire().epoch_length else {
+            return;
+        };
+        self.links.next += 1;
+        let fetch = FetchId::new(LINK_FETCH | self.links.next);
+        self.links.fetch = Some(fetch);
+        self.status.link_fetches += 1;
+        self.fetch(
+            fetch,
+            SyncKind::Committed {
+                from_height: Height::new(epoch.get().saturating_add(1).saturating_mul(length)),
+                // The boundary block and the child that proves it: the
+                // least a committed range answers.
+                max: 2,
+            },
+        );
+    }
+
+    /// An answer to this node's own fetch, not the reducer's: a follower's
+    /// range (D-153) or a missing link's (D-206).
+    fn on_own_fetch(
+        &mut self,
+        from: ValidatorId,
+        response: &SyncResponse,
+    ) -> Result<(), NodeError> {
+        if self.follow.fetch == Some(FetchId::new(response.request_id.get())) {
+            self.on_followed(from, response)
+        } else {
+            self.on_link_fetched(response)
+        }
+    }
+
+    /// D-206: the certificates the boundary's range carried, taken as a
+    /// follower takes them (D-177); asked again if still missing, after 8Δ
+    /// doubling to 256Δ, so a link no peer serves costs little.
+    fn on_link_fetched(&mut self, response: &SyncResponse) -> Result<(), NodeError> {
+        self.links.fetch = None;
+        self.take_certificates(&response.certificates)?;
+        self.links.tries = self.links.tries.saturating_add(1);
+        self.look_for_missing_link(link_backoff(self.delta(), self.links.tries));
+        Ok(())
+    }
+
     /// D-177: on version 2, a response with blocks carries the stored state
     /// certificates at certified heights from [`CERT_LOOKBACK`] below its
     /// first block up to its last, in height order and within the response
@@ -1709,7 +1838,7 @@ impl Runtime<'_> {
         for height in (first..=high).filter(|h| is_certified_height(Height::new(*h))) {
             let height = Height::new(height);
             let stored = [
-                self.store.state_cert(height),
+                self.store.served_state_cert(height),
                 if tree {
                     self.store.tree_cert(height)
                 } else {
@@ -2195,8 +2324,13 @@ impl Runtime<'_> {
         self.timers.clear();
         self.fetches = Fetches::default();
         self.follow = Follow::default();
+        // D-206: the closing epoch's certificate normally forms here from
+        // votes, or comes with a followed range; asked for if it has not
+        // after 4Δ.
+        self.links.fetch = None;
         self.status.epoch = set.epoch().get();
         self.audience();
+        self.look_for_missing_link(4 * self.delta());
         let root = ParentRef {
             round: Round::ZERO,
             ..closing
@@ -2242,6 +2376,23 @@ fn wall_clock() -> Millis {
 
 #[cfg(test)]
 mod tests {
+    /// D-206: a link no peer serves is asked for after 8Δ, then doubling,
+    /// never more often than every 256Δ.
+    #[test]
+    fn missing_links_are_asked_for_less_and_less_often() {
+        let delta = Duration::from_millis(250);
+        let waits: Vec<u128> = (1..=9)
+            .map(|tries| super::link_backoff(delta, tries).as_millis())
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000, 64_000, 64_000
+            ]
+        );
+        assert_eq!(super::link_backoff(delta, u32::MAX), 256 * delta);
+    }
+
     use sagittarius_execution::Receipt;
     use sagittarius_testkit::{TestNetwork, signer};
 

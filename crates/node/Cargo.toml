@@ -33,6 +33,8 @@ name = "sagittarius-node"
 path = "src/main.rs"
 
 [dev-dependencies]
+# D-81: tests reach the store's fault hooks (D-206's forgotten link).
+sagittarius-storage = { workspace = true, features = ["faults"] }
 sagittarius-testkit.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt", "rt-multi-thread", "macros", "process"] }
 

@@ -299,6 +299,31 @@ async fn a_set_change_swaps_a_validator_and_a_follower_at_the_boundary() {
         .unwrap_or_else(|s| panic!("the gossiped change was not refused: {s:?}"));
     assert_eq!(s.set_changes_admitted, held);
     bare.shutdown().await;
+
+    // D-206: every node holds epoch 0's link, the joiner too, though the
+    // range it followed to the boundary may have come before the
+    // certificate formed, and the closing set's votes went to that set.
+    for node in nodes.iter().chain([&joining]) {
+        wait_for_link(node, 0).await;
+    }
+    // A joiner that lacks it (here, forgotten while stopped) asks a peer
+    // for the boundary's range, which carries the certificate, as it
+    // starts: with validators 1 and 2 stopped too nothing finalizes, so no
+    // later boundary prompts it.
+    joining.stop().await.unwrap();
+    for node in [nodes.remove(2), nodes.remove(1)] {
+        node.stop().await.unwrap();
+    }
+    cluster.forget_certificates_in(&outsider.dir.0, 1_000);
+    let joining = sagittarius_node::start(cluster.outsider_spec(&outsider))
+        .await
+        .expect("the outsider restarts");
+    let stalled = nodes[0].status().committed;
+    wait_for_link(&joining, 0).await;
+    let s = joining.status();
+    assert!(s.link_fetches > 0 && s.epoch == 1, "{s:?}");
+    assert_eq!(nodes[0].status().committed, stalled, "nothing finalized");
+
     joining.stop().await.unwrap();
     for node in nodes {
         node.stop().await.unwrap();
@@ -306,6 +331,42 @@ async fn a_set_change_swaps_a_validator_and_a_follower_at_the_boundary() {
     let mut chains: Vec<_> = (0..4).map(|i| cluster.finalized(i)).collect();
     chains.push(cluster.finalized_in(&outsider.dir.0));
     assert_one_chain(&chains);
+}
+
+/// D-171, D-206: waits until `node` serves epoch `epoch`'s link, and its
+/// boundary certificate.
+async fn wait_for_link(node: &sagittarius_node::NodeHandle, epoch: u64) {
+    let api = node.api_addr.expect("an API");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let (code, body) = sagittarius_node::client::request(
+            api,
+            "GET",
+            &format!("/epochs?from={epoch}"),
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let (cert, _) = sagittarius_node::client::request(
+            api,
+            "GET",
+            &format!("/certificate/{}", (epoch + 1) * 1_000),
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        if code == 200 && body["links"][0]["epoch"].as_u64() == Some(epoch) && cert == 200 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no link for epoch {epoch}: {code} {body}, certificate {cert}, {:?}",
+            node.status()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// D-171: a node far behind syncs from a certified checkpoint in a later

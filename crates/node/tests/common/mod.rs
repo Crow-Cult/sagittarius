@@ -14,7 +14,7 @@ use sagittarius_network::NoiseKeys;
 use sagittarius_node::{NodeError, NodeHandle, NodeSpec, Status, start};
 use sagittarius_storage::{BlockDb, DataDir};
 use sagittarius_testkit::TestNetwork;
-use sagittarius_types::{BlockId, BlockStore, Height, ProtocolLimits, Timing};
+use sagittarius_types::{BlockId, BlockStore, EpochNumber, Height, ProtocolLimits, Timing};
 
 pub const FAST: Timing = Timing {
     delta_ms: 20,
@@ -306,6 +306,20 @@ impl Cluster {
                 )
             })
             .collect()
+    }
+
+    /// D-206: forgets the certificates at `height` (and, at a boundary,
+    /// its epoch's link) in the stopped node's store under `data_dir`.
+    pub fn forget_certificates_in(&self, data_dir: &std::path::Path, height: u64) {
+        let dir = DataDir::open(data_dir, self.net.context()).unwrap();
+        let mut store = BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap();
+        store.forget_certificates_at(Height::new(height)).unwrap();
+        assert!(
+            store
+                .epoch_link(EpochNumber::new(height / 1_000 - 1))
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// The finalized block IDs in the store under `data_dir`.

@@ -791,6 +791,35 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
         self.cert_at(STATE_CERTS, height)
     }
 
+    /// Commitment 1's certificate at `height` as this node hands it to
+    /// others (D-177): the stored one, or, at a boundary whose certificate
+    /// retention dropped, its epoch's proof, the same bytes (D-171, D-206).
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn served_state_cert(&self, height: Height) -> Result<Option<Vec<u8>>, DbError> {
+        if let Some(bytes) = self.state_cert(height)? {
+            return Ok(Some(bytes));
+        }
+        let wire = self.wire();
+        let Some(epoch) = wire
+            .epoch_length
+            .filter(|l| {
+                wire.is_v2() && *l > 0 && height.get() > 0 && height.get().is_multiple_of(*l)
+            })
+            .map(|l| height.get() / l - 1)
+        else {
+            return Ok(None);
+        };
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(EPOCH_PROOFS).map_err(engine)?;
+        Ok(table
+            .get(epoch)
+            .map_err(engine)?
+            .map(|b| b.value().to_vec()))
+    }
+
     /// The stored commitment 2 certificate bytes at `height` (D-203).
     ///
     /// # Errors
@@ -839,6 +868,37 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
         let table = read.open_table(certs).map_err(engine)?;
         let last = table.last().map_err(engine)?;
         Ok(last.map(|(h, b)| (Height::new(h.value()), b.value().to_vec())))
+    }
+
+    /// Test-only (the `faults` feature, D-81): forgets both commitments'
+    /// certificates at `height` and, at a boundary, its epoch's proof, as a
+    /// node that never received them (D-206).
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    #[cfg(feature = "faults")]
+    pub fn forget_certificates_at(&mut self, height: Height) -> Result<(), DbError> {
+        let wire = self.wire();
+        let closes = wire
+            .epoch_length
+            .filter(|l| *l > 0 && height.get() > 0 && height.get().is_multiple_of(*l))
+            .map(|l| height.get() / l - 1);
+        self.write(Durability::Immediate, |txn| {
+            for table in [STATE_CERTS, TREE_CERTS] {
+                txn.open_table(table)
+                    .map_err(engine)?
+                    .remove(height.get())
+                    .map_err(engine)?;
+            }
+            if let Some(epoch) = closes {
+                txn.open_table(EPOCH_PROOFS)
+                    .map_err(engine)?
+                    .remove(epoch)
+                    .map_err(engine)?;
+            }
+            Ok(())
+        })
     }
 
     /// D-171: the proof that epoch `epoch` ended: the certificate bytes at

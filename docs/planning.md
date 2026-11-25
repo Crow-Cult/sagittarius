@@ -150,7 +150,8 @@ In order, the work that unblocks the most:
 36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
     (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); E8.2
     done (2026-11-24, D-204); E8.3 done (2026-11-25, D-203 accepted); E8.4 done (2026-11-25,
-    D-205); next E8.5, the light client in the SDK.
+    D-205), with two node fixes its light client found (D-206); next E8.5, the light client
+    in the SDK.
 
 ---
 
@@ -1378,6 +1379,14 @@ check against; absent entries proven absent. The node keeps the tree at certifie
 certified one (`crates/node/src/proofs.rs`). `GET /epochs?from=E` serves D-171's links in
 pages of 16. The app's proxy allows all three and `/certificate/{height}?commitment=1|2`.
 See [verification](verification.md#proof-api-e84).
+
+Follow-up (2026-11-25): [D-206](adr/D-206-a-node-fetches-a-missing-epoch-link-and-serves-the-last-certified-tree-until-the-next-is-held.md),
+found by E8.5's light client on the devnet. A node fetches an epoch link it lacks (a validator
+that joined at that boundary could miss it for good) as the committed range at the boundary,
+whose answer carries the certificate; a boundary's certificate is served from its epoch's
+proof after retention drops it; and proofs keep answering from the last certified tree until
+the newly certified one is held, instead of 503. See
+[verification](verification.md#node-fixes-found-by-the-light-client-d-206).
 
 ### E8.5 Light client in the SDK
 

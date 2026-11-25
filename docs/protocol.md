@@ -798,7 +798,13 @@ own epoch (`EpochStart`), so a validator that left the set and missed the
 closing commit range-syncs to the boundary (D-169). The committed ranges a follower
 pulls carry the state certificates of their heights (D-177): it verifies each under
 its epoch's set, compares it with its own root and stores it, so it serves
-certificates and checkpoints like a validator.
+certificates and checkpoints like a validator. A node that holds a boundary
+block but not its epoch's link (a validator that joined there, whose followed
+range came before the certificate formed, and to which the closing set's votes
+were not sent) asks a peer for the committed range at that boundary and takes
+the certificate it carries, at start and 4Δ after it begins an epoch, backing
+off to 256Δ while no peer has it; a boundary's certificate is served from its
+epoch's proof once retention drops it (D-206).
 
 ### Fault assumption across epochs
 

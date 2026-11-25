@@ -786,7 +786,7 @@ async fn drain_samples(State(api): State<Api>) -> Response {
 /// The node's status in Prometheus text exposition format (D-92).
 #[allow(clippy::too_many_lines)] // one table row per metric
 pub fn render_metrics(s: &Status) -> String {
-    let rows: [(&str, &str, &str, u64); 34] = [
+    let rows: [(&str, &str, &str, u64); 35] = [
         ("view", "gauge", "Current view.", s.view.get()),
         (
             "finalized_height",
@@ -925,6 +925,12 @@ pub fn render_metrics(s: &Status) -> String {
             "counter",
             "Committed-range fetches sent.",
             s.range_fetches,
+        ),
+        (
+            "link_fetches_total",
+            "counter",
+            "Fetches of a missing epoch link (D-206).",
+            s.link_fetches,
         ),
         (
             "ranges_served_total",
@@ -1072,7 +1078,7 @@ mod tests {
             "# TYPE sagittarius_finalized_height gauge\nsagittarius_finalized_height 7\n"
         ));
         assert!(text.contains("sagittarius_unhealthy 1\n"));
-        assert_eq!(text.lines().count(), 3 * 34);
+        assert_eq!(text.lines().count(), 3 * 35);
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let (name, value) = line.split_once(' ').unwrap();
             assert!(

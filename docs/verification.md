@@ -1000,7 +1000,7 @@ asserted a restore from one; it now waits for the first checkpoint before the ki
 | --- | --- |
 | An account's nonce and balances, proven at the newest certified height | `node/tests/proofs::proofs_of_an_account_and_its_orders_verify_from_genesis`: on a version 3 cluster, the answer's commitment 2 certificate verifies under the genesis set and names the answer's height, block and root; the nonce and both balances prove against it, a changed sibling does not, and each proven element and value is what the store replays to at that height; a stranger's nonce and both balances are proven absent. |
 | An order by ID, or its absence | The same test: alice's three resting orders, each proven with its owner, side and remaining size as replayed; an order that never was proven absent; an unknown market 404, a malformed order ID or account 400. |
-| Proofs answer from a certified version | `node::proofs::tests::versions_keep_the_newest_certified_tree_and_the_pending_above_it` (the newest certified tree only, never going back, a certificate that forms before the height executes, the pending versions bounded at 100); the end-to-end test restarts one node alone, with no quorum to certify anything new, and it answers from the tree it rebuilt while replaying. |
+| Proofs answer from a certified version | `node::proofs::tests::versions_keep_the_newest_certified_tree_and_the_pending_above_it` (the newest certified tree only, never going back, a certificate that forms before the height executes leaving the previous version answering (D-206), the pending versions bounded at 100); the end-to-end test restarts one node alone, with no quorum to certify anything new, and it answers from the tree it rebuilt while replaying. |
 | Epoch links for clients (D-171, D-198) | `node/tests/proofs::a_client_learns_the_next_set_by_its_link_and_checks_a_later_proof`: across the boundary at 1,000, `/epochs?from=0` holds epoch 0's link; its boundary certificate verifies under the genesis set and names the hash of the next set it carries; a proof certified in epoch 1 verifies under that set and not under genesis's. `node::proofs::tests::epoch_links_come_in_pages` (pages of 16, `next`, a missing link 404, 404 without epochs, no proofs before version 3); `node/tests/proofs::version_2_serves_epoch_links_but_no_proofs`. |
 | The app's proxy allows them, checked (D-180) | `web/app/lib/node-proxy.test.ts`: the three routes and `?commitment=2` forwarded; malformed accounts, order IDs, epochs and commitments refused before the node. |
 | Keys | `orderbook::element::tests::keys_are_the_elements_identity_prefixes`: the key builders are exactly the prefixes D-202 takes from an element. |
@@ -1014,6 +1014,29 @@ skipped (the unit tests); only held balances listed, `locked` read at the wrong 
 end-to-end test); the proxy dropping `?commitment` (its test). Two survived the first run
 (the tree-against-certificate check and the market), which the second market in
 `node::proofs::tests::proofs_check_the_kept_tree_and_take_the_market_asked` now catches.
+
+### Node fixes found by the light client (D-206)
+
+| Requirement | Evidence |
+| --- | --- |
+| Every node holding a boundary block comes to hold its epoch's link, a joiner too | `node/tests/followers::a_set_change_swaps_a_validator_and_a_follower_at_the_boundary`: after the change of membership every node, the joiner included, serves epoch 0's link at `/epochs` and the boundary certificate at `/certificate/1000`; the joiner, stopped and its boundary certificates and link forgotten (the storage `faults` hook), fetches them again on restart (`link_fetches` > 0). |
+| A boundary's certificate is served after retention drops it | `storage/tests/epochs::a_boundary_certificate_outlives_retention_as_its_epoch_proof`: past the newest 1,000 certificates, the boundary's is still handed out as its epoch's proof; a height that is not a boundary is not. |
+| A link no peer serves costs little | `node::runtime::tests::missing_links_are_asked_for_less_and_less_often`: asked again after 8Δ, doubling to 256Δ. |
+| Proofs never flap to 503 between two certificates | `node::proofs::tests::the_served_version_stays_until_the_newly_certified_tree_is_held`: a certificate formed before the node executed its height leaves the previous version answering until the new one is held; a stall of certificates evicts pending versions, never the served one. |
+
+Both were found by E8.5's light client checking every node of a version 3 devnet across a
+change of membership: the link missing on the joiner in 2 runs of 5, and one 503 between an
+account's proof and an order's. After the fixes, 5 runs of 5 pass on all five nodes.
+
+Mutants, each caught: no link fetch (the joiner never serves epoch 0's link; the swap test),
+the boundary's certificate served only from the retained certificates (the storage test),
+the served version dropped when a certificate forms before its height executes, and evicted
+by the pending bound (the unit test), no look at start (the swap test, whose restart has too
+few validators running to cross another boundary), looking for held links instead of
+missing ones (the swap test), no backoff (the pacing's unit test). One survives: no look
+when an epoch begins. The swap test cannot force the joiner's followed range to come before
+the boundary's certificate forms; the devnet's light-client check meets that race in about 2
+runs of 5.
 
 ## Simulator contract
 
