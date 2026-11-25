@@ -183,4 +183,76 @@ describe("the order form", () => {
       "Signing is paused: the node's answers were refused. Confirm in the banner to continue."
     )
   })
+
+  test("W3: a market buy is immediate or cancel at the best ask plus the slippage bound", () => {
+    const view = form()
+    fireEvent.click(view.getByRole("button", { name: "Market" }))
+    expect(view.queryByLabelText("Price (USDC)")).toBeNull()
+    expect(view.queryByLabelText("Time in force")).toBeNull()
+    // Best ask 64,000.00; 1% above: 64,640.00.
+    expect(view.getByText("64,640.00 USDC")).toBeDefined()
+    fireEvent.change(view.getByLabelText("Size (BTC)"), {
+      target: { value: "0.0002" },
+    })
+    fireEvent.click(
+      view.container.querySelector("button[type=submit]") as HTMLButtonElement
+    )
+    expect(fake.wallet.submitted).toEqual([
+      [
+        {
+          kind: "place",
+          market: 0,
+          side: "bid",
+          price: 6_464_000n,
+          size: 2n,
+          tif: "ioc",
+        },
+      ],
+    ])
+    // A wider bound, and a bound out of range.
+    fireEvent.change(view.getByLabelText("Slippage bound (%)"), {
+      target: { value: "2.5" },
+    })
+    expect(view.getByText("65,600.00 USDC")).toBeDefined()
+    fireEvent.change(view.getByLabelText("Slippage bound (%)"), {
+      target: { value: "60" },
+    })
+    expect(view.getByRole("alert").textContent).toBe(
+      "Enter a slippage bound from 0.01% to 50%."
+    )
+  })
+
+  test("W3: a market sell with no bids to sell to cannot be sent", () => {
+    fake.book = { ...(fake.book as NonNullable<typeof fake.book>), bids: [] }
+    const view = form()
+    fireEvent.click(view.getByRole("button", { name: /^Sell/ }))
+    fireEvent.click(view.getByRole("button", { name: "Market" }))
+    expect(view.getByRole("alert").textContent).toBe(
+      "There are no bids to sell to."
+    )
+    expect(
+      (view.container.querySelector("button[type=submit]") as HTMLButtonElement)
+        .disabled
+    ).toBe(true)
+  })
+
+  test("W3: sizes from a share of the balance, in whole lots", () => {
+    const view = form()
+    const size = () =>
+      (view.getByLabelText("Size (BTC)") as HTMLInputElement).value
+    // A buy needs a price first.
+    expect(
+      (view.getByRole("button", { name: "50%" }) as HTMLButtonElement).disabled
+    ).toBe(true)
+    fireEvent.change(view.getByLabelText("Price (USDC)"), {
+      target: { value: "64,000" },
+    })
+    // Half of 99,957.498913 USDC at 6.4 USDC a lot: 7,809 lots.
+    fireEvent.click(view.getByRole("button", { name: "50%" }))
+    expect(size()).toBe("0.7809")
+    // A quarter of 1 BTC.
+    fireEvent.click(view.getByRole("button", { name: /^Sell/ }))
+    fireEvent.click(view.getByRole("button", { name: "25%" }))
+    expect(size()).toBe("0.2500")
+  })
 })

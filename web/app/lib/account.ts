@@ -24,3 +24,20 @@ export function useOpenOrders(account: string | null | undefined, limit = 50) {
     ...polled,
   })
 }
+
+/** How many of the account's newest fills the screens hold (the node keeps
+ * 1,000 per account, D-133), and how often they are read: fills change only
+ * when an order trades, so less often than the book (W3, D-208). */
+export const FILLS_HELD = 1_000
+export const FILLS_POLL_MS = 2_000
+
+/** The account's newest fills, as maker or taker, for its orders' progress. */
+export function useAccountFills(account: string | null | undefined) {
+  return useQuery({
+    queryKey: ["account", account, "fills", FILLS_HELD],
+    queryFn: () => node.accountTrades(account as string, { limit: FILLS_HELD }),
+    enabled: Boolean(account),
+    ...polled,
+    refetchInterval: FILLS_POLL_MS,
+  })
+}

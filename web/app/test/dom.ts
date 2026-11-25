@@ -19,11 +19,15 @@ mock.module("@/lib/wallet", () => ({
   WalletProvider: ({ children }: { children: unknown }) => children,
 }))
 mock.module("@/lib/account", () => ({
+  FILLS_HELD: 1_000,
+  FILLS_POLL_MS: 2_000,
   useAccount: () => ({ data: fake.account }),
   useOpenOrders: () => ({ data: fake.orders }),
+  useAccountFills: () => ({ data: fake.fills }),
 }))
 mock.module("@/lib/queries", () => ({
   useMarkets: () => ({ data: fake.markets }),
+  useBook: () => ({ data: fake.book }),
 }))
 // E8.6: what the light client proved and refused, and whether signing is
 // paused, are set per test; the marks are computed by the real rules.

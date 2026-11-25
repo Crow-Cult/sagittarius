@@ -1110,6 +1110,25 @@ only, let it survive), refusing everything ignored for account values, orders or
 yet shown (the rules' tests), and a refused link ignored by the verifier (the end-to-end
 link test).
 
+## W3 coverage
+
+### Partial fills (W3)
+
+| Requirement | Evidence |
+| --- | --- |
+| An order's original size is its remaining size plus its fills, maker and taker (D-208) | `web/app/lib/orders.test.ts`: fills keyed by the maker's order and by the taker's cursor, in another market another order, sorted by cursor; progress and status. |
+| The sizes shown are lower bounds when the fills held may be cut | `web/app/components/trade/my-orders.test.tsx`: "≥" when the node says the list was cut and when the page holds the 1,000 fills an account keeps (D-133). |
+| A partial fill is visible: progress, fills and fees, "Cancel rest" | `my-orders.test.tsx` (the progress bar, the fills table with the fee in the asset received, the history row); `web/e2e/tests/trade.spec.ts` on the devnet: a maker rests 3 lots, a taker market-buys 2, the maker sees 2 of 3 filled with its fill and maker fee, the taker's order is in history as filled, and the maker cancels the rest, which is listed as closed. |
+| A market order never fills past the trader's bound | `orders.test.ts`: the worst price rounds toward the best price (down for a buy, up for a sell, at least 1); the bound is 0.01% to 50% with two decimals. `web/app/components/trade/order-form.test.tsx`: a market buy is sent as an IOC at the worst price, a bound out of range is refused, an empty side disables it. |
+| Sizing from the balance in whole lots | `orders.test.ts` (base lots for a sell, quote at the price for a buy, none without a price); `order-form.test.tsx` (50% of quote, 25% of base). |
+| Closed orders say how they closed | `orders.test.ts`: filled, partly filled then cancelled, cancelled, IOC rest cancelled, not filled, and orders known only by their fills; resting ones are not closed; another market's are not listed. |
+
+Mutants, 11, each caught: progress ignoring fills, taker fills keyed by the maker's order,
+the maker charged the taker's fee, the sell bound rounded past the bound, a buy sized as a
+sell, an IOC's end ignored, resting orders listed as closed, a market order sent as
+good-till-cancel, no "Cancel rest", and either cut-history signal ignored. The last two
+survived the first run, when no test showed a cut history; the "≥" test was added for them.
+
 ## Simulator contract
 
 ```text

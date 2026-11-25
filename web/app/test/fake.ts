@@ -3,8 +3,10 @@ import {
   type AccountView,
   type Action,
   type Asset,
+  type BookView,
   type Market,
   type OrdersPage,
+  type TradesPage,
   marketUnits,
 } from "@sagittarius/sdk"
 import { mock } from "bun:test"
@@ -71,6 +73,8 @@ export const fake = {
   verification: verification(),
   account: undefined as AccountView | undefined,
   orders: undefined as OrdersPage | undefined,
+  fills: undefined as TradesPage | undefined,
+  book: undefined as BookView | undefined,
   markets: undefined as { assets: Asset[]; markets: Market[] } | undefined,
 }
 
@@ -89,5 +93,12 @@ export function resetFake() {
     ],
   }
   fake.orders = { ...STAMP, orders: [], next: null }
+  fake.fills = { ...STAMP, trades: [], next: null, truncated: false }
+  fake.book = {
+    ...STAMP,
+    market: 0,
+    bids: [{ price: 6_390_000n, lots: 4n }],
+    asks: [{ price: 6_400_000n, lots: 5n }],
+  }
   fake.markets = { assets: [BTC, USDC], markets: [MARKET] }
 }

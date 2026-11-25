@@ -55,7 +55,17 @@ describe("my orders", () => {
     }
     const view = render(<MyOrders market={0} units={UNITS} />)
     const table = view.getByRole("table", { name: "Open orders" })
-    expect(table.textContent).toContain("Sell65,000.000.0002")
+    // Side, price; W3: filled of the original, remaining, status.
+    const cells = [
+      ...table.querySelectorAll("tbody tr")[0]!.querySelectorAll("td"),
+    ].map((c) => c.textContent)
+    expect(cells.slice(1, 6)).toEqual([
+      "Sell",
+      "65,000.00",
+      "0.0000 / 0.0002",
+      "0.0002",
+      "open",
+    ])
     expect(view.getAllByRole("button", { name: "Cancel" })).toHaveLength(1)
     fireEvent.click(view.getByRole("button", { name: "Cancel" }))
     expect(fake.wallet.submitted).toEqual([
@@ -193,5 +203,158 @@ describe("my orders", () => {
       expect((cancel as HTMLButtonElement).disabled).toBe(true)
     }
     expect(paused.getByText("The node's word")).toBeDefined()
+  })
+
+  test("W3: a partially filled order shows its progress and fills; closed orders their history", () => {
+    const resting = { ...order(7n, 0, 6_500_000n), remaining: 2n }
+    fake.orders = {
+      ...(fake.orders as NonNullable<typeof fake.orders>),
+      orders: [resting],
+    }
+    const fill = {
+      cursor: "9.0.0.0",
+      market: 0,
+      taker: "cd".repeat(32),
+      takerSide: "bid" as const,
+      maker: ACCOUNT,
+      makerOrder: resting.order,
+      price: 6_500_000n,
+      size: 1n,
+      takerFee: 2n,
+      makerFee: 6_500n,
+      time: 1_764_000_000_000n,
+    }
+    fake.fills = {
+      ...(fake.fills as NonNullable<typeof fake.fills>),
+      trades: [fill],
+    }
+    // This browser placed two orders: the resting one, and one that filled
+    // 1 of 2 lots and was then cancelled.
+    const placed = (
+      id: number,
+      height: bigint,
+      size: bigint
+    ): Entry<Action[]> =>
+      entry(id, {
+        payload: [
+          {
+            kind: "place",
+            market: 0,
+            side: "ask",
+            price: 6_600_000n,
+            size,
+            tif: "gtc",
+          },
+        ],
+        receipt: {
+          kind: "applied",
+          results: [
+            {
+              kind: "placed",
+              order: { height, txIndex: 0, actionIndex: 0 },
+              filled: 0n,
+              rested: size,
+              fills: [],
+              end: "done",
+            },
+          ],
+        },
+      })
+    fake.fills = {
+      ...(fake.fills as NonNullable<typeof fake.fills>),
+      trades: [
+        fill,
+        {
+          ...fill,
+          cursor: "12.0.0.0",
+          makerOrder: { height: 8n, txIndex: 0, actionIndex: 0 },
+          price: 6_600_000n,
+        },
+      ],
+    }
+    fake.wallet = {
+      ...fake.wallet,
+      entries: [placed(2, 8n, 2n), placed(1, 7n, 3n)],
+    }
+    const view = render(<MyOrders market={0} units={UNITS} />)
+    const row = view
+      .getByRole("table", { name: "Open orders" })
+      .querySelector("tbody tr")!
+    const cells = [...row.querySelectorAll("td")].map((c) => c.textContent)
+    expect(cells.slice(3, 6)).toEqual([
+      "0.0001 / 0.0003",
+      "0.0002",
+      "partially filled",
+    ])
+    expect(
+      view
+        .getByRole("progressbar", { name: "Filled" })
+        .getAttribute("aria-valuenow")
+    ).toBe("33")
+    expect(view.getByRole("button", { name: "Cancel rest" })).toBeDefined()
+    const toggle = view.getAllByRole("button", { name: "Fills (1)" })[0]!
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    fireEvent.click(toggle)
+    const fills = view.getByRole("table", { name: "Fills of order 7.0.0" })
+    expect(
+      [...fills.querySelectorAll("tbody td")].map((c) => c.textContent)
+    ).toEqual([
+      new Date(1_764_000_000_000).toISOString().slice(11, 19),
+      "65,000.00",
+      "0.0001",
+      "0.006500 USDC",
+      "maker",
+    ])
+    // The order filled 1 of 2 and no longer rests: cancelled after a fill.
+    const history = view.getByRole("table", { name: "Order history" })
+    const rows = [...history.querySelectorAll("tbody tr")].map((r) =>
+      [...r.querySelectorAll("td")].slice(0, 4).map((c) => c.textContent)
+    )
+    expect(rows).toEqual([
+      [
+        "Sell",
+        "66,000.00",
+        "0.0001 / 0.0002",
+        "partially filled, then cancelled",
+      ],
+    ])
+  })
+
+  test("W3: when the fills held may not reach an order's first fill, sizes are lower bounds", () => {
+    fake.orders = {
+      ...(fake.orders as NonNullable<typeof fake.orders>),
+      orders: [order(7n, 0, 6_500_000n)],
+    }
+    const filled = () => {
+      cleanup()
+      const row = render(<MyOrders market={0} units={UNITS} />)
+        .getByRole("table", { name: "Open orders" })
+        .querySelector("tbody tr")!
+      return row.querySelectorAll("td")[3]!.textContent
+    }
+    expect(filled()).toBe("0.0000 / 0.0002")
+    // The node says it cut the list…
+    fake.fills = { ...(fake.fills as NonNullable<typeof fake.fills>), truncated: true }
+    expect(filled()).toBe("≥ 0.0000 / ≥ 0.0002")
+    // …or the page holds as many fills as the node keeps (D-133).
+    const someone = "cd".repeat(32)
+    fake.fills = {
+      ...(fake.fills as NonNullable<typeof fake.fills>),
+      truncated: false,
+      trades: Array.from({ length: 1_000 }, (_, i) => ({
+        cursor: `${100 + i}.0.0.0`,
+        market: 0,
+        taker: someone,
+        takerSide: "bid" as const,
+        maker: ACCOUNT,
+        makerOrder: { height: 50n, txIndex: 0, actionIndex: 0 },
+        price: 6_500_000n,
+        size: 1n,
+        takerFee: 0n,
+        makerFee: 0n,
+        time: 0n,
+      })),
+    }
+    expect(filled()).toBe("≥ 0.0000 / ≥ 0.0002")
   })
 })

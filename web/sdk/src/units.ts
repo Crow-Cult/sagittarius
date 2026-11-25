@@ -58,6 +58,8 @@ export interface MarketUnits {
   readonly quote: Asset
   /** Quote units per lot per tick (D-112). */
   readonly tickValue: bigint
+  /** Base units per lot (D-111). */
+  readonly lotSize: bigint
   /** A price in ticks as quote per whole base, to a tick's precision. */
   price(ticks: bigint): string
   /** The same, as a number for charts (not exact). */
@@ -86,6 +88,7 @@ export function marketUnits(market: Market, assets: readonly Asset[]): MarketUni
     base,
     quote,
     tickValue: market.tickValue,
+    lotSize: market.lotSize,
     priceDecimals,
     sizeDecimals,
     price: (ticks) => formatRatio(ticks * priceNum, priceDen, priceDecimals),

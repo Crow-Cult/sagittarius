@@ -43,29 +43,41 @@ test("two browsers trade, and both see the fill on every node", async ({ browser
   expect(makerAccount).not.toBe(takerAccount)
 
   await maker.goto("/markets/0")
-  await place(maker, { side: "sell", price: "64,000", size: "0.0002" })
-  await expect(sent(maker).first()).toContainText("placed: 0 lots filled, 2 resting")
+  await place(maker, { side: "sell", price: "64,000", size: "0.0003" })
+  await expect(sent(maker).first()).toContainText("placed: 0 lots filled, 3 resting")
   await expect(maker.getByRole("table", { name: "Open orders" })).toContainText("64,000.00")
 
+  // W3: the taker buys 2 of the 3 lots at market, within the default 1%.
   await taker.goto("/markets/0")
   await expect(taker.getByRole("table", { name: "Order book" })).toContainText("64,000.00")
-  await place(taker, {
-    side: "buy",
-    price: "64000",
-    size: "0.0002",
-    tif: "ioc",
-  })
+  await place(taker, { market: true, side: "buy", size: "0.0002" })
   await expect(sent(taker).first()).toContainText("placed: 2 lots filled, 0 resting")
+  // The taker's market order is closed, filled whole, at its worst price.
+  const takerHistory = taker.getByRole("table", { name: "Order history" })
+  await expect(takerHistory.getByRole("row").filter({ hasText: "64,640.00" })).toContainText(
+    "0.0002 / 0.0002filled"
+  )
 
-  // Both see the fill: on the tape, and the maker's order is gone.
+  // The maker's order is partially filled: 2 of 3 lots, its fill listed.
+  const makerOpen = maker
+    .getByRole("table", { name: "Open orders" })
+    .getByRole("row")
+    .filter({ hasText: "64,000.00" })
+  await expect(makerOpen).toContainText("0.0002 / 0.0003")
+  await expect(makerOpen).toContainText("partially filled")
+  await makerOpen.getByRole("button", { name: "Fills (1)" }).click()
+  const makerFills = maker.getByRole("table", { name: /^Fills of order / })
+  await expect(makerFills).toContainText("64,000.00")
+  await expect(makerFills).toContainText("0.012800 USDC")
+  await expect(makerFills).toContainText("maker")
+
+  // Both see the fill on the tape.
   for (const page of [maker, taker]) {
     const tape = page.getByRole("table", { name: "Recent trades" })
     await expect(
       tape.getByRole("row").filter({ hasText: "64,000.00" }).filter({ hasText: "0.0002" })
     ).toHaveCount(1)
   }
-  // The maker's only order filled: the list is empty (the table gives way to a line).
-  await expect(maker.getByText("No open orders in this market.")).toBeVisible()
 
   // The screens with a book, a tape, a chart and orders pass axe (W1.6).
   await maker.goto("/markets/0")
@@ -136,7 +148,8 @@ test("two browsers trade, and both see the fill on every node", async ({ browser
       .poll(() => shownBalance(page, "USDC"))
       .toBe(formatAmount(of(1)?.available ?? -1n, USDC))
   }
-  // The maker cancels its other ask from the browser; no node keeps it.
+  // The maker cancels its other ask, and the rest of the partly filled one,
+  // from the browser; no node keeps either.
   await maker.goto("/markets/0")
   const mine = maker.getByRole("table", { name: "Open orders" })
   await mine
@@ -145,7 +158,20 @@ test("two browsers trade, and both see the fill on every node", async ({ browser
     .getByRole("button", { name: "Cancel" })
     .click()
   await expect(sent(maker).first()).toContainText(/^Cancel order .*done$/)
+  await mine
+    .getByRole("row")
+    .filter({ hasText: "64,000.00" })
+    .getByRole("button", { name: "Cancel rest" })
+    .click()
+  await expect(sent(maker).first()).toContainText(/^Cancel order .*done$/)
+  await expect(sent(maker)).toHaveCount(2)
+  await expect(sent(maker).nth(1)).toContainText(/^Cancel order .*done$/)
   await expect(maker.getByText("No open orders in this market.")).toBeVisible()
+  // W3: in its history the partly filled order shows what filled. This page
+  // was loaded after it was placed, so its size is known only from fills.
+  await expect(
+    maker.getByRole("table", { name: "Order history" }).getByRole("row").filter({ hasText: "0.0002" })
+  ).toContainText("closed")
   expect(await agreed((n) => n.accountOrders(makerAccount).then((p) => p.orders))).toEqual([])
   const unlocked = await agreed((n) => n.account(makerAccount).then((a) => a.balances))
   expect(unlocked.find((b) => b.asset === 0)?.locked).toBe(0n)

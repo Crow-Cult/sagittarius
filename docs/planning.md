@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-23. M0 to M6 are complete (M6 closed at its exit gate on 2026-11-22). M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built), and in parallel W1, a trading web app owned by the frontend side. This document
+Status: updated 2026-11-26. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is next. T1, the public testnet, is in the backlog until hosting is chosen; leverage is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -37,8 +37,10 @@ decisions log.
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
 | M8 | Verified state in the browser (D-136, D-197 to D-199) | Done (2026-11-25): E8.1 to E8.7; new exchange chains are version 3 (D-207); a lying node is caught in CI | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
-| T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
+| W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
+| W4 | Wallet connection: Ethereum and Solana first | Planned (2026-11-26) | Decided in W4.1 |
+| T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
+| Later | Leverage and perpetuals (decided after W4), aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
 ```mermaid
 flowchart LR
@@ -152,7 +154,13 @@ In order, the work that unblocks the most:
     done (2026-11-24, D-204); E8.3 done (2026-11-25, D-203 accepted); E8.4 done (2026-11-25,
     D-205), with two node fixes its light client found (D-206); E8.5 done (2026-11-25, D-198
     accepted); E8.6 done (2026-11-25, D-197 and D-199 accepted); E8.7 done (2026-11-25,
-    D-207): M8 is done. Next: T1, the public testnet.
+    D-207): M8 is done.
+37. T1, the public testnet, moved to the backlog (2026-11-26): it is decided after the cloud
+    services are compared.
+38. ~~W3, partial fills on the screens.~~ Done (2026-11-26, D-208): fill progress and fills
+    per order, market orders within a slippage bound, sizing from the balance, order history.
+39. W4, wallet connection, Ethereum and Solana first: next, starting with its decisions.
+    Leverage is decided after W4, on that foundation.
 
 ---
 
@@ -1449,7 +1457,51 @@ meets every target. See [verification](verification.md#exit-gate-e87).
 
 ---
 
-## T1 — Public testnet (parallel to M8)
+## W3 — Partial fills on the screens
+
+The engine has always filled orders partly (D-113); W3 shows it. No protocol change: the
+screens read the account's fills (D-133) beside its resting orders. Decided (2026-11-26,
+[D-208](adr/D-208-orders-show-their-fills-market-orders-are-ioc-within-a-slippage-bound.md)):
+an order's original size is its remaining size plus the sum of its fills.
+
+- [x] Fill progress: each open order shows filled of original, a progress bar and its status
+      ("open" or "partially filled"); "Cancel rest" once part filled; sizes are lower bounds
+      ("≥") when the account's 1,000 fills held may not reach the order's first.
+- [x] Fills per order: time, price, size, the fee in the asset received, maker or taker.
+- [x] Market orders: an IOC at the best opposite price moved by a slippage bound (1% by
+      default, 0.01% to 50%), with the worst price and the most it can cost shown.
+- [x] Sizing: 25, 50, 75 and 100% of the available balance, in whole lots.
+- [x] Order history: closed orders from this browser's receipts (filled, partly filled then
+      cancelled, cancelled, IOC rest cancelled) and from the fills held ("closed").
+- [x] The end-to-end suite: a maker rests 3 lots, a taker market-buys 2; progress, the fill
+      and its fee, history, and "Cancel rest".
+
+Done when: a partial fill is visible end to end, in the screens and the end-to-end suite.
+
+Done (2026-11-26): `web/app/lib/orders.ts` and its tests; `my-orders` and `order-form`
+rewritten for W3; `trade.spec.ts` extended. See [verification](verification.md#partial-fills-w3).
+
+---
+
+## W4 — Wallet connection (planned)
+
+Traders connect an existing wallet instead of a key made in the browser. Ethereum and Solana
+first (decided 2026-11-26). Planned; its decisions come first.
+
+### W4.1 Decisions
+
+- [ ] How a wallet's key signs Sagittarius transactions: the chain's own signature scheme
+      (D-12, D-137) against Ethereum's secp256k1 and Solana's Ed25519, and whether accounts
+      bind to external addresses.
+- [ ] Assets: whether trading uses assets bridged from those chains, and how deposits and
+      withdrawals are proven.
+- [ ] Wallet libraries and their supply-chain review.
+
+---
+
+## T1 — Public testnet (backlog)
+
+In the backlog since 2026-11-26: hosting is decided after the cloud services are compared.
 
 Sagittarius on real machines across regions, open to visitors through the web app. It touches
 no protocol code, so it runs beside M8, and it gives M8's light client a real network.
@@ -1488,7 +1540,7 @@ Each item needs its own decision and verification evidence before work starts.
 
 | Epic | Depends on | Note |
 | --- | --- | --- |
-| Perpetual markets | M5 | Margin, funding, liquidation, oracle. |
+| Leverage and perpetual markets | M5, W4 | Margin, funding, liquidation, oracle. Decided after W4 (2026-11-26). |
 | Aggregate or threshold signatures | M4 | New proof tag (D-25); QC size and verification cost. |
 | Separate data availability (DAG or digests) | M4 | New protocol version (D-18). |
 | Staking, slashing, token economics | M6 | Out of MVP scope (architecture). Required case from the verification review (2026-11-10): evidence that one validator signed two conflicting votes or proposals in one slot keeps both signed statements, verifies both signatures against that epoch's set, refuses identical statements and different slots, and is persisted before it is acted on. |

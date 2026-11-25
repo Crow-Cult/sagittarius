@@ -38,19 +38,34 @@ export async function newFundedAccount(page: Page): Promise<string> {
   return account
 }
 
-export interface Order {
-  readonly side: "buy" | "sell"
-  readonly price: string
-  readonly size: string
-  readonly tif?: "gtc" | "ioc" | "post-only"
-}
+export type Order =
+  | {
+      readonly side: "buy" | "sell"
+      readonly price: string
+      readonly size: string
+      readonly tif?: "gtc" | "ioc" | "post-only"
+    }
+  | {
+      /** W3: immediate or cancel at the best price within the bound. */
+      readonly market: true
+      readonly side: "buy" | "sell"
+      readonly size: string
+      readonly slippage?: string
+    }
 
 /** Fill in the order form on a market page and send it. */
 export async function place(page: Page, order: Order): Promise<void> {
   const label = order.side === "buy" ? "Buy BTC" : "Sell BTC"
   await page.getByRole("group", { name: "Side" }).getByRole("button", { name: label }).click()
-  await page.getByLabel("Time in force").selectOption(order.tif ?? "gtc")
-  await page.getByLabel("Price (USDC)").fill(order.price)
+  const type = page.getByRole("group", { name: "Order type" })
+  if ("market" in order) {
+    await type.getByRole("button", { name: "Market" }).click()
+    if (order.slippage !== undefined) await page.getByLabel("Slippage bound (%)").fill(order.slippage)
+  } else {
+    await type.getByRole("button", { name: "Limit" }).click()
+    await page.getByLabel("Time in force").selectOption(order.tif ?? "gtc")
+    await page.getByLabel("Price (USDC)").fill(order.price)
+  }
   await page.getByLabel("Size (BTC)").fill(order.size)
   await page.locator("form button[type=submit]").click()
 }
