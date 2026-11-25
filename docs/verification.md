@@ -1038,6 +1038,29 @@ when an epoch begins. The swap test cannot force the joiner's followed range to 
 the boundary's certificate forms; the devnet's light-client check meets that race in about 2
 runs of 5.
 
+### Light client (E8.5)
+
+| Requirement | Evidence |
+| --- | --- |
+| The light client's encodings, hashes and signatures are the node's | `web/sdk/test/vectors.test.ts`, "the light client's encodings (M8, E8.5)": every ZIP-215 verdict of the crypto vectors (D-137); the version 0 state certificate verified, and refused with a changed signature or short of a quorum; version 2's boundary certificate and epoch 0's link taken by `LightClient.acceptLink`; version 3's exchange genesis parsed, its tree statements and certificate verified, and commitment 2 refused under a version 2 context; every commitment 2 vector (keys, paths, leaves, roots, the deep prefix, proofs of each kind and of absence, invalid proofs refused, decode bounds, the statement and its signature). |
+| The genesis set, from the chain context (D-198) | `web/app/lib/chain-route.test.ts`: `/api/chain` serves the genesis configuration's bytes beside the chain ID they hash to; the light client opens from them, and refuses them under another chain ID. |
+| Links followed across set changes, forgeries refused, the cache resumed (D-198) | `web/sdk/test/light.test.ts`, on a chain built in the test with its own keys and two set changes: followed a page at a time; a link below quorum, signed by the next set, carrying a set it does not name, at another boundary or off a boundary, under commitment 2, naming another epoch, carrying an ID that is not its key's, with a signer beyond the set, or out of order refused; a node whose links end before its epoch refused; the cache resumes from the newest epoch, and one that is not this chain's or does not decode is ignored. |
+| Proof answers verified, lies refused (D-197, D-205) | The same file: an account's nonce and balances and an order, present and absent, verified; a value shown higher or lower, a changed element, a hidden balance, a balance left out, another key, another root, a certificate over another root, a flipped sibling, a superseded set's certificate, a commitment 1 certificate, an epoch not synced, and an order shown changed or hidden all refused. |
+| On real nodes, across a change of membership | `scripts/devnet.py --protocol-version 3 --light-client` (CI's devnet job): on all five nodes, from the genesis file alone, the client follows the link into epoch 1 with its changed set and verifies the client's proven nonce (40) and its 40 resting orders by ID; a changed nonce is refused. This check found D-206's two node defects. |
+
+Mutants, 24 in the SDK, each caught but one: a link under any commitment, at any height,
+naming any next set, out of order; the chain ID unchecked; a cache not checked against
+genesis; a node's short links accepted; a superseded set's certificate, another root or any
+commitment accepted for an answer; an entry's key or shown element unchecked; the nonce, the
+balance count or a balance shown unchecked; an order shown or another order accepted; no
+quorum; signatures unchecked; a certificate's epoch unchecked; a validator ID not its key's;
+an element off the proof's path; a small-order key accepted. Five survived the first run
+(a link's commitment, an answer's commitment, the certificate's epoch, the ID, the signer
+beyond the set), and the tests above now cover them. The signer beyond the set still
+survives: the encoding carries one signature per signer bit, so such a certificate is
+already refused as more signatures than signers in the set; the check is kept as defense in
+depth.
+
 ## Simulator contract
 
 ```text

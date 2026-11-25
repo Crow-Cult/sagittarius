@@ -9,6 +9,31 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
 import {
+  COMMITMENT_LTHASH,
+  COMMITMENT_TREE,
+  CertificateError,
+  LightClient,
+  ProofError,
+  type Verdict,
+  balanceKey,
+  decodeExact,
+  decodeStateProof,
+  elementKey,
+  nonceKey,
+  orderKey,
+  parseGenesis,
+  readStateCertificate,
+  setHash,
+  stateStatement,
+  treeLeaf,
+  treePath,
+  treeRoot,
+  validatorSet,
+  verdictOf,
+  verifyCertificate,
+  verifyStatement,
+  verifyStateProof,
+  writeStateCertificate,
   type Action,
   type ActionResult,
   type OrderId,
@@ -54,11 +79,21 @@ function load(path: string): Map<string, string> {
 const V0 = load("crates/testkit/tests/vectors/v0.txt")
 const V2 = load("crates/testkit/tests/vectors/v2.txt")
 const OB = load("crates/orderbook/tests/vectors/orderbook.txt")
+const V3 = load("crates/testkit/tests/vectors/v3.txt")
+const CV2 = load("crates/orderbook/tests/vectors/commitment_v2.txt")
+const ZIP = load("crates/crypto/tests/vectors/zip215.txt")
 
-const covered = { v0: new Set<string>(), v2: new Set<string>(), ob: new Set<string>() }
+const covered = {
+  v0: new Set<string>(),
+  v2: new Set<string>(),
+  ob: new Set<string>(),
+  v3: new Set<string>(),
+  cv2: new Set<string>(),
+  zip: new Set<string>(),
+}
 
 function vector(file: keyof typeof covered, name: string): string {
-  const table = { v0: V0, v2: V2, ob: OB }[file]
+  const table = { v0: V0, v2: V2, ob: OB, v3: V3, cv2: CV2, zip: ZIP }[file]
   const hex = table.get(name)
   if (hex === undefined) throw new Error(`no vector ${name} in ${file}`)
   covered[file].add(name)
@@ -321,6 +356,212 @@ describe("one encoding per value", () => {
   })
 })
 
+describe("the light client's encodings (M8, E8.5)", () => {
+  test("ZIP-215: the SDK's verdict on every case is the node's (D-137)", () => {
+    let n = 0
+    while (ZIP.has(`zip215_${String(n).padStart(2, "0")}_key`)) {
+      const at = `zip215_${String(n).padStart(2, "0")}`
+      const message = digest("transaction-signature", fromHex(vector("zip", `${at}_statement`)))
+      const verdict = verdictOf(
+        fromHex(vector("zip", `${at}_key`)),
+        message,
+        fromHex(vector("zip", `${at}_signature`))
+      )
+      expect({ at, verdict }).toEqual({ at, verdict: Number(BigInt(`0x${vector("zip", `${at}_verdict`)}`)) as Verdict })
+      n++
+    }
+    expect(n).toBeGreaterThan(60)
+  })
+
+  test("version 0: a state statement and a certificate of the genesis set", () => {
+    const genesis = parseGenesis(fromHex(vector("v0", "genesis_config")))
+    const set = validatorSet(0n, genesis.validators)
+    const cert = decodeExact(fromHex(vector("v0", "state_certificate")), (r) =>
+      readStateCertificate(r, undefined)
+    )
+    same("v0", "state_certificate", encode((w) => writeStateCertificate(w, cert)))
+    const claim = verifyCertificate(genesis.context, set, cert)
+    same("v0", "state_statement", stateStatement(genesis.context, 0n, claim))
+    same("v0", "state_digest", digest("state-signature", stateStatement(genesis.context, 0n, claim)))
+    // One changed signature byte, or a quorum short, is refused.
+    const signatures = cert.signatures.map((s) => s.slice())
+    const first = signatures[0] as Uint8Array
+    first[0] = (first[0] as number) ^ 1
+    expect(() => verifyCertificate(genesis.context, set, { ...cert, signatures })).toThrow(CertificateError)
+    expect(() =>
+      verifyCertificate(genesis.context, set, { ...cert, signers: 1n, signatures: cert.signatures.slice(0, 1) })
+    ).toThrow(/needed/)
+  })
+
+  test("version 2: the boundary certificate and the link it makes prove epoch 1's set", async () => {
+    const config = fromHex(vector("v2", "genesis_config"))
+    const genesis = parseGenesis(config)
+    same("v2", "chain_id", genesis.context.chainId)
+    expect(genesis.epochLength).toBe(1000n)
+    const set = validatorSet(0n, genesis.validators)
+    for (const height of [990n, 1000n] as const) {
+      const claim = {
+        height,
+        blockId: fromHex(vector("v2", "block1_id")),
+        commitment: COMMITMENT_LTHASH,
+        stateRoot: new Uint8Array(32).fill(0x33),
+        nextSetHash: height === 1000n ? setHash(1n, genesis.validators) : undefined,
+      }
+      same("v2", `state_statement_${height}`, stateStatement(genesis.context, 0n, claim))
+    }
+    const cert = decodeExact(fromHex(vector("v2", "boundary_certificate_1000")), (r) =>
+      readStateCertificate(r, 1000n)
+    )
+    same("v2", "boundary_certificate_1000", encode((w) => writeStateCertificate(w, cert)))
+    verifyCertificate(genesis.context, set, cert)
+    const client = await LightClient.open(config, { chainId: toHex(genesis.context.chainId) })
+    const next = client.acceptLink(0n, fromHex(vector("v2", "epoch_link_0")))
+    expect(next.epoch).toBe(1n)
+    expect(client.epoch).toBe(1n)
+    expect(next.entries.map((e) => toHex(e.id))).toEqual(genesis.validators.map((e) => toHex(e.id)))
+  })
+
+  test("version 3: the genesis, commitment 2 statements and certificate (D-203)", () => {
+    const genesis = parseGenesis(fromHex(vector("v3", "genesis_config")))
+    same("v3", "chain_id", genesis.context.chainId)
+    same("v3", "context", encode((w) => w.raw(genesis.context.chainId).u16(genesis.context.version)))
+    expect(genesis.exchange?.assets.map((a) => a.symbol)).toEqual(["BTC", "USDC"])
+    for (const height of [990n, 1000n] as const) {
+      same(
+        "v3",
+        `tree_statement_${height}`,
+        stateStatement(genesis.context, 0n, {
+          height,
+          blockId: new Uint8Array(32).fill(0x44),
+          commitment: COMMITMENT_TREE,
+          stateRoot: new Uint8Array(32).fill(0x55),
+          nextSetHash: height === 1000n ? setHash(1n, genesis.validators) : undefined,
+        })
+      )
+    }
+    const cert = decodeExact(fromHex(vector("v3", "tree_certificate_1000")), (r) =>
+      readStateCertificate(r, genesis.epochLength)
+    )
+    same("v3", "tree_certificate_1000", encode((w) => writeStateCertificate(w, cert)))
+    const claim = verifyCertificate(genesis.context, validatorSet(0n, genesis.validators), cert)
+    expect(claim.commitment).toBe(COMMITMENT_TREE)
+    // Version 2 does not certify commitment 2.
+    expect(() =>
+      verifyCertificate({ ...genesis.context, version: 2 }, validatorSet(0n, genesis.validators), cert)
+    ).toThrow(/commitment 2/)
+  })
+
+  test("commitment version 2: keys, paths, leaves and roots (D-202)", () => {
+    const a = new Uint8Array(32).fill(0x0a)
+    const b = new Uint8Array(32).fill(0x0b)
+    const nonce = (who: Uint8Array, n: bigint) => encode((w) => w.u8(1).raw(who).u64(n))
+    const balance = (who: Uint8Array, asset: number, available: bigint, locked: bigint) =>
+      encode((w) => w.u8(2).raw(who).u32(asset).u64(available).u64(locked))
+    const supply = (asset: number, amount: bigint) => encode((w) => w.u8(3).u32(asset).u64(amount))
+    const order = (
+      market: number,
+      id: OrderId,
+      owner: Uint8Array,
+      side: number,
+      price: bigint,
+      remaining: bigint
+    ) =>
+      encode((w) => {
+        w.u8(4).u32(market).u64(id.height).u32(id.txIndex).u16(id.actionIndex)
+        w.raw(owner).u8(side).u64(price).u64(remaining)
+      })
+    const id = (height: bigint, txIndex: number, actionIndex: number): OrderId => ({
+      height,
+      txIndex,
+      actionIndex,
+    })
+    const examples: Record<string, Uint8Array> = {
+      nonce: nonce(a, 1n),
+      balance: balance(a, 0, 970_000n, 0n),
+      supply: supply(0, 1_000_000n),
+      order: order(0, id(1n, 2, 0), b, 0, 6_520_000n, 1n),
+    }
+    same("cv2", "cv2_empty_root", treeRoot([]))
+    for (const [kind, element] of Object.entries(examples)) {
+      const key = elementKey(element) as Uint8Array
+      same("cv2", `cv2_key_${kind}`, key)
+      same("cv2", `cv2_path_${kind}`, treePath(key))
+      same("cv2", `cv2_leaf_${kind}`, treeLeaf(treePath(key), element))
+    }
+    expect(toHex(nonceKey(a))).toBe(vector("cv2", "cv2_key_nonce"))
+    expect(toHex(balanceKey(a, 0))).toBe(vector("cv2", "cv2_key_balance"))
+    expect(toHex(orderKey(0, id(1n, 2, 0)))).toBe(vector("cv2", "cv2_key_order"))
+    same("cv2", "cv2_root_single", treeRoot([examples.nonce as Uint8Array]))
+
+    // The 13-bit shared prefix: the first pair of the first 300 accounts.
+    const numbered = (i: number) => encode((w) => w.raw(new Uint8Array(28)).u32(i))
+    const paths = Array.from({ length: 300 }, (_, i) => treePath(balanceKey(numbered(i), 1)))
+    const shared = (x: Uint8Array, y: Uint8Array) => {
+      let n = 0
+      while (n < 256 && ((x[n >> 3] as number) >> (7 - (n & 7))) % 2 === ((y[n >> 3] as number) >> (7 - (n & 7))) % 2) n++
+      return n
+    }
+    let best = [0, 0, 0]
+    for (let i = 0; i < 300; i++)
+      for (let j = i + 1; j < 300; j++) {
+        const n = shared(paths[i] as Uint8Array, paths[j] as Uint8Array)
+        if (n > (best[0] as number)) best = [n, i, j]
+      }
+    same("cv2", "cv2_deep_prefix", encode((w) => w.u16(best[0] as number)))
+    const deepA = balance(numbered(best[1] as number), 1, 250_000_000n, 0n)
+
+    const state = decodeExact(fromHex(vector("cv2", "cv2_state")), (r) => r.seq(64, (e) => e.bytesField(128)))
+    expect(state.length).toBe(11)
+    const root = treeRoot(state)
+    same("cv2", "cv2_root", root)
+    same("cv2", "cv2_state", encode((w) => w.seq(state, (x, e) => x.bytes(e))))
+
+    // Proofs: presence, absence, and three that must fail.
+    const check = (name: string) => {
+      const key = fromHex(vector("cv2", `cv2_${name}_key`))
+      const proof = decodeStateProof(fromHex(vector("cv2", `cv2_${name}_proof`)))
+      return () => verifyStateProof(root, key, proof)
+    }
+    expect(toHex(check("member_order")() as Uint8Array)).toBe(toHex(examples.order as Uint8Array))
+    expect(toHex(check("member_deep")() as Uint8Array)).toBe(toHex(deepA))
+    expect(check("absent_empty")()).toBeUndefined()
+    expect(check("absent_leaf")()).toBeUndefined()
+    expect(check("invalid_sibling")).toThrow(/root/)
+    expect(check("invalid_value")).toThrow(/root/)
+    expect(check("invalid_off_path")).toThrow(/path/)
+    // A proof against another root fails, and decoding bounds hold.
+    expect(() =>
+      verifyStateProof(new Uint8Array(32), fromHex(vector("cv2", "cv2_member_order_key")), decodeStateProof(fromHex(vector("cv2", "cv2_member_order_proof"))))
+    ).toThrow(ProofError)
+    expect(() => decodeStateProof(encode((w) => w.seq(Array(257).fill(new Uint8Array(32)), (x, s) => x.raw(s)).u8(0)))).toThrow(/257/)
+    expect(() => decodeStateProof(encode((w) => w.u32(0).u8(1).bytes(new Uint8Array(129))))).toThrow(/129/)
+
+    const after = state.filter(
+      (e) => toHex(e) !== toHex(balance(a, 0, 970_000n, 0n)) && toHex(e) !== toHex(examples.order as Uint8Array)
+    )
+    after.push(balance(a, 0, 960_000n, 10_000n), order(0, id(2n, 0, 0), a, 1, 6_530_000n, 1n))
+    same("cv2", "cv2_root_after", treeRoot(after))
+
+    // The version 2 statement a validator signs on protocol version 3.
+    const statement = stateStatement(
+      { chainId: new Uint8Array(32).fill(0x33), version: 3 },
+      0n,
+      {
+        height: 10n,
+        blockId: new Uint8Array(32).fill(0x44),
+        commitment: COMMITMENT_TREE,
+        stateRoot: root,
+        nextSetHash: undefined,
+      }
+    )
+    same("cv2", "cv2_statement", statement)
+    same("cv2", "cv2_statement_digest", digest("state-signature", statement))
+    const signed = fromHex(vector("cv2", "cv2_statement_signature"))
+    expect(toHex(signed.slice(0, 32))).toBe(toHex(publicKeyOf(seed(1))))
+    expect(verifyStatement(signed.slice(0, 32), "state-signature", statement, signed.slice(32))).toBe(true)
+  })
+})
+
 // Entries a client does not build or read, and why. Listed by name, so a new
 // vector is a decision: cover it above, or say here why not.
 const NOT_FOR_CLIENTS: Record<keyof typeof covered, Record<string, string>> = {
@@ -338,13 +579,12 @@ const NOT_FOR_CLIENTS: Record<keyof typeof covered, Record<string, string>> = {
       ...["exec_state_root_preimage", "exec_state_root", "exec_state_snapshot", "exec_snapshot"],
       ...["net_prologue", "net_identity_statement", "net_identity"],
       ...["store_manifest", "store_journal_frame"],
-      ...["state_statement", "state_digest", "state_vote", "state_certificate"],
-      ...["msg_state_vote", "msg_snapshot_request", "msg_snapshot_response_none"],
-    ].map((n) => [n, "consensus, networking, storage or state certification: validators only"])
+      ...["state_vote", "msg_state_vote", "msg_snapshot_request", "msg_snapshot_response_none"],
+    ].map((n) => [n, "consensus, networking, storage or state votes: validators only"])
   ),
   v2: Object.fromEntries(
     [
-      ...["genesis_config", "genesis_header", "genesis_id", "payload", "payload_hash"],
+      ...["genesis_header", "genesis_id", "payload", "payload_hash"],
       ...["block1_header", "block1_id", "block1", "msg_proposal"],
       ...[
         "set_change_statement",
@@ -360,13 +600,7 @@ const NOT_FOR_CLIENTS: Record<keyof typeof covered, Record<string, string>> = {
         "epoch1_first_header",
         "epoch1_first_id",
       ],
-      ...["msg_new_view_epoch_start", "state_statement_990", "msg_state_vote_990"],
-      ...[
-        "state_statement_1000",
-        "msg_state_vote_1000",
-        "boundary_certificate_1000",
-        "epoch_link_0",
-      ],
+      ...["msg_new_view_epoch_start", "msg_state_vote_990", "msg_state_vote_1000"],
       ...["msg_snapshot_request_v2", "msg_sync_response_certified"],
       ...[
         "system_current_element",
@@ -387,6 +621,14 @@ const NOT_FOR_CLIENTS: Record<keyof typeof covered, Record<string, string>> = {
       ],
     ].map((n) => [n, "state elements, snapshots and genesis: the node's, read through its API"])
   ),
+  v3: Object.fromEntries(
+    ["msg_tree_vote_990", "msg_tree_vote_1000", "msg_snapshot_response_v3"].map((n) => [
+      n,
+      "state votes and checkpoint sync: validators only",
+    ])
+  ),
+  cv2: {},
+  zip: {},
 }
 // The toy key-value application's body and applied receipt, and its signed
 // transaction: the web app is for the exchange.
@@ -399,6 +641,9 @@ test("every vector is covered or listed with a reason", () => {
     ["v0", V0],
     ["v2", V2],
     ["ob", OB],
+    ["v3", V3],
+    ["cv2", CV2],
+    ["zip", ZIP],
   ] as const) {
     const unaccounted = [...table.keys()].filter(
       (n) => !covered[file].has(n) && NOT_FOR_CLIENTS[file][n] === undefined

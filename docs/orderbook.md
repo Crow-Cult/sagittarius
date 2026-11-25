@@ -286,6 +286,11 @@ certified height by keeping a clone (E8.4).
   nonce and balances and an order by ID from it (D-205): `/proof/account/{id}`,
   `/proof/order/{market}/{h.t.a}`. The element keys are `element::nonce_key`,
   `balance_key` and `order_key`.
+- **Verified in the browser.** The SDK's `LightClient` (E8.5, D-198) starts from the
+  genesis configuration that `/api/chain` serves, follows the epoch links to the current
+  set, and checks each proof answer: the commitment 2 certificate under the set of the
+  epoch its height falls in, every proof against its root, and every value shown against
+  the element proven. `verifyAccount` and `verifyOrder` return only values that held.
 - **Reported, and signed on version 3.** The node's `/status` reports `tree_root`, the
   root at the applied height, on the exchange, and `tree_certified`, the highest height
   with a commitment 2 certificate; `/certificate/{height}?commitment=2` serves it. Elements change only through transactions, so nodes

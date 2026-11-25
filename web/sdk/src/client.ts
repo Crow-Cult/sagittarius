@@ -137,6 +137,52 @@ export interface Submitted {
   readonly status: "admitted" | "known"
 }
 
+/** D-205: one entry of a proof answer, in canonical hex, as the node sent it. */
+export interface ProvenEntry {
+  readonly key: string
+  readonly element: string | null
+  readonly proof: string
+}
+
+/** What every proof answer is certified by (D-205). */
+export interface CertifiedAnswer {
+  readonly height: bigint
+  readonly blockId: string
+  readonly epoch: bigint
+  readonly root: string
+  readonly certificate: string
+}
+
+export interface AccountProof extends CertifiedAnswer {
+  readonly account: string
+  readonly nonce: ProvenEntry & { readonly value: bigint }
+  readonly balances: readonly (ProvenEntry & {
+    readonly asset: number
+    readonly available: bigint
+    readonly locked: bigint
+  })[]
+}
+
+export interface OrderProof extends CertifiedAnswer, ProvenEntry {
+  readonly market: number
+  readonly order: OrderId
+  readonly resting: {
+    readonly owner: string
+    readonly side: Side
+    readonly price: bigint
+    readonly remaining: bigint
+  } | null
+}
+
+/** D-205: a page of D-171's epoch links, from `from`. */
+export interface EpochsPage {
+  readonly from: bigint
+  /** The node's epoch. */
+  readonly epoch: bigint
+  readonly links: readonly { readonly epoch: bigint; readonly link: string }[]
+  readonly next: bigint | null
+}
+
 // ----- field readers ---------------------------------------------------------
 
 type Obj = { readonly [key: string]: Json }
@@ -233,6 +279,20 @@ function trade(v: Json): Trade {
     takerFee: int(o, "taker_fee"),
     makerFee: int(o, "maker_fee"),
     time: intOrNull(o, "time"),
+  }
+}
+
+function entry(o: Obj): ProvenEntry {
+  return { key: str(o, "key"), element: strOrNull(o, "element"), proof: str(o, "proof") }
+}
+
+function certified(o: Obj): CertifiedAnswer {
+  return {
+    height: int(o, "height"),
+    blockId: str(o, "block_id"),
+    epoch: int(o, "epoch"),
+    root: str(o, "root"),
+    certificate: str(o, "certificate"),
   }
 }
 
@@ -406,6 +466,61 @@ export class NodeClient {
   async order(id: OrderId): Promise<RestingOrder | undefined> {
     const o = await this.call(`/order/${id.height}/${id.txIndex}/${id.actionIndex}`, undefined, 404)
     return o === undefined ? undefined : restingOrder(o)
+  }
+
+  /** D-205: an account's nonce and balances, proven at a certified height. */
+  async accountProof(account: Uint8Array | string): Promise<AccountProof> {
+    const o = await this.get(`/proof/account/${hexOf(account)}`)
+    const nonce = obj(o.nonce ?? null, "nonce")
+    return {
+      ...certified(o),
+      account: str(o, "account"),
+      nonce: { ...entry(nonce), value: int(nonce, "value") },
+      balances: arr(o.balances, "balances").map((v) => {
+        const b = obj(v, "balance")
+        return {
+          ...entry(b),
+          asset: small(b, "asset"),
+          available: int(b, "available"),
+          locked: int(b, "locked"),
+        }
+      }),
+    }
+  }
+
+  /** D-205: an order by its market and ID, proven present or absent. */
+  async orderProof(market: number, id: OrderId): Promise<OrderProof> {
+    const o = await this.get(`/proof/order/${market}/${orderIdText(id)}`)
+    const resting = o.resting === null ? null : obj(o.resting ?? null, "resting")
+    return {
+      ...certified(o),
+      ...entry(o),
+      market: small(o, "market"),
+      order: parseOrderIdText(str(o, "order")),
+      resting:
+        resting === null
+          ? null
+          : {
+              owner: str(resting, "owner"),
+              side: side(resting, "side"),
+              price: int(resting, "price"),
+              remaining: int(resting, "remaining"),
+            },
+    }
+  }
+
+  /** D-205: epoch links from epoch `from`, a page at a time. */
+  async epochs(from: bigint): Promise<EpochsPage> {
+    const o = await this.get(`/epochs${query({ from: from.toString() })}`)
+    return {
+      from: int(o, "from"),
+      epoch: int(o, "epoch"),
+      links: arr(o.links, "links").map((v) => {
+        const l = obj(v, "link")
+        return { epoch: int(l, "epoch"), link: str(l, "link") }
+      }),
+      next: intOrNull(o, "next"),
+    }
   }
 
   async transaction(id: Uint8Array | string): Promise<TxStatus> {

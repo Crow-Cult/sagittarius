@@ -45,10 +45,17 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+      # D-198: the light client checks the version 3 devnet with the SDK.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+        working-directory: web
       - run: python3 scripts/devnet.py
       # D-203: the same scenario on protocol version 3, both commitments
-      # certified, until new chains default to it (E8.7).
-      - run: python3 scripts/devnet.py --protocol-version 3
+      # certified, until new chains default to it (E8.7); D-198: the SDK's
+      # light client then checks every node from genesis.
+      - run: python3 scripts/devnet.py --protocol-version 3 --light-client
       # D-97: the baseline harness keeps working (no targets judged in CI).
       - run: python3 scripts/bench.py --smoke
 

@@ -30,7 +30,7 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - name: SDK against the golden vectors
+      - name: SDK against the golden vectors, and its light client (D-198)
         run: bun run --cwd sdk test
       - run: bun run --cwd sdk typecheck
       - name: The app's proxy, faucet, screens and components (D-180, D-181, D-194, D-196)

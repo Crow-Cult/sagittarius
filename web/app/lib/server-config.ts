@@ -7,7 +7,8 @@
  *   node's key files); without it the faucet is off.
  *
  * Read on the server only; nothing here reaches the browser except the chain
- * context.
+ * context and the genesis configuration's bytes (public: the light client
+ * starts from them, E8.5).
  */
 import { readFileSync } from "node:fs"
 
@@ -24,13 +25,23 @@ function hexFile(path: string): Uint8Array {
   return fromHex(readFileSync(path, "utf8").trim())
 }
 
+let genesis: Uint8Array | null | undefined
 let context: ProtocolContext | null | undefined
+
+/** The genesis configuration's bytes, or `null` when not configured. */
+export function genesisConfig(): Uint8Array | null {
+  if (genesis === undefined) {
+    const path = process.env.SAGITTARIUS_GENESIS
+    genesis = path ? hexFile(path) : null
+  }
+  return genesis
+}
 
 /** The chain's context from its genesis file, or `null` when not configured. */
 export function chainContext(): ProtocolContext | null {
   if (context === undefined) {
-    const path = process.env.SAGITTARIUS_GENESIS
-    context = path ? contextOfGenesis(hexFile(path)) : null
+    const config = genesisConfig()
+    context = config ? contextOfGenesis(config) : null
   }
   return context
 }

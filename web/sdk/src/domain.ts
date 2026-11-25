@@ -10,6 +10,14 @@ export const DOMAINS = {
   transaction: "sagittarius 2026-10-30 v0 transaction",
   "account-id": "sagittarius 2026-10-31 v0 account-id",
   "transaction-signature": "sagittarius 2026-10-31 v0 transaction-signature",
+  // A light client's (M8, E8.5): validator IDs and sets, state statements,
+  // and the commitment version 2 tree (D-202).
+  "validator-id": "sagittarius 2026-10-30 v0 validator-id",
+  "validator-set": "sagittarius 2026-10-30 v0 validator-set",
+  "state-signature": "sagittarius 2026-11-07 v0 state-signature",
+  "state-key": "sagittarius 2026-11-24 v0 state-key",
+  "state-leaf": "sagittarius 2026-11-24 v0 state-leaf",
+  "state-node": "sagittarius 2026-11-24 v0 state-node",
 } as const
 
 export type Domain = keyof typeof DOMAINS

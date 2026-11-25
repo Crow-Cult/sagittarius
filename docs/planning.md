@@ -36,7 +36,7 @@ decisions log.
 | W1 | Trading web app, frontend track (parallel to M6) | Done (2026-11-24): W1.1 to W1.6; the end-to-end suite is a required check | A browser user trades on the devnet with keys that never leave the browser; the TypeScript SDK matches every golden vector it covers |
 | M7 | Architecture decision records and team workflow (after M6) | In progress: E7.1 to E7.3 done; E7.4 waits for calibration; E7.5 built, waits for the rulesets to be applied; exit gate dry run done | Every decision a checked ADR; CI enforces ADR integrity and references; code-visible decisions enforced automatically; advisory AI review calibrated; a new contributor completes the workflow from the docs alone |
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
-| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 to E8.4 done (2026-11-25); next E8.5, the light client in the SDK | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
+| M8 | Verified state in the browser (D-136, D-197 to D-199) | In progress: E8.1 to E8.5 done (2026-11-25); next E8.6, the screens | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | T1 | Public testnet on real hosts (parallel to M8) | Planned (2026-11-24) | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | Later | Perpetuals, aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
 
@@ -150,8 +150,8 @@ In order, the work that unblocks the most:
 36. M8, verified state in the browser, and T1, the public testnet, in parallel: planned
     (2026-11-24), D-197 to D-199 `proposed`. E8.1 done (2026-11-24, D-202, D-203); E8.2
     done (2026-11-24, D-204); E8.3 done (2026-11-25, D-203 accepted); E8.4 done (2026-11-25,
-    D-205), with two node fixes its light client found (D-206); next E8.5, the light client
-    in the SDK.
+    D-205), with two node fixes its light client found (D-206); E8.5 done (2026-11-25, D-198
+    accepted); next E8.6, the screens.
 
 ---
 
@@ -1390,10 +1390,20 @@ the newly certified one is held, instead of 503. See
 
 ### E8.5 Light client in the SDK
 
-- [ ] Proof and certificate verification in `web/sdk` against the golden vectors: BLAKE3 tree
+- [x] Proof and certificate verification in `web/sdk` against the golden vectors: BLAKE3 tree
       hashing, Ed25519 signatures and stake quorums of the epoch's set.
-- [ ] The validator set from genesis by epoch links (D-198), served with the chain context
+- [x] The validator set from genesis by epoch links (D-198), served with the chain context
       and cached in IndexedDB; a forged link or a superseded set refused.
+
+Done (2026-11-25): [D-198](adr/D-198-the-light-client-follows-epoch-links-from-genesis.md)
+accepted. `web/sdk` gains ZIP-215 verdicts (`signature.ts`), validator sets, state claims,
+certificates and links (`certificate.ts`), the commitment 2 tree's keys and proofs
+(`tree.ts`), the genesis configuration parsed whole (`genesis.ts`), the proof routes in
+`NodeClient`, and `LightClient` (`light.ts`): opened from the genesis bytes `/api/chain`
+now serves, synced by `/epochs` pages, cached through `SetCache` (IndexedDB in the
+browser), and `verifyAccount` / `verifyOrder`. `scripts/devnet.py --light-client` runs it on
+every node of the version 3 devnet in CI; it found the two node defects D-206 fixed. See
+[verification](verification.md#light-client-e85).
 
 ### E8.6 Screens
 

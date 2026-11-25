@@ -17,6 +17,12 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
 - on version 3, every node also holds the same commitment 2 certificate at a
   common height, for the same block as commitment 1's, and at the epoch
   boundary both name the same next set (D-203);
+- with `--light-client` (version 3, D-198), the SDK's light client checks
+  every node as the browser would: from the genesis file alone it follows
+  the epoch links across the change of membership, then verifies the
+  client's proven nonce and each of its resting orders against a commitment
+  2 certificate (`web/sdk/scripts/light-check.ts`, needs `bun` and
+  `web/node_modules`);
 - the survivors stop cleanly on SIGTERM.
 
 On version 2 (the default, D-174) the chain has 1,000 blocks per epoch, and a
@@ -42,6 +48,9 @@ committing on all five.
     scripts/devnet.py --protocol-version 2
                                       a version 2 chain (D-154): every committed
                                       transaction also reports its block time
+    scripts/devnet.py --protocol-version 3 --light-client
+                                      also check every node with the SDK's
+                                      light client (E8.5, D-198)
 
 Standard library only.
 """
@@ -412,7 +421,31 @@ def check_membership(nodes, joiner, leaver, epoch):
     return joiner.status()["proposals_sent"] > 0
 
 
-def scenario(binary, workdir, keep, app, version="2"):
+def light_check(genesis, client_dir, binary, nonce, epoch, nodes):
+    """D-198: the SDK's light client, from the genesis file alone, follows
+    the links to `epoch` or later and verifies the client's account (its
+    nonce proven to be `nonce`) and its resting orders on every node."""
+    account = run(binary, "tx", "--genesis", genesis, "--key",
+                  client_dir / "consensus.key", "--nonce", 0)["account"]
+    bun = shutil.which("bun")
+    if bun is None:
+        raise RuntimeError("--light-client needs bun on PATH")
+    args = [bun, "scripts/light-check.ts", "--genesis", str(genesis), "--account", account,
+            "--nonce", str(nonce), "--min-epoch", str(epoch)]
+    args += [f"http://{node.api}" for node in nodes]
+    names = {f"http://{node.api}": f"v{node.index}" for node in nodes}
+    result = subprocess.run(args, cwd=ROOT / "web" / "sdk", capture_output=True, text=True,
+                            timeout=TIMEOUT * len(nodes))
+    reports = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    errors = [{**r, "node": names.get(r["api"])} for r in reports if "error" in r]
+    if result.returncode != 0 or errors or len(reports) != len(nodes):
+        raise RuntimeError(f"the light client refused: {errors or result.stdout + result.stderr}")
+    for report in reports:
+        report["api"] = names.get(report["api"], report["api"])
+    return reports
+
+
+def scenario(binary, workdir, keep, app, version="2", light_client=False):
     membership = int(version) >= 2
     nodes, genesis, client = setup(binary, workdir, app=app, version=version,
                                    extra=1 if membership else 0)
@@ -507,6 +540,15 @@ def scenario(binary, workdir, keep, app, version="2"):
                  lambda: committed_everywhere(everyone, later, timed))
             common = same_blocks(everyone)
             log(f"10 more transactions committed; all five agree up to height {common}")
+            if light_client:
+                reports = light_check(genesis, client_dir, binary, 40, epoch, everyone)
+                for r in reports:
+                    log(f"  light client on {r['api']}: epoch {r['epoch']} (set changed: "
+                        f"{r['set_changed']}), nonce {r['nonce']} and {r['orders_proven']} "
+                        f"orders proven at {r['proof_height']} (epoch {r['proof_epoch']}); "
+                        f"{r['unavailable']} answers of 503 first")
+                log(f"the light client followed the links to epoch {epoch} and verified "
+                    f"proofs on all {len(reports)} nodes")
 
         code, metrics = http(victim.api, "GET", "/metrics")
         if code != 200 or "sagittarius_finalized_height" not in metrics:
@@ -604,7 +646,11 @@ def main():
                         help="the application genesis names (D-123)")
     parser.add_argument("--protocol-version", choices=["0", "1", "2", "3"], default="2",
                         help="the genesis protocol version (default: 2, D-174)")
+    parser.add_argument("--light-client", action="store_true",
+                        help="version 3: check every node with the SDK's light client (D-198)")
     args = parser.parse_args()
+    if args.light_client and args.protocol_version != "3":
+        parser.error("--light-client needs --protocol-version 3")
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))
@@ -621,7 +667,7 @@ def main():
         return 0
     try:
         scenario(binary.resolve(), workdir.resolve(), args.keep, args.app,
-                 args.protocol_version)
+                 args.protocol_version, args.light_client)
     except Exception as error:  # noqa: BLE001 - report and fail
         log(f"FAILED: {error}")
         return 1
