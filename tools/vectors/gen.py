@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Golden vectors for Sagittarius protocol versions 0 and 2, the order book and its
-commitment version 2.
+commitment version 2, and (protocol version 4) wallet accounts and agents.
 
 An independent implementation of the encodings in docs/protocol.md and
 docs/orderbook.md, written from the specs rather than from the Rust code. It
 writes crates/testkit/tests/vectors/v0.txt, crates/testkit/tests/vectors/v2.txt,
 crates/orderbook/tests/vectors/orderbook.txt and
-crates/orderbook/tests/vectors/commitment_v2.txt as `name hex` lines; the Rust
+crates/orderbook/tests/vectors/commitment_v2.txt (and the files named below) as
+`name hex` lines; crates/orderbook/tests/vectors/wallets.txt waits for W4's Rust
+and TypeScript checks, and its own checks here (EIP-712's published example, each
+vector's verdict) run every time; the Rust
 tests crates/testkit/tests/vectors.rs and crates/orderbook/tests/vectors.rs
 recompute every entry.
 
@@ -32,6 +35,7 @@ ZIP215_OUTPUT = ROOT / "crates/crypto/tests/vectors/zip215.txt"
 # M8, E8.1 (D-202): read by the Rust tests from E8.2 and the SDK from E8.5.
 COMMITMENT_V2_OUTPUT = ROOT / "crates/orderbook/tests/vectors/commitment_v2.txt"
 V3_OUTPUT = ROOT / "crates/testkit/tests/vectors/v3.txt"
+WALLETS_OUTPUT = ROOT / "crates/orderbook/tests/vectors/wallets.txt"
 
 CONTEXTS = {
     "validator-id": "sagittarius 2026-10-30 v0 validator-id",
@@ -55,6 +59,11 @@ CONTEXTS = {
     "state-key": "sagittarius 2026-11-24 v0 state-key",
     "state-leaf": "sagittarius 2026-11-24 v0 state-leaf",
     "state-node": "sagittarius 2026-11-24 v0 state-node",
+    # Wallet accounts and agents (D-209, D-212).
+    "wallet-account-id": "sagittarius 2026-11-26 v0 wallet-account-id",
+    "wallet-action": "sagittarius 2026-11-26 v0 wallet-action",
+    "agent-transaction": "sagittarius 2026-11-26 v0 agent-transaction",
+    "agent-signature": "sagittarius 2026-11-26 v0 agent-signature",
 }
 
 
@@ -1241,6 +1250,521 @@ def build_commitment_v2():
     return out
 
 
+# --- W4: wallet accounts and agents (D-209, D-212) ---------------------------
+#
+# An independent Keccak-256, secp256k1 (RFC 6979 signing, recovery) and
+# EIP-712 encoder, written from FIPS 202 / SEC 2 / RFC 6979 / EIP-712 and
+# checked against EIP-712's published example before any vector is written.
+
+KECCAK_RC = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+]
+# Rotation offsets r[x][y].
+KECCAK_ROT = [
+    [0, 36, 3, 41, 18],
+    [1, 44, 10, 45, 2],
+    [62, 6, 43, 15, 61],
+    [28, 55, 25, 21, 56],
+    [27, 20, 39, 8, 14],
+]
+MASK64 = (1 << 64) - 1
+
+
+def _rol(v, n):
+    return ((v << n) | (v >> (64 - n))) & MASK64 if n else v
+
+
+def _keccak_f(a):
+    for rc in KECCAK_RC:
+        c = [a[x][0] ^ a[x][1] ^ a[x][2] ^ a[x][3] ^ a[x][4] for x in range(5)]
+        d = [c[(x - 1) % 5] ^ _rol(c[(x + 1) % 5], 1) for x in range(5)]
+        a = [[a[x][y] ^ d[x] for y in range(5)] for x in range(5)]
+        b = [[0] * 5 for _ in range(5)]
+        for x in range(5):
+            for y in range(5):
+                b[y][(2 * x + 3 * y) % 5] = _rol(a[x][y], KECCAK_ROT[x][y])
+        a = [[b[x][y] ^ ((~b[(x + 1) % 5][y]) & b[(x + 2) % 5][y]) for y in range(5)]
+             for x in range(5)]
+        a[0][0] ^= rc
+    return a
+
+
+def keccak256(data):
+    """Keccak-256 as Ethereum uses it: rate 136 bytes, padding 0x01 ... 0x80
+    (not SHA3-256's 0x06)."""
+    rate = 136
+    padded = bytearray(data) + b"\x01"
+    while len(padded) % rate:
+        padded.append(0)
+    padded[-1] |= 0x80
+    a = [[0] * 5 for _ in range(5)]
+    for off in range(0, len(padded), rate):
+        block = padded[off:off + rate]
+        for i in range(rate // 8):
+            x, y = i % 5, i // 5
+            a[x][y] ^= int.from_bytes(block[8 * i:8 * i + 8], "little")
+        a = _keccak_f(a)
+    out = b""
+    for i in range(4):
+        x, y = i % 5, i // 5
+        out += a[x][y].to_bytes(8, "little")
+    return out
+
+
+SECP_P = 2**256 - 2**32 - 977
+SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+
+
+def secp_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % SECP_P == 0:
+        return None
+    if a == b:
+        lam = 3 * a[0] * a[0] * pow(2 * a[1], -1, SECP_P)
+    else:
+        lam = (b[1] - a[1]) * pow(b[0] - a[0], -1, SECP_P)
+    lam %= SECP_P
+    x = (lam * lam - a[0] - b[0]) % SECP_P
+    return (x, (lam * (a[0] - x) - a[1]) % SECP_P)
+
+
+def secp_mul(k, point):
+    out = None
+    while k:
+        if k & 1:
+            out = secp_add(out, point)
+        point = secp_add(point, point)
+        k >>= 1
+    return out
+
+
+def eth_address(point):
+    return keccak256(point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big"))[12:]
+
+
+def _hmac(key, data):
+    import hmac
+
+    return hmac.new(key, data, hashlib.sha256).digest()
+
+
+def rfc6979_k(secret, digest):
+    x = secret.to_bytes(32, "big")
+    h1 = (int.from_bytes(digest, "big") % SECP_N).to_bytes(32, "big")
+    v, k = b"\x01" * 32, b"\x00" * 32
+    k = _hmac(k, v + b"\x00" + x + h1)
+    v = _hmac(k, v)
+    k = _hmac(k, v + b"\x01" + x + h1)
+    v = _hmac(k, v)
+    while True:
+        v = _hmac(k, v)
+        candidate = int.from_bytes(v, "big")
+        if 1 <= candidate < SECP_N:
+            return candidate
+        k = _hmac(k, v + b"\x00")
+        v = _hmac(k, v)
+
+
+def secp_sign(secret, digest):
+    """(r, s, v) with low s and v in {27, 28}."""
+    z = int.from_bytes(digest, "big")
+    k = rfc6979_k(secret, digest)
+    point = secp_mul(k, SECP_G)
+    assert point[0] < SECP_N
+    r = point[0] % SECP_N
+    s = pow(k, -1, SECP_N) * (z + r * secret) % SECP_N
+    recid = point[1] & 1
+    if s > SECP_N // 2:
+        s, recid = SECP_N - s, recid ^ 1
+    return r, s, 27 + recid
+
+
+def secp_recover(digest, r, s, v):
+    """The address D-212's check accepts, or None: r, s in [1, n-1], low s,
+    v in {27, 28}."""
+    if not (1 <= r < SECP_N and 1 <= s < SECP_N) or s > SECP_N // 2 or v not in (27, 28):
+        return None
+    rhs = (pow(r, 3, SECP_P) + 7) % SECP_P
+    y = pow(rhs, (SECP_P + 1) // 4, SECP_P)
+    if y * y % SECP_P != rhs:
+        return None
+    if y & 1 != v - 27:
+        y = SECP_P - y
+    z = int.from_bytes(digest, "big")
+    r_inv = pow(r, -1, SECP_N)
+    q = secp_add(secp_mul(s * r_inv % SECP_N, (r, y)),
+                 secp_mul((-z * r_inv) % SECP_N, SECP_G))
+    return None if q is None else eth_address(q)
+
+
+def eip712_encode_type(name, types):
+    deps = set()
+
+    def walk(t):
+        for _, ftype in types[t]:
+            base = ftype
+            if base in types and base not in deps:
+                deps.add(base)
+                walk(base)
+
+    walk(name)
+    deps.discard(name)
+    out = ""
+    for t in [name] + sorted(deps):
+        out += t + "(" + ",".join(f"{ftype} {fname}" for fname, ftype in types[t]) + ")"
+    return out.encode()
+
+
+def eip712_hash_struct(name, types, value):
+    enc = keccak256(eip712_encode_type(name, types))
+    for fname, ftype in types[name]:
+        field = value[fname]
+        if ftype in types:
+            enc += eip712_hash_struct(ftype, types, field)
+        elif ftype == "string":
+            enc += keccak256(field.encode())
+        elif ftype == "bytes32":
+            assert len(field) == 32
+            enc += field
+        elif ftype == "address":
+            enc += bytes(12) + field
+        elif ftype.startswith("uint"):
+            enc += field.to_bytes(32, "big")
+        else:
+            raise ValueError(ftype)
+    return keccak256(enc)
+
+
+def eip712_digest(types, domain, primary, message):
+    separator = eip712_hash_struct("EIP712Domain", types, domain)
+    return keccak256(b"\x19\x01" + separator + eip712_hash_struct(primary, types, message))
+
+
+def check_wallet_primitives():
+    """FIPS 202's empty Keccak, EIP-155's example key and EIP-712's Mail
+    example (domain separator, struct hash, digest, signature)."""
+    assert keccak256(b"").hex() == (
+        "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
+    assert eth_address(secp_mul(int("46" * 32, 16), SECP_G)).hex() == (
+        "9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")
+    types = {
+        "EIP712Domain": [("name", "string"), ("version", "string"), ("chainId", "uint256"),
+                         ("verifyingContract", "address")],
+        "Person": [("name", "string"), ("wallet", "address")],
+        "Mail": [("from", "Person"), ("to", "Person"), ("contents", "string")],
+    }
+    domain = {"name": "Ether Mail", "version": "1", "chainId": 1,
+              "verifyingContract": bytes.fromhex("cc" * 20)}
+    mail = {
+        "from": {"name": "Cow", "wallet": bytes.fromhex("cd2a3d9f938e13cd947ec05abc7fe734df8dd826")},
+        "to": {"name": "Bob", "wallet": bytes.fromhex("bb" * 20)},
+        "contents": "Hello, Bob!",
+    }
+    assert eip712_hash_struct("EIP712Domain", types, domain).hex() == (
+        "f2cee375fa42b42143804025fc449deafd50cc031ca257e0b194a650a912090f")
+    assert eip712_hash_struct("Mail", types, mail).hex() == (
+        "c52c0ee5d84264471806290a3f2c4cecfc5490626bf912d01f240d7a274b371e")
+    digest = eip712_digest(types, domain, "Mail", mail)
+    assert digest.hex() == "be609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2"
+    cow = int.from_bytes(keccak256(b"cow"), "big")
+    assert eth_address(secp_mul(cow, SECP_G)) == mail["from"]["wallet"]
+    r, s, v = secp_sign(cow, digest)
+    assert (v, r, s) == (
+        28,
+        0x4355C47D63924E8A72E509B65029052EB6C299D53A04E167C5775FD466751C9D,
+        0x07299936D304C153F6443DFA05F40FF007D72911B6F72307F996231605B91562,
+    )
+    assert secp_recover(digest, r, s, v) == mail["from"]["wallet"]
+    # The malleable twin recovers the same key, and the check refuses it.
+    assert secp_recover(digest, r, SECP_N - s, 55 - v) is None
+
+
+W4_TYPES = {
+    "EIP712Domain": [("name", "string"), ("version", "string")],
+    "ApproveAgent": [("chain", "bytes32"), ("accountNonce", "uint64"), ("agent", "bytes32"),
+                     ("agentName", "string"), ("notice", "string")],
+    "RevokeAgent": [("chain", "bytes32"), ("accountNonce", "uint64"), ("agent", "bytes32")],
+}
+W4_DOMAIN = {"name": "Sagittarius", "version": "1"}
+W4_NOTICE = "This key can place and cancel orders for 30 days. It cannot move funds."
+OCMS_DOMAIN = b"\xffsolana offchain"
+AGENT_LIFETIME = 2_592_000_000
+SAFE_NAME = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._-")
+
+
+def solana_text(kind, chain, nonce, agent, name=None):
+    lines = [
+        "Sagittarius: approve an agent key for this account" if kind == "approve"
+        else "Sagittarius: revoke an agent key of this account",
+        f"Chain: {chain.hex()}",
+        f"Account nonce: {nonce}",
+        f"Agent: {agent.hex()}",
+    ]
+    if kind == "approve":
+        lines += [f"Agent name: {name}", W4_NOTICE]
+    return "\n".join(lines).encode()
+
+
+def ocms_v1(signer, text):
+    return OCMS_DOMAIN + u8(1) + u8(1) + signer + text
+
+
+def check_wallet_action(entry, context):
+    """The spec's verdict on a wallet action entry (kind 2): "ok",
+    "Malformed" or "BadSignature" (nonces aside)."""
+    from nacl.exceptions import BadSignatureError
+    from nacl.signing import VerifyKey
+
+    if entry[0] != 2:
+        return "Malformed"
+    b = entry[1:]
+    scheme = b[0]
+    width = {1: 20, 2: 32}.get(scheme)
+    if width is None:
+        return "Malformed"
+    address, b = b[1:1 + width], b[1 + width:]
+    nonce, b = int.from_bytes(b[:8], "big"), b[8:]
+    tag, agent, b = b[0], b[1:33], b[33:]
+    name = None
+    if tag == 0:
+        n = int.from_bytes(b[:4], "big")
+        name, b = b[4:4 + n], b[4 + n:]
+        if not (1 <= len(name) <= 32 and set(name) <= SAFE_NAME):
+            return "Malformed"
+        name = name.decode()
+    elif tag != 1:
+        return "Malformed"
+    chain = context[:32]
+    if scheme == 1:
+        if len(b) != 65:
+            return "Malformed"
+        if tag == 0:
+            message = {"chain": chain, "accountNonce": nonce, "agent": agent,
+                       "agentName": name, "notice": W4_NOTICE}
+            digest = eip712_digest(W4_TYPES, W4_DOMAIN, "ApproveAgent", message)
+        else:
+            digest = eip712_digest(W4_TYPES, W4_DOMAIN, "RevokeAgent",
+                                   {"chain": chain, "accountNonce": nonce, "agent": agent})
+        r, s_, v = int.from_bytes(b[:32], "big"), int.from_bytes(b[32:64], "big"), b[64]
+        if v not in (27, 28):
+            return "Malformed"
+        return "ok" if secp_recover(digest, r, s_, v) == address else "BadSignature"
+    if len(b) != 65 or b[0] not in (0, 1):
+        return "Malformed"
+    text = solana_text("approve" if tag == 0 else "revoke", chain, nonce, agent, name)
+    signed = ocms_v1(address, text) if b[0] == 0 else text
+    try:
+        VerifyKey(address).verify(signed, b[1:])
+    except BadSignatureError:
+        return "BadSignature"
+    return "ok"
+
+
+def check_agent_signature(entry, context):
+    from nacl.exceptions import BadSignatureError
+    from nacl.signing import VerifyKey
+
+    b = entry[1:]
+    account, agent, rest = b[:32], b[32:64], b[64:]
+    n = int.from_bytes(rest[16:20], "big")
+    body, signature = rest[20:20 + n], rest[20 + n:]
+    preimage = context + account + agent + rest[:16] + byte_string(body)
+    try:
+        VerifyKey(agent).verify(h("agent-signature", preimage), signature)
+    except BadSignatureError:
+        return "BadSignature"
+    return "ok"
+
+
+def build_wallets():
+    """docs/orderbook.md, "Wallet accounts and agents" (D-209, D-212):
+    account IDs, wallet actions of both schemes and both Solana formats,
+    agent transactions, an agent record, receipts, and forgeries that must
+    fail."""
+    check_wallet_primitives()
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    chain = bytes([0x44]) * 32
+    context = chain + u16(4)
+    emit("context", context)
+
+    # Wallets: an Ethereum key (EIP-155's example) and a Solana key.
+    eth_secret = int("46" * 32, 16)
+    eth_addr = eth_address(secp_mul(eth_secret, SECP_G))
+    sol_sk, sol_pk = keypair(0x21)
+    agent_sk, agent_pk = keypair(0x31)
+    eth_account = h("wallet-account-id", u8(1) + eth_addr)
+    sol_account = h("wallet-account-id", u8(2) + sol_pk)
+    emit("eth.address", eth_addr)
+    emit("eth.account", eth_account)
+    emit("sol.address", sol_pk)
+    emit("sol.account", sol_account)
+    emit("agent.key", agent_pk)
+    # A key account of the same bytes is another account (D-17's domain).
+    emit("sol.key_account", h("account-id", sol_pk))
+    assert h("account-id", sol_pk) != sol_account
+
+    def approve_action(agent, name):
+        return u8(0) + agent + byte_string(name.encode())
+
+    def revoke_action(agent):
+        return u8(1) + agent
+
+    def wallet_action(scheme, address, nonce, action, proof):
+        return u8(scheme) + address + u64(nonce) + action + proof
+
+    def action_id(scheme, address, nonce, action):
+        return h("wallet-action", context + u8(scheme) + address + u64(nonce) + action)
+
+    # EIP-712: the type hashes, the domain separator, then each action.
+    emit("eip712.domain_type", eip712_encode_type("EIP712Domain", W4_TYPES))
+    emit("eip712.approve_type", eip712_encode_type("ApproveAgent", W4_TYPES))
+    emit("eip712.revoke_type", eip712_encode_type("RevokeAgent", W4_TYPES))
+    emit("eip712.domain_separator", eip712_hash_struct("EIP712Domain", W4_TYPES, W4_DOMAIN))
+
+    def eth_digest(primary, nonce, agent, name=None, chain_id=chain):
+        message = {"chain": chain_id, "accountNonce": nonce, "agent": agent}
+        if primary == "ApproveAgent":
+            message.update(agentName=name, notice=W4_NOTICE)
+        return eip712_digest(W4_TYPES, W4_DOMAIN, primary, message)
+
+    def eth_proof(digest):
+        r, s, v = secp_sign(eth_secret, digest)
+        assert secp_recover(digest, r, s, v) == eth_addr
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big") + u8(v)
+
+    approve = approve_action(agent_pk, "Laptop")
+    digest = eth_digest("ApproveAgent", 0, agent_pk, "Laptop")
+    emit("eth.approve.digest", digest)
+    proof = eth_proof(digest)
+    entry = wallet_action(1, eth_addr, 0, approve, proof)
+    emit("eth.approve.action", entry)
+    emit("eth.approve.entry", u8(2) + entry)
+    emit("eth.approve.id", action_id(1, eth_addr, 0, approve))
+
+    revoke = revoke_action(agent_pk)
+    digest = eth_digest("RevokeAgent", 1, agent_pk)
+    emit("eth.revoke.digest", digest)
+    entry = wallet_action(1, eth_addr, 1, revoke, eth_proof(digest))
+    emit("eth.revoke.entry", u8(2) + entry)
+    emit("eth.revoke.id", action_id(1, eth_addr, 1, revoke))
+
+    # Solana: the canonical texts, the off-chain envelope, both formats.
+    text = solana_text("approve", chain, 0, agent_pk, "Phone 2")
+    emit("sol.approve.text", text)
+    envelope = ocms_v1(sol_pk, text)
+    emit("sol.approve.envelope", envelope)
+    sol_approve = approve_action(agent_pk, "Phone 2")
+    signature = sol_sk.sign(envelope).signature
+    emit("sol.approve.ocms.entry",
+         u8(2) + wallet_action(2, sol_pk, 0, sol_approve, u8(0) + signature))
+    raw_signature = sol_sk.sign(text).signature
+    emit("sol.approve.raw.entry",
+         u8(2) + wallet_action(2, sol_pk, 0, sol_approve, u8(1) + raw_signature))
+    emit("sol.approve.id", action_id(2, sol_pk, 0, sol_approve))
+    text = solana_text("revoke", chain, 1, agent_pk)
+    emit("sol.revoke.text", text)
+    emit("sol.revoke.ocms.entry",
+         u8(2) + wallet_action(2, sol_pk, 1, revoke_action(agent_pk),
+                               u8(0) + sol_sk.sign(ocms_v1(sol_pk, text)).signature))
+
+    # An agent transaction for the Ethereum account: one bid.
+    def place(market, side, price, size, tif):
+        return u8(0) + u32(market) + u8(side) + u64(price) + u64(size) + u8(tif)
+
+    def agent_tx(account, approval, nonce, body, sk=agent_sk, key=agent_pk):
+        preimage = context + account + key + u64(approval) + u64(nonce) + byte_string(body)
+        signature = sk.sign(h("agent-signature", preimage)).signature
+        return preimage, account + key + u64(approval) + u64(nonce) + byte_string(body) + signature
+
+    body = u32(1) + place(0, 0, 6_400_000, 2, 0)
+    preimage, tx = agent_tx(eth_account, 0, 0, body)
+    emit("agent_tx.body", body)
+    emit("agent_tx.preimage", preimage)
+    emit("agent_tx.id", h("agent-transaction", preimage))
+    emit("agent_tx.entry", u8(3) + tx)
+
+    # The agent's record after the approval at time 1_764_000_000_000 and
+    # that transaction, its commitment 2 key, path and leaf.
+    approved_at = 1_764_000_000_000
+    record = (u8(5) + eth_account + agent_pk + u64(0) + u64(approved_at + AGENT_LIFETIME)
+              + u64(1) + byte_string(b"Laptop"))
+    key = u8(5) + eth_account + agent_pk
+    emit("agent.record", record)
+    emit("agent.key_v2", key)
+    path = h("state-key", key)
+    emit("agent.path", path)
+    emit("agent.leaf", h("state-leaf", path + record))
+
+    # Receipts.
+    emit("receipt.not_permitted", u8(6) + u8(3))
+    emit("receipt.approved", u8(7) + u8(0))
+    emit("receipt.too_many_agents", u8(7) + u8(2))
+
+    # Must be refused.
+    # A high s: the malleable twin of a valid signature (BadSignature).
+    digest = eth_digest("ApproveAgent", 0, agent_pk, "Laptop")
+    r, s, v = secp_sign(eth_secret, digest)
+    twin = r.to_bytes(32, "big") + (SECP_N - s).to_bytes(32, "big") + u8(55 - v)
+    emit("forged.eth.high_s", u8(2) + wallet_action(1, eth_addr, 0, approve, twin))
+    # Signed for another chain (BadSignature).
+    other = eth_digest("ApproveAgent", 0, agent_pk, "Laptop", chain_id=bytes([0x45]) * 32)
+    emit("forged.eth.other_chain", u8(2) + wallet_action(1, eth_addr, 0, approve, eth_proof(other)))
+    # The right signature under another address (BadSignature).
+    emit("forged.eth.other_address",
+         u8(2) + wallet_action(1, bytes(19) + b"\x01", 0, approve, eth_proof(digest)))
+    # A name with a newline does not decode (Malformed).
+    bad_name = "Laptop\nThis key can move funds."
+    assert not set(bad_name.encode()) <= SAFE_NAME
+    emit("forged.name_newline",
+         u8(2) + wallet_action(2, sol_pk, 0, approve_action(agent_pk, bad_name),
+                               u8(1) + sol_sk.sign(b"x").signature))
+    # The raw-text signature claimed as the envelope (BadSignature).
+    emit("forged.sol.raw_as_envelope",
+         u8(2) + wallet_action(2, sol_pk, 0, sol_approve, u8(0) + raw_signature))
+    # Validly signed, under approval 1 while the record's is 0 (OtherApproval).
+    _, tx = agent_tx(eth_account, 1, 0, body)
+    emit("refused.agent_tx.other_approval", u8(3) + tx)
+    # An agent's transfer (NotPermitted; the agent's nonce advances).
+    transfer = u32(1) + u8(2) + u32(1) + sol_account + u64(5)
+    _, tx = agent_tx(eth_account, 0, 1, transfer)
+    emit("refused.agent_tx.transfer", u8(3) + tx)
+    # Every vector gets the verdict its name claims.
+    verdicts = {
+        "eth.approve.entry": "ok", "eth.revoke.entry": "ok",
+        "sol.approve.ocms.entry": "ok", "sol.approve.raw.entry": "ok",
+        "sol.revoke.ocms.entry": "ok",
+        "forged.eth.high_s": "BadSignature", "forged.eth.other_chain": "BadSignature",
+        "forged.eth.other_address": "BadSignature", "forged.name_newline": "Malformed",
+        "forged.sol.raw_as_envelope": "BadSignature",
+    }
+    values = dict(out)
+    for name, verdict in verdicts.items():
+        assert check_wallet_action(values[name], context) == verdict, name
+    for name in ("agent_tx.entry", "refused.agent_tx.other_approval",
+                 "refused.agent_tx.transfer"):
+        assert check_agent_signature(values[name], context) == "ok", name
+    tampered = bytearray(values["agent_tx.entry"])
+    tampered[1 + 64 + 7] ^= 1  # the approval
+    assert check_agent_signature(bytes(tampered), context) == "BadSignature"
+    return out
+
+
 def render(vectors):
     lines = ["# Generated by tools/vectors/gen.py. Do not edit."]
     lines += [f"{name} {value.hex()}" for name, value in vectors]
@@ -1260,6 +1784,7 @@ def main():
         (ZIP215_OUTPUT, build_zip215()),
         (COMMITMENT_V2_OUTPUT, build_commitment_v2()),
         (V3_OUTPUT, build_v3()),
+        (WALLETS_OUTPUT, build_wallets()),
     ):
         text = render(vectors)
         if not args.check:

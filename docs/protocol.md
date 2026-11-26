@@ -475,6 +475,16 @@ StateClaim (commitment 2) = height ‖ block_id ‖ 0x02 ‖ tree root [32] ‖ 
 SnapshotOffer v3          = SnapshotOffer v2 ‖ tree_certificate StateCertificate
 ```
 
+### Protocol version 4 (W4, D-209, D-212)
+
+Version 4 is version 3 with wallet accounts: two more payload entry kinds, `0x02` a wallet
+action (an Ethereum or Solana wallet approving or revoking an agent key) and `0x03` an
+agent transaction (an approved Ed25519 key placing and cancelling orders for a wallet
+account), one more state element, and two more receipts. Consensus is unchanged: entries
+stay opaque to it. Like version 3 it needs the exchange. The encodings, what the wallets
+sign and the admission rules are in [orderbook.md](orderbook.md#wallet-accounts-and-agents-w4-d-209-d-212).
+Version 4 is opt-in until W4 closes; version 3 chains are unchanged.
+
 ### Toy transactions (decision D-17)
 
 Payload entries are opaque to consensus. The MVP executor reads each entry as:

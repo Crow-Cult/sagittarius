@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status (2026-11-26): M0 to M6 and M8 complete; W1 to W3 done; M7 in progress; W4 next, then M9 to M12; T1 in the backlog; leverage in Later. M0 to M5 complete. The [protocol](protocol.md) is specified and its
+Status (2026-11-26): M0 to M6 and M8 complete; W1 to W3 done; M7 in progress; W4 in progress, then M9, B1 and M10 to M12; T1 in the backlog; leverage in Later. M0 to M5 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
@@ -210,11 +210,17 @@ Status (2026-11-26): met; see [partial fills](verification.md#partial-fills-w3).
 ## W4 — Wallet connection
 
 Depends on W3. Traders connect an existing wallet, Ethereum and Solana first, instead
-of a key made in the browser. Its decisions come first: how a wallet's key signs
-Sagittarius transactions or binds to an account, how assets reach the chain, and which
-wallet libraries are trusted.
+of a key made in the browser. The wallet owns the account and approves, once per browser,
+an Ed25519 agent key that places and cancels orders for 30 days without prompts and can
+never move funds (D-209), in a new protocol version; funds stay devnet funds (D-210);
+wallets are reached through viem and the Solana Wallet Standard (D-211).
 
-Exit gate: decided in W4's decisions epic.
+Exit gate: a trader connects an Ethereum or a Solana wallet, approves an agent once and
+trades with no further prompt; a revoked, expired, replayed or out-of-scope agent
+transaction is refused on every node; the vectors agree in Rust, Python and TypeScript;
+the end-to-end suite runs both wallets.
+
+Status (2026-11-26): in progress; decisions taken (D-209 to D-211).
 
 ## T1 — Public testnet
 
@@ -234,6 +240,15 @@ stake is, the offences, the penalties and the unbonding delay first.
 Exit gate: an equivocating validator is caught in the simulator and on the devnet, its
 evidence committed, slashed and removed from the next set; no honest validator is
 slashed under crashes, restarts and partitions.
+
+## B1 — Deposits and withdrawals
+
+Depends on M9 and W4. Funds from Ethereum and Solana are credited to the depositor's
+wallet account and withdrawn by the wallet alone, replacing the devnet faucet (D-116,
+D-210), with attestations from validators that can be slashed for a false one.
+
+Exit gate: a test-network deposit credited and a wallet-signed withdrawal paid out on the
+other chain; a false attestation slashable; the custody code audited.
 
 ## M10 — Token economics
 

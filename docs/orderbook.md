@@ -179,6 +179,175 @@ succeeds and changes nothing. A cancel of an order in another market is
 Self-trade cancels appear in the fill list with `size` 0 so a client sees why
 its order disappeared.
 
+## Wallet accounts and agents (W4, D-209, D-212)
+
+From protocol version 4 an Ethereum or Solana wallet owns an account, and approves Ed25519
+**agent keys**, one per browser, that place and cancel orders for it without a wallet prompt.
+Agents never move funds. Key accounts (D-17) are unchanged. Version 4 is version 3 with two
+more payload entry kinds, one more state element, and two more receipts; it needs the
+exchange.
+
+### Accounts
+
+```text
+scheme          = 0x01 Ethereum ‖ address [20]           (the last 20 bytes of Keccak-256 of the public key)
+                | 0x02 Solana   ‖ address [32]           (an Ed25519 public key, canonical, not small-order, D-142)
+wallet_account  = BLAKE3(WalletAccountId domain, scheme u8 ‖ address)
+```
+
+A different domain from D-17's `account_id`, so no wallet account is ever a key account.
+A wallet account's nonce is the ordinary nonce element (`0x01`) under its ID; its balances
+and orders are those of any account. Anyone may `Transfer` or `Mint` (the faucet) to it.
+
+### Payload entries
+
+```text
+Payload v4 entry = 0x00 ‖ Transaction | 0x01 ‖ SetChange
+                 | 0x02 ‖ WalletAction                      (from version 4)
+                 | 0x03 ‖ AgentTransaction                  (from version 4)
+
+WalletAction     = scheme u8 ‖ address ‖ nonce u64 ‖ action ‖ proof
+action           = 0x00 Approve ‖ agent [32] ‖ name Bytes
+                 | 0x01 Revoke  ‖ agent [32]
+proof            = r [32] ‖ s [32] ‖ v u8                   (Ethereum)
+                 | format u8 ‖ signature [64]               (Solana; 0x00 off-chain message v1, 0x01 raw text)
+wallet_action_id = BLAKE3(WalletAction domain, context ‖ scheme u8 ‖ address ‖ nonce u64 ‖ action)
+
+AgentTransaction = account [32] ‖ agent [32] ‖ approval u64 ‖ nonce u64 ‖ body Bytes ‖ signature [64]
+AgentPreimage    = context ‖ account [32] ‖ agent [32] ‖ approval u64 ‖ nonce u64 ‖ body Bytes
+agent_tx_id      = BLAKE3(AgentTransaction domain, AgentPreimage)
+signature        = Ed25519(BLAKE3(AgentSignature domain, AgentPreimage))
+```
+
+- `nonce` in a wallet action is the wallet account's next nonce; in an agent transaction,
+  the agent's own next nonce (D-212). `approval` is the wallet nonce of the approval the
+  agent acts under.
+- `agent` is an Ed25519 public key, canonical and not small-order (D-142).
+- `name` is 1 to 32 bytes from `A-Z a-z 0-9`, space, `.`, `_` and `-`, so it cannot add a
+  line or a control character to the text a wallet shows (D-212).
+- `body` is the exchange's transaction body above; an agent may carry only `Place` and
+  `Cancel` actions.
+- Anything else (another scheme, a bad key, a bad name, a `v` other than 27 or 28, a
+  `format` other than 0 or 1, a trailing byte) does not decode: `Malformed`, and nothing
+  advances. Entries of kinds 2 and 3 before version 4 are `Malformed` too.
+
+### What the wallet signs
+
+**Ethereum: EIP-712 typed data** (`eth_signTypedData_v4`), with no `chainId` in the domain
+(D-212): the Sagittarius chain is named in the message, and wallets sign on any network.
+
+```text
+EIP712Domain(string name,string version)                          name "Sagittarius", version "1"
+ApproveAgent(bytes32 chain,uint64 accountNonce,bytes32 agent,string agentName,string notice)
+RevokeAgent(bytes32 chain,uint64 accountNonce,bytes32 agent)
+notice = "This key can place and cancel orders for 30 days. It cannot move funds."
+digest = Keccak-256(0x19 ‖ 0x01 ‖ domainSeparator ‖ hashStruct(message))
+```
+
+`chain` is the 32-byte chain ID of the context. The check: `r` and `s` in `[1, n − 1]`,
+`s ≤ n / 2` (no malleable twin), recover the public key from `digest` with `v − 27`, and
+its address must be the entry's `address`. Contract wallets (ERC-1271) cannot be checked
+from this chain and are not supported.
+
+**Solana: one canonical text**, UTF-8, lines joined by `\n`, no trailing newline, hex in
+lower case, numbers in decimal:
+
+```text
+Approve:  Sagittarius: approve an agent key for this account
+          Chain: <chain id, 64 hex>
+          Account nonce: <nonce>
+          Agent: <agent key, 64 hex>
+          Agent name: <name>
+          This key can place and cancel orders for 30 days. It cannot move funds.
+
+Revoke:   Sagittarius: revoke an agent key of this account
+          Chain: <chain id, 64 hex>
+          Account nonce: <nonce>
+          Agent: <agent key, 64 hex>
+```
+
+The signed bytes are, by `format` (D-212):
+
+```text
+0x00  off-chain message v1: "\xffsolana offchain" ‖ 0x01 (version) ‖ 0x01 (one signer) ‖ address [32] ‖ text
+0x01  raw text:              text                     (signMessage, for wallets without off-chain messages)
+```
+
+The signature is checked as Ed25519 over those bytes, under the same ZIP-215 rules as every
+other signature (D-137), with `address` as the key.
+
+### State
+
+```text
+0x05 ‖ account [32] ‖ agent [32] ‖ approval u64 ‖ expires_at u64 ‖ nonce u64 ‖ name Bytes      (an agent, from version 4)
+```
+
+Its commitment version 2 key is `0x05 ‖ account [32] ‖ agent [32]`, so a browser can prove
+which agents an account has, or that a key is not one. The snapshot's exchange contents gain
+the agents, `u32`-counted in key order, from version 4.
+
+### Admission, in block order (D-112)
+
+Both kinds are admitted in the block's first phase with transactions, in block order, so an
+approval or a revocation earlier in a block applies to agent transactions after it. Times are
+the block's timestamp `t` (D-138); `AGENT_LIFETIME` = 30 days = 2,592,000,000 ms;
+`MAX_AGENTS` = 8.
+
+A wallet action is checked: decode; signature (`BadSignature`); the wallet account's nonce
+(stale or gapped, as for a transaction). Then its nonce advances and:
+
+- **Approve.** First every agent of the account with `expires_at ≤ t` is removed. If `agent`
+  is already an agent of the account, its record is replaced; otherwise, with `MAX_AGENTS`
+  agents left, the outcome is `TooManyAgents` and nothing else changes. The record is
+  `approval` = this action's nonce, `expires_at` = `t + AGENT_LIFETIME`, `nonce` = 0, `name`.
+- **Revoke.** The agent's record is removed: `Revoked`, or `UnknownAgent` when there is none.
+
+An agent transaction is checked: decode; signature (`BadSignature`); the agent's record for
+`account` (`UnknownAgent` when there is none, `OtherApproval` when its `approval` differs,
+`Expired` when `expires_at ≤ t`; nothing advances); the agent's nonce (stale or gapped).
+Then the agent's nonce advances and the body is decoded (`Malformed`) and scoped: any action
+other than `Place` and `Cancel` refuses the whole body (`NotPermitted`). Otherwise its
+actions run as a transaction's, for `account`: its orders are the account's, and any agent
+of the account may cancel them.
+
+Transactions signed under one approval do not verify under another, so re-approving a
+revoked key starts a fresh nonce without reviving its old transactions.
+
+### Receipts
+
+```text
+Receipt v4 = … | 0x06 ‖ refusal u8      agent transaction: 0 UnknownAgent | 1 OtherApproval
+                                         | 2 Expired | 3 NotPermitted
+               | 0x07 ‖ outcome u8      wallet action: 0 Approved | 1 Revoked
+                                         | 2 TooManyAgents | 3 UnknownAgent
+```
+
+An applied agent transaction's receipt is `0x00` with its action results, as a
+transaction's.
+
+### Submission and lanes
+
+Mempools and gossip carry entries of kinds 2 and 3 with their kind byte (the node's
+submission route for them is W4.5's). A wallet action's lane is its wallet account's, an
+agent transaction's the pair (account, agent); each is sequenced by its own nonce (D-86).
+
+### Domains
+
+| Domain | Context string |
+| --- | --- |
+| WalletAccountId | `sagittarius 2026-11-26 v0 wallet-account-id` |
+| WalletAction | `sagittarius 2026-11-26 v0 wallet-action` |
+| AgentTransaction | `sagittarius 2026-11-26 v0 agent-transaction` |
+| AgentSignature | `sagittarius 2026-11-26 v0 agent-signature` |
+
+Golden vectors: `crates/orderbook/tests/vectors/wallets.txt`, written by the independent
+reference in `tools/vectors/gen.py` (its own Keccak-256, secp256k1 with RFC 6979 and EIP-712
+encoder, checked against EIP-712's published example): account IDs of both schemes, every
+encoding above, the typed data hashes and the Solana texts and envelopes, signatures from
+fixed keys, an agent record and its key and leaf, and forgeries that must fail (a high `s`,
+another address, another chain, a name with a newline, the raw text under the envelope
+format).
+
 ## State, root and snapshot
 
 The executor's state is nonces, balances, supplies and resting orders, all in
