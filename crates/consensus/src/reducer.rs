@@ -597,12 +597,14 @@ impl<H: Hasher, V: Verifier, L: LeaderSchedule> Engine<H, V, L> {
         match msg {
             // D-87: transaction gossip is the runtime's mempool's business;
             // state votes, checkpoint sync and set-change gossip are the
-            // runtime's (D-127, D-130, D-173).
+            // runtime's (D-127, D-130, D-173), and so is wallet entry gossip
+            // (D-214).
             ConsensusMsg::Transactions(_)
             | ConsensusMsg::StateVote(_)
             | ConsensusMsg::SnapshotRequest(_)
             | ConsensusMsg::SnapshotResponse(_)
-            | ConsensusMsg::SetChange(_) => {}
+            | ConsensusMsg::SetChange(_)
+            | ConsensusMsg::Entries(_) => {}
             // D-151 B3: a later epoch's message is not for this reducer, but
             // it shows that this epoch closed: fetch up to the closing block.
             _ if msg.epoch().is_some_and(|epoch| epoch > certs.set().epoch()) => {

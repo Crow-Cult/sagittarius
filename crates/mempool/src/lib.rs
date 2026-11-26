@@ -30,6 +30,11 @@
 //! - Commit: [`Mempool::committed`] advances senders' nonces and drops what
 //!   they make stale.
 //!
+//! - Other entries (D-214): wallet actions and agent transactions (D-212)
+//!   are held with their kind byte, in lanes the application names through
+//!   [`EntryRules`]: a wallet account's, or an agent's for an account, each
+//!   with its own nonce. Every rule above applies to them alike.
+//!
 //! Deterministic and free of I/O and clocks (D-89): ordered maps only, and
 //! time is counted in views supplied by the caller.
 
@@ -40,9 +45,28 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use sagittarius_types::{
-    AccountId, Hasher, ProtocolContext, ProtocolLimits, Round, Transaction, TxId, Verifier,
-    account_id,
+    AccountId, EntryRules, Hasher, Identified, Lane, ProtocolContext, ProtocolLimits, Round,
+    Transaction, TxId, Verifier, account_id,
 };
+
+/// Rules for a chain whose clients send transactions only: no other entry
+/// is identified, so none is admitted or counted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoEntries;
+
+impl EntryRules for NoEntries {
+    fn identify(&self, _: &[u8]) -> Option<Identified> {
+        None
+    }
+
+    fn next_nonce(&self, _: &[u8], _: &Identified) -> Result<u64, &'static str> {
+        Err("this chain takes transactions only")
+    }
+
+    fn verify(&self, _: &[u8]) -> bool {
+        false
+    }
+}
 
 /// Local bounds; not consensus data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +133,9 @@ pub enum Rejection {
     },
     SenderFull,
     PoolFull,
+    /// The application refused the entry before its signature (D-214): an
+    /// agent unknown, under another approval, or expired.
+    Refused(&'static str),
 }
 
 impl fmt::Display for Rejection {
@@ -123,6 +150,7 @@ impl fmt::Display for Rejection {
             Self::NonceTaken { nonce } => write!(f, "nonce {nonce} is taken"),
             Self::SenderFull => write!(f, "sender has too many pending transactions"),
             Self::PoolFull => write!(f, "mempool is full"),
+            Self::Refused(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -133,7 +161,7 @@ impl std::error::Error for Rejection {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Admitted {
     pub id: TxId,
-    pub account: AccountId,
+    pub lane: Lane,
     pub nonce: u64,
     /// `false` if the pool already held it.
     pub fresh: bool,
@@ -150,32 +178,40 @@ pub enum TxState {
 #[derive(Clone, Debug)]
 struct Entry {
     id: TxId,
+    /// A bare transaction, or a whole payload entry when `tagged`.
     bytes: Vec<u8>,
+    tagged: bool,
     in_flight: Option<Round>,
     /// The pool's view when it was admitted.
     since: Round,
 }
 
 #[derive(Clone, Debug, Default)]
-struct Lane {
+struct Queue {
     /// Committed next nonce, as last known.
     next: u64,
     txs: BTreeMap<u64, Entry>,
 }
 
-impl Lane {
+impl Queue {
     /// Length of the contiguous run of held nonces from `next`.
     fn ready_len(&self, next: u64) -> u64 {
-        (next..)
-            .zip(self.txs.range(next..))
-            .take_while(|(expected, (nonce, _))| *expected == **nonce)
-            .count() as u64
+        let mut expected = Some(next);
+        let mut len = 0;
+        for &nonce in self.txs.range(next..).map(|(n, _)| n) {
+            if Some(nonce) != expected {
+                break;
+            }
+            len += 1;
+            expected = nonce.checked_add(1);
+        }
+        len
     }
 
     /// Transactions behind a gap that are not in flight, the ones eviction
     /// and expiry may drop.
     fn waiting(&self) -> impl DoubleEndedIterator<Item = (&u64, &Entry)> {
-        let first_gap = self.next + self.ready_len(self.next);
+        let first_gap = self.next.saturating_add(self.ready_len(self.next));
         self.txs
             .range(first_gap..)
             .filter(|(_, e)| e.in_flight.is_none())
@@ -221,11 +257,11 @@ pub struct Mempool<H, V> {
     context: ProtocolContext,
     protocol: ProtocolLimits,
     limits: MempoolLimits,
-    lanes: BTreeMap<AccountId, Lane>,
-    ids: BTreeMap<TxId, (AccountId, u64)>,
+    lanes: BTreeMap<Lane, Queue>,
+    ids: BTreeMap<TxId, (Lane, u64)>,
     bytes: usize,
     /// Reaping resumes after this sender (round-robin across reaps).
-    cursor: Option<AccountId>,
+    cursor: Option<Lane>,
     /// Transactions seen in recent proposals, by view, held or not: one that
     /// arrives by gossip after its proposal is admitted already in flight.
     seen: BTreeMap<TxId, Round>,
@@ -233,8 +269,8 @@ pub struct Mempool<H, V> {
     view: Round,
     /// D-143: each sender's waiting transactions, and the eviction order
     /// over them (most waiting first, ties to the larger account ID).
-    waiting: BTreeMap<AccountId, Waiting>,
-    victims: std::collections::BTreeSet<(usize, AccountId)>,
+    waiting: BTreeMap<Lane, Waiting>,
+    victims: std::collections::BTreeSet<(usize, Lane)>,
     waiting_txs: usize,
     waiting_bytes: usize,
     stats: MempoolStats,
@@ -301,9 +337,37 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
     }
 
     pub fn state(&self, id: &TxId) -> Option<TxState> {
-        let (account, nonce) = self.ids.get(id)?;
-        let entry = self.lanes.get(account)?.txs.get(nonce)?;
+        let (lane, nonce) = self.ids.get(id)?;
+        let entry = self.lanes.get(lane)?.txs.get(nonce)?;
         Some(entry.in_flight.map_or(TxState::Pending, TxState::InFlight))
+    }
+
+    /// Whether a payload entry is one of the other kinds, held tagged: an
+    /// entry of a version 2 chain that is neither a transaction nor a set
+    /// change.
+    fn tagged(&self, entry: &[u8]) -> bool {
+        self.context.is_v2()
+            && entry.first().is_some_and(|&k| {
+                k != sagittarius_types::ENTRY_TRANSACTION
+                    && k != sagittarius_types::ENTRY_SET_CHANGE
+            })
+    }
+
+    /// The lane and nonce of a payload entry of a block, if it is one the
+    /// pool would hold.
+    fn lane_of(&self, entry: &[u8], rules: &impl EntryRules) -> Option<(Lane, u64)> {
+        if self.tagged(entry) {
+            return rules.identify(entry).map(|f| (f.lane, f.nonce));
+        }
+        let tx = Transaction::decode_entry(
+            Transaction::entry_body(entry, &self.context)?,
+            &self.protocol,
+        )
+        .ok()?;
+        Some((
+            Lane::Account(account_id(&self.hasher, &tx.sender)),
+            tx.nonce,
+        ))
     }
 
     /// The transaction ID of a payload entry, if it decodes.
@@ -332,23 +396,96 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         let tx =
             Transaction::decode_entry(bytes, &self.protocol).map_err(|_| Rejection::Malformed)?;
         let id = tx.id(&self.hasher, &self.context);
-        if let Some((account, nonce)) = self.ids.get(&id) {
+        let account = account_id(&self.hasher, &tx.sender);
+        let found = Identified {
+            id,
+            lane: Lane::Account(account),
+            nonce: tx.nonce,
+        };
+        self.insert(
+            found,
+            bytes,
+            false,
+            |_| Ok(nonces.next_nonce(&account)),
+            |m| {
+                tx.verify(&m.context, &m.protocol, &m.hasher, &m.verifier)
+                    .map(|_| ())
+                    .map_err(|e| match e {
+                        sagittarius_types::TransactionError::TooLarge { .. } => {
+                            Rejection::Malformed
+                        }
+                        sagittarius_types::TransactionError::Signature(_) => {
+                            Rejection::BadSignature
+                        }
+                    })
+            },
+        )
+    }
+
+    /// Admits a payload entry other than a transaction, kind byte first,
+    /// under the application's `rules` (D-214), by the same rules as a
+    /// transaction (D-86, D-110).
+    ///
+    /// # Errors
+    ///
+    /// The [`Rejection`] reason; the pool is unchanged.
+    pub fn admit_entry(
+        &mut self,
+        entry: &[u8],
+        rules: &impl EntryRules,
+    ) -> Result<Admitted, Rejection> {
+        let result = (|| {
+            if entry.len() > self.protocol.max_tx_bytes as usize + 1 {
+                return Err(Rejection::Malformed);
+            }
+            let found = rules.identify(entry).ok_or(Rejection::Malformed)?;
+            self.insert(
+                found,
+                entry,
+                true,
+                |f| rules.next_nonce(entry, f).map_err(Rejection::Refused),
+                |_| {
+                    if rules.verify(entry) {
+                        Ok(())
+                    } else {
+                        Err(Rejection::BadSignature)
+                    }
+                },
+            )
+        })();
+        match &result {
+            Ok(a) if a.fresh => self.stats.admitted += 1,
+            Ok(_) => self.stats.duplicates += 1,
+            Err(_) => self.stats.rejected += 1,
+        }
+        result
+    }
+
+    /// The admission both kinds share: a known ID first, every refusal that
+    /// needs no signature next (D-110: under overload most refusals are for
+    /// the window or a full pool, and a signature check per refusal would
+    /// cost the capacity it protects), then `verify`.
+    fn insert(
+        &mut self,
+        found: Identified,
+        bytes: &[u8],
+        tagged: bool,
+        committed: impl FnOnce(&Identified) -> Result<u64, Rejection>,
+        verify: impl FnOnce(&Self) -> Result<(), Rejection>,
+    ) -> Result<Admitted, Rejection> {
+        let Identified { id, lane, nonce } = found;
+        if let Some((held_lane, held_nonce)) = self.ids.get(&id) {
             return Ok(Admitted {
                 id,
-                account: *account,
-                nonce: *nonce,
+                lane: *held_lane,
+                nonce: *held_nonce,
                 fresh: false,
             });
         }
-        let nonce = tx.nonce;
-        // Every refusal that needs no signature comes first (D-110): under
-        // overload most refusals are for the window or a full pool, and a
-        // signature check per refusal would cost the capacity it protects.
-        let account = account_id(&self.hasher, &tx.sender);
-        let committed = nonces.next_nonce(&account);
+        let committed = committed(&found)?;
         let next = self
             .lanes
-            .get(&account)
+            .get(&lane)
             .map_or(committed, |l| l.next.max(committed));
         if nonce < next {
             return Err(Rejection::Stale { nonce, next });
@@ -356,7 +493,7 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         if nonce - next >= self.limits.nonce_window {
             return Err(Rejection::TooFarAhead { nonce, next });
         }
-        let held = self.lanes.get(&account);
+        let held = self.lanes.get(&lane);
         if held.is_some_and(|l| l.txs.contains_key(&nonce)) {
             return Err(Rejection::NonceTaken { nonce });
         }
@@ -367,29 +504,26 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         if !self.has_room(ready, bytes.len()) {
             return Err(Rejection::PoolFull);
         }
-        tx.verify(&self.context, &self.protocol, &self.hasher, &self.verifier)
-            .map_err(|e| match e {
-                sagittarius_types::TransactionError::TooLarge { .. } => Rejection::Malformed,
-                sagittarius_types::TransactionError::Signature(_) => Rejection::BadSignature,
-            })?;
+        verify(self)?;
         self.make_room(ready, bytes.len())?;
-        let lane = self.lanes.entry(account).or_default();
-        lane.next = next;
-        lane.txs.insert(
+        let queue = self.lanes.entry(lane).or_default();
+        queue.next = next;
+        queue.txs.insert(
             nonce,
             Entry {
                 id,
                 bytes: bytes.to_vec(),
+                tagged,
                 in_flight: self.seen.get(&id).copied(),
                 since: self.view,
             },
         );
-        self.ids.insert(id, (account, nonce));
+        self.ids.insert(id, (lane, nonce));
         self.bytes += bytes.len();
-        self.refresh(&account);
+        self.refresh(&lane);
         Ok(Admitted {
             id,
-            account,
+            lane,
             nonce,
             fresh: true,
         })
@@ -435,7 +569,7 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         Ok(())
     }
 
-    fn remove(&mut self, account: &AccountId, nonce: u64) {
+    fn remove(&mut self, account: &Lane, nonce: u64) {
         let Some(lane) = self.lanes.get_mut(account) else {
             return;
         };
@@ -450,13 +584,13 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
     }
 
     /// Re-indexes `account`'s waiting transactions after its lane changed.
-    fn refresh(&mut self, account: &AccountId) {
+    fn refresh(&mut self, account: &Lane) {
         if let Some(old) = self.waiting.remove(account) {
             self.victims.remove(&(old.count, *account));
             self.waiting_txs -= old.count;
             self.waiting_bytes -= old.bytes;
         }
-        let Some(new) = self.lanes.get(account).and_then(Lane::summary) else {
+        let Some(new) = self.lanes.get(account).and_then(Queue::summary) else {
             return;
         };
         self.victims.insert((new.count, *account));
@@ -519,30 +653,40 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         view: Round,
         ancestry: impl IntoIterator<Item = &'b [u8]>,
     ) -> Vec<Vec<u8>> {
+        self.reap_with(max_txs, max_bytes, view, ancestry, &NoEntries)
+    }
+
+    /// [`Mempool::reap`] with the application's `rules`, which identify the
+    /// ancestry's other entries (D-214).
+    pub fn reap_with<'b>(
+        &mut self,
+        max_txs: usize,
+        max_bytes: usize,
+        view: Round,
+        ancestry: impl IntoIterator<Item = &'b [u8]>,
+        rules: &impl EntryRules,
+    ) -> Vec<Vec<u8>> {
         self.expire(view);
         // Each sender's next nonce after the ancestry, counted as execution
         // would: a transaction for the expected nonce advances it. (An entry
         // with a bad signature would not; only a Byzantine leader proposes
         // one, and it can leave a gap with a future nonce anyway.)
-        let mut after: BTreeMap<AccountId, u64> = BTreeMap::new();
+        let mut after: BTreeMap<Lane, u64> = BTreeMap::new();
         for entry in ancestry {
-            let Some(Ok(tx)) = Transaction::entry_body(entry, &self.context)
-                .map(|bytes| Transaction::decode_entry(bytes, &self.protocol))
-            else {
+            let Some((lane_key, nonce)) = self.lane_of(entry, rules) else {
                 continue;
             };
-            let account = account_id(&self.hasher, &tx.sender);
-            let Some(lane) = self.lanes.get(&account) else {
+            let Some(lane) = self.lanes.get(&lane_key) else {
                 continue;
             };
-            let next = after.entry(account).or_insert(lane.next);
-            if tx.nonce == *next {
+            let next = after.entry(lane_key).or_insert(lane.next);
+            if nonce == *next {
                 *next += 1;
             }
         }
         // Each sender's reapable run: the contiguous held nonces from there,
         // in flight or not (a mark from another branch does not count).
-        let order: Vec<AccountId> = match self.cursor {
+        let order: Vec<Lane> = match self.cursor {
             Some(c) => self
                 .lanes
                 .range((std::ops::Bound::Excluded(c), std::ops::Bound::Unbounded))
@@ -551,22 +695,19 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                 .collect(),
             None => self.lanes.keys().copied().collect(),
         };
-        let runs: Vec<(AccountId, Vec<u64>)> = order
+        let runs: Vec<(Lane, Vec<u64>)> = order
             .into_iter()
             .map(|a| {
                 let lane = &self.lanes[&a];
                 let start = after.get(&a).copied().unwrap_or(lane.next);
-                let run = (start..)
-                    .zip(lane.txs.range(start..))
-                    .take_while(|(expected, (nonce, _))| expected == *nonce)
-                    .map(|(nonce, _)| nonce)
-                    .collect();
+                let len = usize::try_from(lane.ready_len(start)).unwrap_or(usize::MAX);
+                let run = lane.txs.range(start..).take(len).map(|(n, _)| *n).collect();
                 (a, run)
             })
             .collect();
         let mut out = Vec::new();
         let mut used = 0usize;
-        let mut taken: Vec<(AccountId, u64)> = Vec::new();
+        let mut taken: Vec<(Lane, u64)> = Vec::new();
         let mut depth = 0;
         let mut full = false;
         while !full && out.len() < max_txs {
@@ -579,8 +720,12 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                     full = true;
                     break;
                 }
-                let entry =
-                    Transaction::to_entry(&self.lanes[account].txs[&nonce].bytes, &self.context);
+                let held = &self.lanes[account].txs[&nonce];
+                let entry = if held.tagged {
+                    held.bytes.clone()
+                } else {
+                    Transaction::to_entry(&held.bytes, &self.context)
+                };
                 if used + entry.len() > max_bytes {
                     full = true;
                     break;
@@ -604,8 +749,7 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
                 entry.in_flight = Some(view);
             }
         }
-        let touched: std::collections::BTreeSet<AccountId> =
-            taken.iter().map(|(a, _)| *a).collect();
+        let touched: std::collections::BTreeSet<Lane> = taken.iter().map(|(a, _)| *a).collect();
         for account in &touched {
             self.refresh(account);
         }
@@ -624,10 +768,27 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
         entries: impl IntoIterator<Item = &'b [u8]>,
         view: Round,
     ) {
+        self.observe_proposal_with(entries, view, &NoEntries);
+    }
+
+    /// [`Mempool::observe_proposal`] with the application's `rules`, which
+    /// identify the proposal's other entries (D-214).
+    pub fn observe_proposal_with<'b>(
+        &mut self,
+        entries: impl IntoIterator<Item = &'b [u8]>,
+        view: Round,
+        rules: &impl EntryRules,
+    ) {
         self.expire(view);
         for entry in entries {
-            let Some(id) =
-                Transaction::entry_body(entry, &self.context).and_then(|b| self.id_of(b))
+            let Some(id) = Transaction::entry_body(entry, &self.context)
+                .and_then(|b| self.id_of(b))
+                .or_else(|| {
+                    self.tagged(entry)
+                        .then(|| rules.identify(entry))
+                        .flatten()
+                        .map(|f| f.id)
+                })
             else {
                 continue;
             };
@@ -651,7 +812,25 @@ impl<H: Hasher, V: Verifier> Mempool<H, V> {
     /// Senders' committed next nonces after execution: drops every held
     /// transaction they make stale.
     pub fn committed(&mut self, nonces: impl IntoIterator<Item = (AccountId, u64)>) {
+        self.committed_lanes(nonces.into_iter().map(|(a, n)| (Lane::Account(a), n)));
+    }
+
+    /// [`Mempool::committed`] for any lanes (D-214): an agent's lane whose
+    /// agent is gone is passed `u64::MAX`, which drops all it holds.
+    pub fn committed_lanes(&mut self, nonces: impl IntoIterator<Item = (Lane, u64)>) {
         for (account, next) in nonces {
+            if next == u64::MAX {
+                // The lane can take nothing more: drop all it holds at once.
+                if let Some(queue) = self.lanes.remove(&account) {
+                    for entry in queue.txs.values() {
+                        self.ids.remove(&entry.id);
+                        self.bytes -= entry.bytes.len();
+                        self.stats.committed += 1;
+                    }
+                }
+                self.refresh(&account);
+                continue;
+            }
             let Some(lane) = self.lanes.get_mut(&account) else {
                 continue;
             };

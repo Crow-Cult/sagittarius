@@ -114,6 +114,23 @@ impl Cluster {
         Self::with_network(net, n, tag)
     }
 
+    /// [`Cluster::exchange`] on a protocol version 4 chain (D-212): wallet
+    /// accounts and agent keys.
+    pub fn exchange_v4(
+        n: usize,
+        tag: &str,
+        genesis: sagittarius_orderbook::ExchangeGenesis,
+    ) -> Self {
+        let net = TestNetwork::with_version(
+            &vec![1; n],
+            FAST,
+            ProtocolLimits::DEFAULT,
+            sagittarius_config::Application::Exchange(genesis),
+            Some(4),
+        );
+        Self::with_network(net, n, tag)
+    }
+
     /// `n` key-value validators on a protocol version 2 chain with epoch
     /// length 1,000 (D-150, D-154).
     pub fn v2(n: usize, tag: &str) -> Self {

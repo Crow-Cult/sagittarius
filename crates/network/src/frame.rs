@@ -25,7 +25,7 @@ const MAX_EPOCH_LINK_BYTES: u64 = MAX_STATE_CERT_BYTES + 4 + MAX_VALIDATORS as u
 /// Per-kind caps on a frame body, from genesis limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
-    caps: [u64; 12],
+    caps: [u64; 13],
     wire: Wire,
 }
 
@@ -68,6 +68,9 @@ impl FrameLimits {
             // SetChange (D-173, version 2): next epoch, the set, signers,
             // one signature per signer.
             1 + 8 + 4 + MAX_VALIDATORS as u64 * (32 + 32 + 8) + 16 + 4 + MAX_VALIDATORS as u64 * 64,
+            // Entries (D-214, version 4): wallet actions and agent
+            // transactions, a payload at its limits, as Transactions.
+            1 + 4 + 4 * u64::from(limits.max_block_txs) + u64::from(limits.max_payload_bytes),
         ];
         Self { caps, wire }
     }
@@ -302,6 +305,26 @@ mod tests {
         assert!(d.next_frame().is_err(), "not a version 0 message");
     }
 
+    /// D-214: wallet entries travel in their own message, on version 4
+    /// chains only.
+    #[test]
+    fn entries_gossip_is_a_version_4_message() {
+        let wire = |version| sagittarius_types::Wire {
+            protocol_version: version,
+            limits: sagittarius_types::ProtocolLimits::DEFAULT,
+            epoch_length: Some(1_000),
+        };
+        let msg = ConsensusMsg::Entries(Payload::new(vec![vec![2; 90], vec![3; 200]]));
+        let limits = FrameLimits::new(wire(4));
+        let mut d = Decoder::new(limits);
+        d.push(&encode(&msg));
+        assert_eq!(d.next_frame(), Ok(Some(msg.clone())));
+        assert_eq!(limits.cap(12), limits.cap(7));
+        let mut d = Decoder::new(FrameLimits::new(wire(3)));
+        d.push(&encode(&msg));
+        assert!(d.next_frame().is_err(), "not a version 3 message");
+    }
+
     #[test]
     fn caps_unknown_tags_and_garbage_are_errors() {
         let net = TestNetwork::new(&[1, 1, 1, 1]);
@@ -315,8 +338,8 @@ mod tests {
         d.push(&frame(0, &[]));
         assert_eq!(d.next_frame(), Err(FrameError::Empty));
         let mut d = Decoder::new(limits);
-        d.push(&frame(10, &[12]));
-        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(12)));
+        d.push(&frame(10, &[13]));
+        assert_eq!(d.next_frame(), Err(FrameError::UnknownTag(13)));
         // A transaction batch larger than a block payload is refused.
         let mut d = Decoder::new(limits);
         d.push(&frame(

@@ -100,8 +100,18 @@ impl Versions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Query {
     Account(sagittarius_types::AccountId),
-    Order { market: MarketId, id: OrderId },
-    Epochs { from: EpochNumber },
+    Order {
+        market: MarketId,
+        id: OrderId,
+    },
+    /// D-214: an agent's record for an account (D-212), or its absence.
+    Agent {
+        account: sagittarius_types::AccountId,
+        agent: sagittarius_types::PublicKeyBytes,
+    },
+    Epochs {
+        from: EpochNumber,
+    },
 }
 
 /// What answering sees.
@@ -206,6 +216,24 @@ pub(crate) fn answer<H: Hasher>(view: &View<'_, H>, query: &Query) -> (u16, Valu
             body["market"] = json!(market.0);
             body["order"] = json!(order_id_text(*id));
             body["resting"] = json!(resting);
+            body
+        }
+        Query::Agent { account, agent } => {
+            let key = element::agent_key(account, agent);
+            let mut body = proven(view, tree, &key);
+            // 0x05 ‖ account ‖ agent ‖ approval ‖ expires_at ‖ nonce ‖ name.
+            let record = tree.get(view.hasher, &key).map(|e| {
+                let name = e.get(93..).map(|n| String::from_utf8_lossy(n).into_owned());
+                json!({
+                    "approval": u64_at(e, 65),
+                    "expires_at": u64_at(e, 73),
+                    "nonce": u64_at(e, 81),
+                    "name": name,
+                })
+            });
+            body["account"] = json!(hex(account.as_bytes()));
+            body["agent"] = json!(hex(agent.as_bytes()));
+            body["record"] = json!(record);
             body
         }
         Query::Epochs { .. } => unreachable!("answered above"),

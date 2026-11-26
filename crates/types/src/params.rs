@@ -304,6 +304,12 @@ impl Wire {
         self.protocol_version >= crate::context::PROTOCOL_V3
     }
 
+    /// Version 4 and later: wallet entries travel in their own gossip
+    /// message (D-214).
+    pub const fn is_v4(&self) -> bool {
+        self.protocol_version >= crate::context::PROTOCOL_V4
+    }
+
     pub fn decode_limits(&self) -> DecodeLimits {
         self.limits.decode_limits()
     }

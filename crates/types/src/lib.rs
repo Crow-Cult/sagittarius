@@ -12,6 +12,7 @@ pub mod cert;
 pub mod codec;
 pub mod context;
 pub mod domain;
+pub mod entry;
 pub mod epoch;
 pub mod interfaces;
 pub mod message;
@@ -41,6 +42,7 @@ pub use cert::{
 pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact, encode_bytes};
 pub use context::{PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_V4, PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
+pub use entry::{EntryRules, Identified, Lane};
 pub use epoch::{EpochRecord, SetChange, SetChangeStatement, entries_hash};
 pub use interfaces::{
     BlockStore, CommitProof, ExecutionResult, Executor, ExecutorSnapshot, SafetyJournal,

@@ -56,7 +56,7 @@ fn admission_checks_encoding_signature_nonce_window_and_duplicates() {
     };
     let mut p = pool(&net, limits);
     let a = p.admit(&tx(&net, 100, 0, b"x"), &zero).unwrap();
-    assert!(a.fresh && a.nonce == 0 && a.account == account(100));
+    assert!(a.fresh && a.nonce == 0 && a.lane == sagittarius_types::Lane::Account(account(100)));
     let again = p.admit(&tx(&net, 100, 0, b"x"), &zero).unwrap();
     assert!(!again.fresh, "a duplicate is not an error");
     assert_eq!(

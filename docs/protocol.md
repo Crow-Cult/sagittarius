@@ -517,6 +517,8 @@ ConsensusMsg = 0x00 Proposal | 0x01 Vote | 0x02 TimeoutMsg | 0x03 TimeoutCertifi
                (D-127, D-130: outside consensus; the reducer ignores them)
              | 0x0B SetChange (version 2, D-173: a gossiped set-change entry without
                its kind byte; outside consensus)
+             | 0x0C Entries (Payload; version 4, D-214: wallet actions and agent
+               transactions from clients, each with its kind byte; outside consensus)
 ```
 
 An ancestors request asks for `block_id` and up to `max - 1` of its ancestors,

@@ -177,6 +177,15 @@ pub(crate) fn answer(view: &View<'_>, read: &Read) -> (u16, Value) {
                     "available": b.available,
                     "locked": b.locked,
                 })).collect::<Vec<_>>(),
+                // D-214: a wallet account's agent keys (D-212), expired ones
+                // included until the wallet approves another.
+                "agents": x.agents_of(account).iter().map(|(key, r)| json!({
+                    "key": hex(key.as_bytes()),
+                    "name": String::from_utf8_lossy(&r.name),
+                    "approval": r.approval,
+                    "expires_at": r.expires_at,
+                    "nonce": r.nonce,
+                })).collect::<Vec<_>>(),
             }),
         ),
         Read::AccountOrders {

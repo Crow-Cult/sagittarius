@@ -563,8 +563,15 @@ impl CommitIndex {
         block: &ValidatedBlock,
         result: &ExecutionResult,
         genesis: &ValidatedGenesis,
-    ) -> (BTreeSet<sagittarius_types::AccountId>, Vec<TxId>) {
+    ) -> (
+        BTreeSet<sagittarius_types::Lane>,
+        BTreeSet<sagittarius_types::Lane>,
+        Vec<TxId>,
+    ) {
         let mut senders = BTreeSet::new();
+        // D-214: an agent's lane that a committed approval or revocation
+        // ends; nothing the mempool holds in it can apply any more.
+        let mut ended = BTreeSet::new();
         let mut ids = Vec::new();
         let exchange = matches!(
             genesis.application(),
@@ -578,21 +585,57 @@ impl CommitIndex {
             .zip(&result.receipts)
             .enumerate()
         {
-            let Some(Ok(tx)) = Transaction::entry_body(entry, genesis.context())
-                .map(|bytes| Transaction::decode_entry(bytes, genesis.limits()))
-            else {
-                continue;
-            };
             if receipt.first() == Some(&RECEIPT_BAD_SIGNATURE) {
                 continue;
             }
-            let id = tx.id(&Blake3Hasher, genesis.context());
-            let sender = account_id(&Blake3Hasher, &tx.sender);
-            senders.insert(sender);
+            // A transaction, or (D-214) a wallet action or agent transaction:
+            // its ID, lane, the account its actions are for, and its body.
+            let (id, lane, sender, body) = if let Some(Ok(tx)) =
+                Transaction::entry_body(entry, genesis.context())
+                    .map(|bytes| Transaction::decode_entry(bytes, genesis.limits()))
+            {
+                let sender = account_id(&Blake3Hasher, &tx.sender);
+                (
+                    tx.id(&Blake3Hasher, genesis.context()),
+                    sagittarius_types::Lane::Account(sender),
+                    sender,
+                    Some(tx.body),
+                )
+            } else if let Some(wallet) =
+                crate::entries::WalletEntry::decode(entry, genesis.context(), genesis.limits())
+            {
+                let body = match &wallet {
+                    crate::entries::WalletEntry::Agent(t) => Some(t.body.clone()),
+                    crate::entries::WalletEntry::Action(a) => {
+                        if matches!(
+                            sagittarius_orderbook::ExchangeReceipt::from_bytes(receipt),
+                            Ok(sagittarius_orderbook::ExchangeReceipt::Wallet(
+                                sagittarius_orderbook::WalletOutcome::Approved
+                                    | sagittarius_orderbook::WalletOutcome::Revoked
+                            ))
+                        ) {
+                            ended.insert(sagittarius_types::Lane::Agent(
+                                wallet.account(),
+                                *a.op.agent(),
+                            ));
+                        }
+                        None
+                    }
+                };
+                (
+                    wallet.id(genesis.context()),
+                    wallet.lane(),
+                    wallet.account(),
+                    body,
+                )
+            } else {
+                continue;
+            };
+            senders.insert(lane);
             if exchange
                 && let Ok(sagittarius_orderbook::ExchangeReceipt::Applied(results)) =
                     sagittarius_orderbook::ExchangeReceipt::from_bytes(receipt)
-                && let Ok(body) = sagittarius_orderbook::Body::decode(&tx.body)
+                && let Some(Ok(body)) = body.as_deref().map(sagittarius_orderbook::Body::decode)
             {
                 self.trades.record(
                     block.height().get(),
@@ -621,7 +664,7 @@ impl CommitIndex {
                 self.txs.remove(&old);
             }
         }
-        (senders, ids)
+        (senders, ended, ids)
     }
 }
 
@@ -920,6 +963,8 @@ async fn run(
         signatures,
         pre,
         outgoing: Vec::new(),
+        outgoing_entries: Vec::new(),
+        last_time: 0,
         gossip_at: None,
         set_change_gossip_at: None,
         committed: boot.index,
@@ -1007,6 +1052,11 @@ struct Runtime<'a> {
     pre: crate::preverify::Preverify,
     /// Admitted from clients, not yet gossiped (D-87).
     outgoing: Vec<Vec<u8>>,
+    /// D-214: wallet actions and agent transactions from clients, for the
+    /// next `Entries` gossip.
+    outgoing_entries: Vec<Vec<u8>>,
+    /// The latest executed block's time (D-212: agents expire by it).
+    last_time: u64,
     gossip_at: Option<Instant>,
     /// D-176: when this node next re-sends its own set-change entries.
     set_change_gossip_at: Option<Instant>,
@@ -1216,42 +1266,75 @@ impl Runtime<'_> {
     }
 
     /// D-87: sends transactions admitted from clients to every validator,
-    /// in batches within the payload limits.
+    /// in batches within the payload limits; D-214: wallet actions and agent
+    /// transactions likewise, in `Entries` messages.
     fn gossip(&mut self) {
+        let txs = std::mem::take(&mut self.outgoing);
+        self.gossip_batches(txs, ConsensusMsg::Transactions);
+        let entries = std::mem::take(&mut self.outgoing_entries);
+        self.gossip_batches(entries, ConsensusMsg::Entries);
+    }
+
+    fn gossip_batches(&mut self, items: Vec<Vec<u8>>, message: fn(Payload) -> ConsensusMsg) {
         let limits = self.genesis.limits();
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut bytes = 0u64;
-        for tx in std::mem::take(&mut self.outgoing) {
+        for tx in items {
             let full = batch.len() as u64 >= u64::from(limits.max_block_txs)
                 || bytes + tx.len() as u64 > u64::from(limits.max_payload_bytes);
             if full && !batch.is_empty() {
                 let send = std::mem::take(&mut batch);
-                let _ = self
-                    .transport
-                    .broadcast(&ConsensusMsg::Transactions(Payload::new(send)));
+                let _ = self.transport.broadcast(&message(Payload::new(send)));
                 bytes = 0;
             }
             bytes += tx.len() as u64;
             batch.push(tx);
         }
         if !batch.is_empty() {
-            let _ = self
-                .transport
-                .broadcast(&ConsensusMsg::Transactions(Payload::new(batch)));
+            let _ = self.transport.broadcast(&message(Payload::new(batch)));
         }
+    }
+
+    /// Admits a wallet action or agent transaction (D-214), kind byte
+    /// first; one from a client is queued for `Entries` gossip.
+    fn admit_entry(&mut self, entry: &[u8], from_client: bool) -> Submitted {
+        let rules = crate::entries::ExchangeRules {
+            executor: &self.executor,
+            context: *self.genesis.context(),
+            limits: *self.genesis.limits(),
+            verifier: &self.signatures,
+            now: self.last_time,
+        };
+        let admitted = self.mempool.admit_entry(entry, &rules);
+        self.admitted(admitted, entry, from_client, true)
     }
 
     /// Admits a transaction; one from a client is queued for gossip.
     fn admit(&mut self, bytes: &[u8], from_client: bool) -> Submitted {
         let executor = &self.executor;
         let nonces = |a: &sagittarius_types::AccountId| executor.nonce(a);
-        match self.mempool.admit(bytes, &nonces) {
+        let admitted = self.mempool.admit(bytes, &nonces);
+        self.admitted(admitted, bytes, from_client, false)
+    }
+
+    fn admitted(
+        &mut self,
+        admitted: Result<sagittarius_mempool::Admitted, sagittarius_mempool::Rejection>,
+        bytes: &[u8],
+        from_client: bool,
+        tagged: bool,
+    ) -> Submitted {
+        match admitted {
             Ok(a) => {
                 if a.fresh {
                     if from_client {
                         self.status.txs_submitted += 1;
                         self.samples.admitted(a.id);
-                        self.outgoing.push(bytes.to_vec());
+                        if tagged {
+                            self.outgoing_entries.push(bytes.to_vec());
+                        } else {
+                            self.outgoing.push(bytes.to_vec());
+                        }
                         if self.gossip_at.is_none() {
                             self.gossip_at = Some(Instant::now() + self.delta() / 2);
                         }
@@ -1376,6 +1459,9 @@ impl Runtime<'_> {
             ApiRequest::Submit { bytes, reply } => {
                 let _ = reply.send(self.admit(&bytes, true));
             }
+            ApiRequest::SubmitEntry { entry, reply } => {
+                let _ = reply.send(self.admit_entry(&entry, true));
+            }
             ApiRequest::SubmitMany { txs, reply } => {
                 let results = txs.iter().map(|tx| self.admit(tx, true)).collect();
                 let _ = reply.send(results);
@@ -1470,14 +1556,22 @@ impl Runtime<'_> {
     /// After execution: index the block's transactions and their receipts,
     /// and advance their senders' nonces in the mempool.
     fn record_committed(&mut self, block: &ValidatedBlock, result: &ExecutionResult) {
-        let (senders, ids) = self.committed.add(block, result, self.genesis);
+        let (lanes, ended, ids) = self.committed.add(block, result, self.genesis);
         for id in &ids {
             self.samples.executed(id);
         }
         self.status.txs_committed += block.payload().transactions().len() as u64;
+        if let Some(time) = block.timestamp() {
+            self.last_time = self.last_time.max(time.get());
+        }
         let executor = &self.executor;
-        self.mempool
-            .committed(senders.into_iter().map(|a| (a, executor.nonce(&a))));
+        let now = self.last_time;
+        self.mempool.committed_lanes(
+            lanes
+                .into_iter()
+                .map(|lane| (lane, crate::entries::lane_nonce(executor, lane, now)))
+                .chain(ended.into_iter().map(|lane| (lane, u64::MAX))),
+        );
     }
 
     /// D-100: after the finalized block at a multiple of the checkpoint
@@ -1504,6 +1598,41 @@ impl Runtime<'_> {
             "checkpoint written"
         );
         Ok(())
+    }
+
+    /// Marks a proposal's entries in flight in the mempool.
+    fn observe_proposal(&mut self, p: &sagittarius_types::Proposal) {
+        let rules = crate::entries::ExchangeRules {
+            executor: &self.executor,
+            context: *self.genesis.context(),
+            limits: *self.genesis.limits(),
+            verifier: &self.signatures,
+            now: self.last_time,
+        };
+        self.mempool.observe_proposal_with(
+            p.block.payload.transactions.iter().map(Vec::as_slice),
+            p.block.header.round,
+            &rules,
+        );
+    }
+
+    /// D-87: gossiped transactions are admitted by the same rules as a
+    /// client's, never forwarded again; D-214: so too wallet actions and
+    /// agent transactions.
+    fn on_gossip(&mut self, msg: &ConsensusMsg) {
+        match msg {
+            ConsensusMsg::Transactions(payload) => {
+                for tx in &payload.transactions {
+                    self.admit(tx, false);
+                }
+            }
+            ConsensusMsg::Entries(payload) => {
+                for entry in &payload.transactions {
+                    self.admit_entry(entry, false);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// D-84: a sync answer reaches the reducer only from the peer asked.
@@ -1554,11 +1683,8 @@ impl Runtime<'_> {
         let from = inbound.from;
         let msg = inbound.msg;
         match &msg {
-            // D-87: admitted by the same rules, never forwarded again.
-            ConsensusMsg::Transactions(payload) => {
-                for tx in &payload.transactions {
-                    self.admit(tx, false);
-                }
+            ConsensusMsg::Transactions(_) | ConsensusMsg::Entries(_) => {
+                self.on_gossip(&msg);
                 return Ok(());
             }
             ConsensusMsg::StateVote(vote) => return self.on_state_vote(vote),
@@ -1607,10 +1733,7 @@ impl Runtime<'_> {
                     return self.on_own_fetch(from, &r);
                 }
             }
-            ConsensusMsg::Proposal(p) => self.mempool.observe_proposal(
-                p.block.payload.transactions.iter().map(Vec::as_slice),
-                p.block.header.round,
-            ),
+            ConsensusMsg::Proposal(p) => self.observe_proposal(p),
             _ => {}
         }
         if self.consensus.is_none() {
@@ -2179,13 +2302,21 @@ impl Runtime<'_> {
             ),
             None => (max_txs, max_bytes),
         };
-        let txs = self.mempool.reap(
+        let rules = crate::entries::ExchangeRules {
+            executor: &self.executor,
+            context: *self.genesis.context(),
+            limits: *self.genesis.limits(),
+            verifier: &self.signatures,
+            now: self.last_time,
+        };
+        let txs = self.mempool.reap_with(
             usize::try_from(max_txs).unwrap_or(usize::MAX),
             usize::try_from(max_bytes).unwrap_or(usize::MAX),
             consensus.state.current_view(),
             ancestry
                 .iter()
                 .flat_map(|b| b.payload().transactions().iter().map(Vec::as_slice)),
+            &rules,
         );
         let entries: Vec<Vec<u8>> = change.into_iter().chain(txs).collect();
         let payload = Payload::new(entries)
@@ -2433,7 +2564,7 @@ mod tests {
         };
         let mut index = CommitIndex::default();
         // A Byzantine leader's copy with a bad signature: not indexed.
-        let (senders, ids) =
+        let (senders, _, ids) =
             index.add(&blocks[0], &result(0, Receipt::BadSignature), net.genesis());
         assert!(senders.is_empty() && ids.is_empty());
         assert!(!index.txs.contains_key(&id));
@@ -2517,7 +2648,7 @@ mod tests {
             receipts: vec![Receipt::Applied.to_bytes()],
         };
         let mut index = CommitIndex::default();
-        let (_, ids) = index.add(&blocks[0], &result, net.genesis());
+        let (_, _, ids) = index.add(&blocks[0], &result, net.genesis());
         assert_eq!(ids, vec![id]);
         assert_eq!(index.txs[&id], (1, Some(time), Receipt::Applied.to_bytes()));
     }

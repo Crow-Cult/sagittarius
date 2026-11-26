@@ -553,6 +553,11 @@ pub enum ConsensusMsg {
     /// the epoch's validators so whoever leads proposes it (D-173); version
     /// 2 only. Not consensus data: the reducer ignores it.
     SetChange(crate::epoch::SetChange),
+    /// Payload entries other than transactions, each with its kind byte
+    /// (wallet actions and agent transactions, D-212), admitted from clients
+    /// and forwarded once like transactions (D-87, D-214); version 4 only.
+    /// Not consensus data: the reducer ignores it.
+    Entries(Payload),
 }
 
 impl ConsensusMsg {
@@ -576,7 +581,8 @@ impl ConsensusMsg {
             | Self::StateVote(_)
             | Self::SnapshotRequest(_)
             | Self::SnapshotResponse(_)
-            | Self::SetChange(_) => None,
+            | Self::SetChange(_)
+            | Self::Entries(_) => None,
         }
     }
 }
@@ -632,6 +638,10 @@ impl Encode for ConsensusMsg {
                 out.push(11);
                 m.encode(out);
             }
+            Self::Entries(m) => {
+                out.push(12);
+                m.encode(out);
+            }
         }
     }
 }
@@ -655,6 +665,7 @@ impl DecodeWith for ConsensusMsg {
                 reader, wire,
             )?),
             11 if wire.is_v2() => Self::SetChange(crate::epoch::SetChange::decode(reader)?),
+            12 if wire.is_v4() => Self::Entries(Payload::decode_with(reader, wire)?),
             tag => {
                 return Err(DecodeError::InvalidTag {
                     type_name: "ConsensusMsg",

@@ -1170,6 +1170,29 @@ every re-approval in the tests followed a revocation or an unused agent; the re-
 now re-approves a live, used agent.
 
 
+### Node (W4.5)
+
+| Requirement | Evidence |
+| --- | --- |
+| A wallet's agent trades through any node; reads and refusals agree everywhere (D-214) | `node/tests/wallets::a_wallet_approves_an_agent_that_trades_through_any_node`, four validators on a version 4 chain: an agent transaction before its approval refused ("unknown agent"); the approval through `POST /entry` at node 0, committed with outcome `approved`, the agent listed by every node; the agent's bid through node 1 fills a maker's ask, the fill in `/account/{id}/trades` as the wallet account's; another approval, a forged signature (refused off the loop) and a transfer refused; `/proof/agent` proves the record under a certificate verified against the genesis set; an agent transaction behind a gap, submitted at node 0, held by the other three (only gossip can bring it); revoked at node 3, then refused by every node, proven absent, and every node's mempool emptied of the agent's held transaction. Found by this test: a revocation commits in the wallet's lane, not the agent's, so the agent's held transactions stayed until the waiting expiry; a committed approval or revocation now ends the agent's lane. |
+| Wallet entry gossip is checked off the loop; a forgery mutes its peer (D-146) | `node/tests/wallets::wallet_entry_gossip_is_checked_off_the_loop_and_a_forgery_mutes_its_peer`: a rogue validator's valid `Entries` message is admitted by every node and commits; one with a forged wallet action is dropped whole and mutes the peer, whose next valid message is dropped unchecked. Found by this test: the transport had no frame cap for tag `0x0C` and refused the message as an unknown tag; it now caps it as `Transactions` (`network::frame::tests::entries_gossip_is_a_version_4_message`). |
+| Agents expired by the latest block time, or approved again, are refused before their signature | `node::entries::tests::an_agent_is_refused_from_its_expiry_by_the_latest_block_time` (valid 1 ms before expiry, refused at it; the lane dropped as `u64::MAX`; another approval refused and not signed; an unknown agent's lane dropped). |
+| Version 4 runs as a real devnet | `scripts/devnet.py --protocol-version 4`, in CI: four processes, a set change, a validator killed and restored from its checkpoint, both commitments certified at the epoch boundary, five nodes agreeing past it. |
+| One mempool for every kind, by the same rules | `mempool/tests/entries::entries_are_admitted_in_their_own_lanes_by_the_same_rules` (three lanes for one account; duplicates, stale, too far ahead, taken and the application's refusals cost no signature check); `mempool/tests/entries::reaping_keeps_kind_bytes_counts_ancestry_and_commit_drops_dead_lanes`; `mempool/tests/entries::entries_share_the_pools_bounds`; the existing `mempool/tests/mempool` suite unchanged. Found by these tests: counting a lane's ready run stepped past `u64::MAX` and panicked for a lane at the end of its nonces; it now stops there. |
+
+Mutants, 16, each caught: the signature checked before the cheap refusals, reaped entries
+losing their kind byte, the ancestry's entries not counted (the mempool's suites); the
+approval, expiry or scope not checked at admission, wallet signatures not checked off the
+loop, client entries never gossiped, agent fills not recorded, no frame cap for `Entries`,
+agents missing from `/account`, the agent's name read at the wrong offset, expired agents'
+lanes kept, bad submissions reaching the runtime, agent lanes not advanced after a commit,
+and an approval or revocation not ending the agent's lane (the node's tests). Two survived
+the first run, client gossip and the lanes after a commit, because a fast four-node chain
+includes a client's entry before gossip matters; the end-to-end test now submits an agent
+transaction behind a gap, which only gossip can spread and only a dead lane can clear, and
+that check found the lane bug above.
+
+
 ## Simulator contract
 
 ```text

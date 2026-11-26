@@ -166,6 +166,72 @@ impl Preverify {
         .count()
     }
 
+    /// D-214: checks wallet actions and agent transactions on this thread,
+    /// agent signatures as one batch into the cache (D-137), wallet
+    /// signatures one by one; returns how many do not decode or verify.
+    pub fn warm_entries(&self, entries: &[Vec<u8>]) -> usize {
+        use crate::entries::WalletEntry;
+        use sagittarius_orderbook::wallet::Wallet;
+        use sagittarius_types::Verifier as _;
+        let decoded: Vec<Option<WalletEntry>> = entries
+            .iter()
+            .map(|e| WalletEntry::decode(e, &self.context, &self.limits))
+            .collect();
+        let agents: Vec<&sagittarius_orderbook::AgentTransaction> = decoded
+            .iter()
+            .filter_map(|d| match d {
+                Some(WalletEntry::Agent(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let preimages: Vec<Vec<u8>> = agents.iter().map(|t| t.preimage(&self.context)).collect();
+        let checks: Vec<_> = agents
+            .iter()
+            .zip(&preimages)
+            .map(|(t, p)| t.check(p))
+            .collect();
+        let mut bad = self
+            .verifier
+            .verify_batch(&checks)
+            .iter()
+            .filter(|a| a.is_err())
+            .count();
+        for entry in &decoded {
+            match entry {
+                None => bad += 1,
+                Some(WalletEntry::Action(action)) => {
+                    let keys = self.verifier.check_key(action.op.agent()).is_ok()
+                        && match &action.wallet {
+                            Wallet::Solana(key) => self.verifier.check_key(key).is_ok(),
+                            Wallet::Ethereum(_) => true,
+                        };
+                    if !keys
+                        || action
+                            .verify(&self.context, &sagittarius_crypto::WalletChecks)
+                            .is_err()
+                    {
+                        bad += 1;
+                    }
+                }
+                Some(WalletEntry::Agent(_)) => {}
+            }
+        }
+        bad
+    }
+
+    /// [`Preverify::warm_entries`] on the blocking pool: the entries back,
+    /// and how many do not decode or verify.
+    pub async fn warm_entries_off_loop(&self, entries: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, usize) {
+        let this = self.clone();
+        let fallback = (entries.clone(), entries.len());
+        tokio::task::spawn_blocking(move || {
+            let bad = this.warm_entries(&entries);
+            (entries, bad)
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+
     /// [`Preverify::warm`] on the blocking pool; the count of bad entries.
     async fn bad_off_loop(&self, entries: Vec<Vec<u8>>) -> usize {
         let this = self.clone();
@@ -214,6 +280,23 @@ pub fn stage(mut inbox: mpsc::Receiver<Inbound>, pre: Preverify) -> mpsc::Receiv
                 let (pre, out) = (pre.clone(), out.clone());
                 tokio::spawn(async move {
                     match pre.bad_off_loop(entries).await {
+                        0 => {
+                            let _ = out.send(inbound).await;
+                        }
+                        bad => pre.faulty_gossip(from, bad),
+                    }
+                });
+            } else if let ConsensusMsg::Entries(payload) = &inbound.msg {
+                // D-214: wallet actions and agent transactions, by the same
+                // gate and the same fault rule.
+                let from = inbound.from;
+                if !pre.gossip_open(&from) {
+                    continue;
+                }
+                let entries = payload.transactions.clone();
+                let (pre, out) = (pre.clone(), out.clone());
+                tokio::spawn(async move {
+                    match pre.warm_entries_off_loop(entries).await.1 {
                         0 => {
                             let _ = out.send(inbound).await;
                         }

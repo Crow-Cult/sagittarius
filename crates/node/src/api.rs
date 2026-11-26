@@ -89,6 +89,12 @@ pub(crate) enum ApiRequest {
         bytes: Vec<u8>,
         reply: oneshot::Sender<Submitted>,
     },
+    /// D-214: a payload entry, kind byte first (a wallet action or an agent
+    /// transaction).
+    SubmitEntry {
+        entry: Vec<u8>,
+        reply: oneshot::Sender<Submitted>,
+    },
     Lookup {
         id: TxId,
         reply: oneshot::Sender<Lookup>,
@@ -266,6 +272,42 @@ async fn submit(State(api): State<Api>, Json(body): Json<Value>) -> Response {
     if api
         .requests
         .send(ApiRequest::Submit { bytes, reply })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "node stopped");
+    }
+    match answer.await {
+        Ok(Submitted::Admitted { id, fresh }) => Json(json!({
+            "id": hex(id.as_bytes()),
+            "status": if fresh { "admitted" } else { "known" },
+        }))
+        .into_response(),
+        Ok(Submitted::Rejected { reason, .. }) => error(StatusCode::BAD_REQUEST, &reason),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "node stopped"),
+    }
+}
+
+/// D-214: `{"entry": "<hex>"}`, a wallet action (`0x02 ‖ …`) or an agent
+/// transaction (`0x03 ‖ …`); answered as `/tx` is.
+async fn submit_entry(State(api): State<Api>, Json(body): Json<Value>) -> Response {
+    let Some(entry) = body.get("entry").and_then(Value::as_str).and_then(unhex) else {
+        return error(StatusCode::BAD_REQUEST, "expected {\"entry\": \"<hex>\"}");
+    };
+    // Checked off the loop (D-107): one that does not verify never reaches
+    // the runtime.
+    let (mut entry, bad) = api.pre.warm_entries_off_loop(vec![entry]).await;
+    if bad > 0 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "not a wallet action or agent transaction of this chain, or its signature does not verify",
+        );
+    }
+    let entry = entry.pop().unwrap_or_default();
+    let (reply, answer) = oneshot::channel();
+    if api
+        .requests
+        .send(ApiRequest::SubmitEntry { entry, reply })
         .await
         .is_err()
     {
@@ -542,6 +584,22 @@ async fn proof_account(State(api): State<Api>, Path(id): Path<String>) -> Respon
         Ok(account) => proof(&api, crate::proofs::Query::Account(account)).await,
         Err(e) => *e,
     }
+}
+
+/// D-214: an agent's record for an account, proven, or proven absent.
+async fn proof_agent(
+    State(api): State<Api>,
+    Path((account, agent)): Path<(String, String)>,
+) -> Response {
+    let account = match account_param(&account) {
+        Ok(a) => a,
+        Err(e) => return *e,
+    };
+    let Some(agent) = unhex(&agent).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+        return error(StatusCode::BAD_REQUEST, "expected a 32-byte hex agent key");
+    };
+    let agent = sagittarius_types::PublicKeyBytes::new(agent);
+    proof(&api, crate::proofs::Query::Agent { account, agent }).await
 }
 
 async fn proof_order(
@@ -1029,6 +1087,7 @@ pub(crate) async fn serve(
     let local = listener.local_addr()?;
     let app = Router::new()
         .route("/tx", post(submit))
+        .route("/entry", post(submit_entry))
         .route("/tx/{id}", get(lookup))
         .route("/status", get(self::status))
         .route("/block/{height}", get(block))
@@ -1039,6 +1098,7 @@ pub(crate) async fn serve(
         .route("/account/{id}", get(account))
         .route("/proof/account/{id}", get(proof_account))
         .route("/proof/order/{market}/{order}", get(proof_order))
+        .route("/proof/agent/{account}/{agent}", get(proof_agent))
         .route("/epochs", get(epochs))
         .route("/account/{id}/orders", get(account_orders))
         .route("/account/{id}/trades", get(account_trades))

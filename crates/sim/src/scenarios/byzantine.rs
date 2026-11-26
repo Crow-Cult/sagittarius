@@ -138,7 +138,8 @@ impl Kind {
             | ConsensusMsg::StateVote(_)
             | ConsensusMsg::SnapshotRequest(_)
             | ConsensusMsg::SnapshotResponse(_)
-            | ConsensusMsg::SetChange(_) => Self::Sync,
+            | ConsensusMsg::SetChange(_)
+            | ConsensusMsg::Entries(_) => Self::Sync,
         }
     }
 

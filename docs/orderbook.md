@@ -327,11 +327,35 @@ Receipt v4 = … | 0x06 ‖ refusal u8      agent transaction: 0 UnknownAgent | 
 An applied agent transaction's receipt is `0x00` with its action results, as a
 transaction's.
 
-### Submission and lanes
+### Submission, mempool and gossip (W4.5, D-214)
 
-Mempools and gossip carry entries of kinds 2 and 3 with their kind byte (the node's
-submission route for them is W4.5's). A wallet action's lane is its wallet account's, an
-agent transaction's the pair (account, agent); each is sequenced by its own nonce (D-86).
+- **Submission.** `POST /entry` with `{"entry": "<hex>"}`: the whole payload entry, kind
+  byte first. The node checks it off its event loop (D-107) and refuses one that does not
+  decode or whose signature does not verify before it reaches the mempool. It answers as
+  `POST /tx` does (`id`, `admitted` or `known`), and `GET /tx/{id}` finds either kind by
+  its ID (`wallet_action_id`, `agent_tx_id`).
+- **Lanes.** A wallet action's lane is its wallet account's, an agent transaction's the
+  pair (account, agent); each is sequenced by its own nonce, with the mempool's bounds,
+  eviction and expiry (D-86, D-110, D-143) applying to them as to transactions. The
+  mempool, a core crate, does not decode them: the node gives it the exchange's rules
+  through `EntryRules` (`sagittarius-types`), which name an entry's ID, lane and nonce,
+  give the lane's committed nonce, and check the signature.
+- **Refused before the signature.** An agent transaction whose agent is not approved
+  (approval not yet committed, or revoked), was approved again since, or expired by the
+  latest executed block's time, and one whose body holds anything but places and cancels.
+  A client therefore waits for its approval to commit before its agent trades.
+- **Gossip.** Kinds 2 and 3 travel in their own message, `ConsensusMsg::Entries` (tag
+  `0x0C`, version 4 only), with their kind byte, admitted by the same rules and never
+  forwarded (D-87); one entry that does not decode or verify drops the message and mutes
+  its peer for a minute (D-146). Agent signatures are checked as a batch into the
+  signature cache before the event loop sees them.
+- **Proposals.** Reaped entries keep their kind byte; a block's entries move their lanes
+  as transactions move theirs (D-144); a lane whose agent is gone or expired is dropped
+  from the mempool after the block that ends it.
+- **Reads.** `GET /account/{id}` lists the account's `agents` (key, name, approval,
+  `expires_at`, nonce). `GET /proof/agent/{account}/{agent}` proves an agent's record, or
+  its absence, against the newest certified tree, as `/proof/account` does (D-205).
+- **Fills.** An agent's fills are the wallet account's in `/account/{id}/trades` (D-133).
 
 ### Domains
 
@@ -455,8 +479,9 @@ certified height by keeping a clone (E8.4).
 - **Proven to clients.** The node keeps the tree at each certified height until its
   commitment 2 certificate forms, then the newest certified one, and proves an account's
   nonce and balances and an order by ID from it (D-205): `/proof/account/{id}`,
-  `/proof/order/{market}/{h.t.a}`. The element keys are `element::nonce_key`,
-  `balance_key` and `order_key`.
+  `/proof/order/{market}/{h.t.a}`, and from version 4 an agent's record,
+  `/proof/agent/{account}/{agent}` (D-214). The element keys are `element::nonce_key`,
+  `balance_key`, `order_key` and `agent_key`.
 - **Verified in the browser.** The SDK's `LightClient` (E8.5, D-198) starts from the
   genesis configuration that `/api/chain` serves, follows the epoch links to the current
   set, and checks each proof answer: the commitment 2 certificate under the set of the
@@ -522,7 +547,7 @@ against a state certificate. On a key-value chain they answer 404.
 | `GET /markets` | Assets (ID, symbol, decimals) and markets (lot size, tick value, minimum, fees) |
 | `GET /book/{market}?depth=N` | `[price, lots]` levels per side, best first; default 50, at most 1,000 |
 | `GET /order/{height}/{tx}/{action}` | The resting order, or 404 `not resting` |
-| `GET /account/{id}` | Balances (available, locked), nonce, open-order count |
+| `GET /account/{id}` | Balances (available, locked), nonce, open-order count; from version 4 its agents (D-214) |
 | `GET /account/{id}/orders?after=H.T.A&limit=N` | Resting orders, oldest first; `next` while more remain |
 | `GET /account/{id}/trades?limit=N` | The account's newest fills, as taker or maker |
 | `GET /trades/{market}?after=CURSOR&limit=N` | Fills after the cursor in chain order, or the newest; `next` and `truncated` |

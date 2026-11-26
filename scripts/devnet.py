@@ -680,9 +680,10 @@ def main():
                         help="no checks: run four validators, write their endpoints to FILE")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
-    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3"],
+    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3", "4"],
                         help="the genesis protocol version (default: the node's, 3 on the "
-                             "exchange and 2 on key-value; D-174, D-207)")
+                             "exchange and 2 on key-value; D-174, D-207; 4 adds wallet "
+                             "accounts, D-212)")
     parser.add_argument("--light-client", action="store_true",
                         help="version 3: check every node with the SDK's light client (D-198)")
     args = parser.parse_args()

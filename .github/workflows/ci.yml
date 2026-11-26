@@ -57,6 +57,8 @@ jobs:
       - run: python3 scripts/devnet.py --light-client
       # Version 2 chains stay valid: commitment 1 alone (D-174).
       - run: python3 scripts/devnet.py --protocol-version 2
+      # W4.5 (D-214): wallet accounts' protocol version, opt-in until W4 closes.
+      - run: python3 scripts/devnet.py --protocol-version 4
       # D-97: the baseline harness keeps working (no targets judged in CI).
       - run: python3 scripts/bench.py --smoke
 
