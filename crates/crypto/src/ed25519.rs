@@ -144,8 +144,18 @@ pub(crate) fn verify_digest(
     digest: &[u8; 32],
     signature: &[u8; 64],
 ) -> Result<(), VerifyError> {
+    verify_message_bytes(key, digest, signature)
+}
+
+/// The single ZIP-215 check of `signature` on any message: a digest, or the
+/// bytes a Solana wallet signed (D-212).
+pub(crate) fn verify_message_bytes(
+    key: &Key,
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), VerifyError> {
     key.reference
-        .verify(&Signature::from_bytes(signature), digest)
+        .verify(&Signature::from_bytes(signature), message)
         .map_err(|_| VerifyError::BadSignature)
 }
 

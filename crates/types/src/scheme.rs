@@ -75,6 +75,34 @@ pub trait Verifier: Clone {
     }
 }
 
+/// The checks of signatures made by wallets of other chains (W4, D-209,
+/// D-212, D-213): Ethereum's secp256k1 recovery over a Keccak-256 digest, and
+/// Ed25519 over the exact message bytes a Solana wallet signed. Only the
+/// exchange needs them; consensus and transactions keep [`Verifier`].
+pub trait WalletVerifier: Clone {
+    /// Keccak-256 as Ethereum uses it (not SHA3-256).
+    fn keccak256(&self, bytes: &[u8]) -> [u8; 32];
+
+    /// The Ethereum address that signed `digest`, from `r ‖ s ‖ v`. Refused:
+    /// `r` or `s` outside `[1, n − 1]`, `s` above `n / 2` (the malleable
+    /// twin), `v` other than 27 or 28, and a point that does not recover.
+    fn recover_ethereum(
+        &self,
+        digest: &[u8; 32],
+        signature: &[u8; 65],
+    ) -> Result<[u8; 20], SignatureError>;
+
+    /// Ed25519 by `key` over `message` itself, not a domain digest, under the
+    /// same ZIP-215 rules as [`Verifier::verify`] (D-137), small-order keys
+    /// refused.
+    fn verify_message(
+        &self,
+        key: &PublicKeyBytes,
+        message: &[u8],
+        signature: &SignatureBytes,
+    ) -> Result<(), SignatureError>;
+}
+
 /// Signs the digest of `statement` in `domain`.
 ///
 /// This is the raw capability. Consensus signs votes, timeouts, and proposals

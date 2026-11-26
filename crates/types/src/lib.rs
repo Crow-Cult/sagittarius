@@ -59,7 +59,7 @@ pub use primitives::{
     SignatureBytes, TimerId, TxId, ValidatorId, VotingPower,
 };
 pub use quorum::{quorum_threshold, weak_quorum_threshold};
-pub use scheme::{Hasher, SignatureCheck, SignatureError, Signer, Verifier};
+pub use scheme::{Hasher, SignatureCheck, SignatureError, Signer, Verifier, WalletVerifier};
 pub use state_cert::{
     CERTIFY_EVERY, COMMITMENT_LTHASH, COMMITMENT_TREE, EpochLink, MAX_EPOCH_LINKS,
     MAX_SNAPSHOT_BYTES, SnapshotOffer, SnapshotRequest, SnapshotResponse, StateCertificate,

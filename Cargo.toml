@@ -47,6 +47,10 @@ ed25519-dalek = "2.2"
 ed25519-zebra = { version = "4.2", default-features = false }
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "precomputed-tables"] }
 sha2 = { version = "0.10", default-features = false }
+# D-213: wallet checks (W4, D-209). secp256k1 public-key recovery only, no
+# signing on chain and no `std` (which would pull getrandom into a core crate).
+k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha3 = { version = "0.12", default-features = false }
 proptest = "1.7"
 # D-88: the devnet submission endpoint (HTTP/1.1, JSON); node runtime only.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }

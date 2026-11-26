@@ -1129,6 +1129,25 @@ sell, an IOC's end ignored, resting orders listed as closed, a market order sent
 good-till-cancel, no "Cancel rest", and either cut-history signal ignored. The last two
 survived the first run, when no test showed a cut history; the "≥" test was added for them.
 
+## W4 coverage
+
+### Specification (W4.2)
+
+| Requirement | Evidence |
+| --- | --- |
+| The reference's own primitives match published values | `tools/vectors/gen.py --check` (in CI): its Keccak-256 reproduces FIPS 202's empty-message digest, its secp256k1 EIP-155's example address, and its EIP-712 encoder and RFC 6979 signer EIP-712's Mail example (domain separator, struct hash, digest and the published signature) before any vector is written. |
+| Every vector gets the verdict its name claims | The same script decodes and checks each wallet action and agent signature in `crates/orderbook/tests/vectors/wallets.txt` (44 entries): valid entries pass; a high `s`, another chain, another address, a name with a newline and a raw-text signature claimed as the envelope are refused. Four mutants of those checks, each caught. |
+
+### Crypto (W4.3)
+
+| Requirement | Evidence |
+| --- | --- |
+| Ethereum wallet actions recover their wallet's address (D-212, D-213) | `crypto/tests/wallets::ethereum_approvals_and_revocations_recover_the_wallets_address` (the vectors' approval and revocation); `crypto/tests/wallets::ethereum_forgeries_do_not_recover_the_named_address` (high `s`, another chain, another address). |
+| Only one encoding of a signature is accepted, and only `v` 27 or 28 | `crypto/tests/wallets::eip712s_published_example_recovers_its_signer_and_refuses_its_twins`: EIP-712's published signature recovers its signer; its high-`s` twin, `v` in {0, 1, 26, 29, 35, 255}, and a zero or out-of-range `r` or `s` are refused; the other parity recovers another key. |
+| Keccak is Ethereum's, not SHA3-256 | `crypto::wallet::tests::keccak_is_ethereums_not_sha3`; `crypto/tests/wallets::keccak_rebuilds_the_typed_data_domain_separator`. |
+| Solana signatures verify over exactly the bytes the format names | `crypto/tests/wallets::solana_signatures_verify_over_the_envelope_or_the_raw_text_as_named` (the off-chain envelope rebuilt byte for byte; each signature only under its own format); `crypto/tests/wallets::small_order_wallet_keys_are_refused`. |
+| No I/O or randomness reaches the core crates | `scripts/check_core_deps.py` (`k256` without `std`, so no `getrandom`); `cargo deny check` (advisories, licences, sources; five new duplicate versions warned, D-213). |
+
 ## Simulator contract
 
 ```text
