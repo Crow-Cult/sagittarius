@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: M0 to M5 complete. The [protocol](protocol.md) is specified and its
+Status (2026-11-26): M0 to M6 and M8 complete; W1 to W3 done; M7 in progress; W4 next, then M9 to M12; T1 in the backlog; leverage in Later. M0 to M5 complete. The [protocol](protocol.md) is specified and its
 safety rules pass the TLC model check in `spec/tla/`. The domain types, genesis,
 crypto adapters, contracts, and test kit are implemented in `sagittarius-types`,
 `sagittarius-crypto`, `sagittarius-config`, and `sagittarius-testkit`; the exit
@@ -13,7 +13,7 @@ block tree (E2.3), the consensus reducer (E2.4), and the protocol trace tests
 simulator (E3.1 to E3.3), the scenario matrix and assertions (E3.5), and the demo
 (E3.6) are in `sagittarius-sim`, and the toy executor (E3.4) in
 `sagittarius-execution`; the evidence is the [M3 acceptance report](m3-acceptance.md)
-and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. M5 is complete: the order-book engine (E5.2) and its executor (E5.3) are in `sagittarius-orderbook`, state certificates and certified checkpoint sync (E5.4) and reads (E5.5) in the node, and ZIP-215 signatures with batch verification (E5.6) in `sagittarius-crypto`; the evidence is the [M5 exit gate](verification.md#m5-exit-gate). M6 is complete: version 2 headers with block timestamps (E6.2), set changes in execution (E6.3), one reducer per epoch with sync, followers and checkpoint proofs across epochs (E6.4), and set-change submission, simulator membership scenarios and a devnet where a validator joins and one leaves (E6.5), checked against `spec/tla/Epochs.tla`; version 2 is the default for new chains, and the evidence is the [M6 exit gate](verification.md#m6-exit-gate). Epics, tasks, and subtasks are tracked in [planning](planning.md).
+and the [M3 coverage map](verification.md#m3-exit-gate). M4 is complete: the authenticated transport (E4.1) is in `sagittarius-network`, durable storage (E4.2) in `sagittarius-storage`, the node runtime with sync and recovery (E4.3) in `sagittarius-node`, and the mempool (E4.4) in `sagittarius-mempool` with gossip and an HTTP endpoint in the node. The `sagittarius-node` binary and the local devnet (E4.5) run four validator processes with a killed and restarted node in CI. The performance baseline (E4.6) is in [`m4-baseline.md`](m4-baseline.md); its two misses were fixed by an incremental state root and executor checkpoints (E4.7) and leader reputation (E4.8), and every target is now met. M5 is complete: the order-book engine (E5.2) and its executor (E5.3) are in `sagittarius-orderbook`, state certificates and certified checkpoint sync (E5.4) and reads (E5.5) in the node, and ZIP-215 signatures with batch verification (E5.6) in `sagittarius-crypto`; the evidence is the [M5 exit gate](verification.md#m5-exit-gate). M6 is complete: version 2 headers with block timestamps (E6.2), set changes in execution (E6.3), one reducer per epoch with sync, followers and checkpoint proofs across epochs (E6.4), and set-change submission, simulator membership scenarios and a devnet where a validator joins and one leaves (E6.5), checked against `spec/tla/Epochs.tla`; version 2 is the default for new chains, and the evidence is the [M6 exit gate](verification.md#m6-exit-gate). M8 is complete: the browser verifies its account against certified roots, and new exchange chains are protocol version 3 (D-207); the evidence is the [M8 coverage](verification.md#m8-coverage). Epics, tasks, and subtasks are tracked in [planning](planning.md).
 Milestones are ordered by dependency; no calendar estimates or performance claims
 are assumed.
 
@@ -149,6 +149,8 @@ Exit gate: a browser user on the devnet creates a key, gets funds, places and ca
 orders, and sees fills and balances agree with every node; the SDK matches every
 golden vector it covers, in CI.
 
+Status (2026-11-24): met; the end-to-end suite is a required check (D-196).
+
 ## M7 — Architecture decision records and team workflow
 
 Depends on M6. The single decision log (`docs/decisions.md`, over 150 decisions) keeps
@@ -165,6 +167,106 @@ what enforces it, and the agreed share of code-visible decisions is enforced by 
 scripts; the advisory review's precision and recall are measured and it runs on pull
 requests; a contributor new to the codebase completes an ADR and a pull request using
 only the documentation.
+
+Status (2026-11-26): in progress. E7.1 to E7.3 done; E7.4 waits for calibration; E7.5
+is built and waits for the repository rulesets.
+
+## W2 — Landing page
+
+Depends on W1; before M8. A landing page in the web app that explains Sagittarius with
+live data from the devnet, in its own route group so it can move to its own site.
+
+Exit gate: the landing passes the same end-to-end and accessibility checks, works with
+the node down, and moving its folder out leaves the app building.
+
+Status (2026-11-24): met (D-200, D-201).
+
+## M8 — Verified state in the browser
+
+Depends on M7's steps and W2. The browser verifies its account's balances, nonce and
+resting orders against a state root certified by the current validator set, which it
+learns from genesis through epoch links (D-197 to D-199): a binary sparse Merkle tree
+(D-202), certified by protocol version 3 (D-203), with proofs served by nodes (D-205)
+and a light client in the SDK.
+
+Exit gate: on the devnet, the browser shows its account's values verified against the
+current set's certified root, learnt from genesis, and the end-to-end suite catches a
+lying node in CI.
+
+Status (2026-11-25): met; version 3 is the exchange's default (D-207); see the
+[M8 coverage](verification.md#m8-coverage).
+
+## W3 — Partial fills on the screens
+
+Depends on M8. Show what the engine already does (D-113): how far each order filled, its
+fills and fees, market orders within a slippage bound, sizing from the balance, and
+closed orders (D-208). No protocol change.
+
+Exit gate: a partial fill is visible end to end, in the screens and the end-to-end
+suite.
+
+Status (2026-11-26): met; see [partial fills](verification.md#partial-fills-w3).
+
+## W4 — Wallet connection
+
+Depends on W3. Traders connect an existing wallet, Ethereum and Solana first, instead
+of a key made in the browser. Its decisions come first: how a wallet's key signs
+Sagittarius transactions or binds to an account, how assets reach the chain, and which
+wallet libraries are trusted.
+
+Exit gate: decided in W4's decisions epic.
+
+## T1 — Public testnet
+
+In the backlog (2026-11-26) until hosting is decided after comparing cloud services.
+Validators in several regions, the app and faucet deployed, metrics and alerts.
+
+Exit gate: a week of uptime with a published report, and the web app trading on it.
+
+## M9 — Accountability: evidence, stake and slashing
+
+Depends on M6 and W4. A validator that signs two conflicting statements in one slot is
+caught: the evidence keeps both signed statements, verifies both against that epoch's
+set and is persisted before it is acted on (the verification review's required case);
+it is committed, the validator is slashed by rule and leaves the next set. Decides what
+stake is, the offences, the penalties and the unbonding delay first.
+
+Exit gate: an equivocating validator is caught in the simulator and on the devnet, its
+evidence committed, slashed and removed from the next set; no honest validator is
+slashed under crashes, restarts and partitions.
+
+## M10 — Token economics
+
+Depends on M9. Whether there is a native token, its supply and issuance, validator
+rewards and their sources, where fees go, minimum stake and delegation. Economic,
+product and legal decisions come before protocol ones.
+
+Exit gate: the economics documented with their assumptions and reviewed legally;
+rewards and fees distributed by rule, conserved and equal on every node.
+
+## M11 — Aggregate or threshold signatures
+
+Depends on M4 and M8. Certificates carry one signature per signer (D-25); a new proof
+tag carries one aggregate, in a new protocol version, verified by nodes and by the
+browser's light client.
+
+Exit gate: nodes and the browser verify the new certificates, golden vectors pass in
+Rust and TypeScript, TLC still passes, and the baseline is re-measured with certificate
+size and verification cost.
+
+## M12 — Separate data availability
+
+Depends on M4 and M11. Payloads are batched inline by the leader and voted on only when
+held in full (D-03, D-18); a DAG or digest mode in a new protocol version lifts the
+leader's bandwidth bound.
+
+Exit gate: the new voting rule passes TLC, the chain stays safe and live when data is
+withheld, and measured throughput exceeds the inline mode's.
+
+## Later
+
+Leverage and perpetual markets: margin, funding, liquidation and oracle requirements
+(D-21 left them out of the first version). Decided after W4.
 
 ## First implementation backlog
 

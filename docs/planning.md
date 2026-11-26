@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-26. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is next. T1, the public testnet, is in the backlog until hosting is chosen; leverage is decided after W4. This document
+Status: updated 2026-11-26. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is next. T1, the public testnet, is in the backlog until hosting is chosen. After W4 come M9 accountability (evidence and slashing), M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -40,7 +40,11 @@ decisions log.
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
 | W4 | Wallet connection: Ethereum and Solana first | Planned (2026-11-26) | Decided in W4.1 |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| Later | Leverage and perpetuals (decided after W4), aggregate signatures, staking, separate data availability | Not planned | Each needs its own protocol or configuration decision |
+| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | Planned (2026-11-26) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
+| M10 | Token economics (after M9) | Planned (2026-11-26) | Supply, rewards and fees decided, documented with their assumptions and reviewed legally; rewards and fees distributed by rule and conserved, equal on every node |
+| M11 | Aggregate or threshold signatures (after M10) | Planned (2026-11-26) | Certificates of a new protocol version, verified by nodes and the browser, with golden vectors; certificate size and verification cost measured against the baseline |
+| M12 | Separate data availability (after M11) | Planned (2026-11-26) | Throughput no longer bounded by the leader's bandwidth, measured; the new voting rule model-checked; the chain stays safe and live when a leader or batch holder withholds data |
+| Later | Leverage and perpetual markets | Not planned; decided after W4 | Needs its own decisions: margin, funding, liquidation, oracle |
 
 ```mermaid
 flowchart LR
@@ -59,6 +63,16 @@ flowchart LR
     M5 --> W1[W1 trading web app]
     M6 -.-> W1
     M6 --> M7[M7 ADRs and team workflow]
+    W1 --> W2[W2 landing]
+    M7 --> M8[M8 verified state in the browser]
+    W2 --> M8
+    M8 --> W3[W3 partial fills]
+    W3 --> W4[W4 wallets]
+    W4 --> M9[M9 evidence and slashing]
+    M9 --> M10[M10 token economics]
+    M10 --> M11[M11 aggregate signatures]
+    M11 --> M12[M12 separate data availability]
+    W4 -.-> LEV[Later: leverage]
 ```
 
 The simulator scheduler and the toy executor depend only on M1 types, so they can
@@ -160,7 +174,11 @@ In order, the work that unblocks the most:
 38. ~~W3, partial fills on the screens.~~ Done (2026-11-26, D-208): fill progress and fills
     per order, market orders within a slippage bound, sizing from the balance, order history.
 39. W4, wallet connection, Ethereum and Solana first: next, starting with its decisions.
-    Leverage is decided after W4, on that foundation.
+    Leverage is decided after W4, on that foundation, and stays in Later until then.
+40. After W4, the protocol milestones from Later, in this order (decided 2026-11-26): M9
+    accountability (equivocation evidence, stake and slashing), M10 token economics, M11
+    aggregate or threshold signatures, M12 separate data availability. Each starts with its
+    decisions; tasks are broken down then.
 
 ---
 
@@ -1534,6 +1552,131 @@ Done when: the testnet has run a week with its report published, and the web app
 
 ---
 
+## M9 — Accountability: evidence, stake and slashing (planned)
+
+Today a validator that signs two conflicting votes or proposals is tolerated (safety holds
+while Byzantine power stays below a third of each epoch's set) but never caught or punished,
+and power is whatever the outgoing set signs into the next one (D-149). M9 makes misbehaviour
+provable and costly, before any value rides on the chain. Depends on M6 (epochs, set
+changes) and W4. Owner: protocol and backend.
+
+### E9.1 Decisions
+
+- [ ] Stake: whether a validator's power comes from an on-chain bonded balance or stays as
+      set by quorum-signed set changes with stake as collateral; which asset; the unbonding
+      delay, at least as long as evidence can be submitted.
+- [ ] Offences: two conflicting votes, proposals or timeouts in one slot; conflicting
+      epoch-change proofs signed by a past set (the gap noted in
+      [protocol](protocol.md#fault-assumption-across-epochs)); whether being offline is an
+      offence or only grounds for removal.
+- [ ] Penalties: how much is slashed, burnt or paid to the reporter; removal from the next
+      set, automatic or through D-149's signed set change.
+- [ ] Evidence on chain: its payload entry kind and protocol version, and how old evidence
+      may be.
+
+### E9.2 Evidence
+
+- [ ] The verification review's required case (2026-11-10): evidence that one validator
+      signed two conflicting votes or proposals in one slot keeps both signed statements,
+      verifies both signatures against that epoch's set, refuses identical statements and
+      different slots, and is persisted before it is acted on.
+- [ ] Nodes detect conflicting statements, persist them, gossip the evidence and propose it.
+
+### E9.3 Stake and slashing in execution
+
+- [ ] Bond and unbond with the decided delay; power of the next set from stake, if decided.
+- [ ] Slashing applied deterministically from committed evidence; the offender leaves the
+      next set; balances conserved under the slashing rule.
+
+### E9.4 Verification
+
+- [ ] Simulator scenarios: an equivocating validator caught and slashed across an epoch
+      boundary; honest validators never slashed under crashes, restarts and partitions (the
+      crash-safe signing journal, D-04, is what keeps them from signing twice).
+- [ ] The model extended if the decisions change what the safety argument assumes.
+
+Done when: an equivocating validator is caught in the simulator and on the devnet, its
+evidence is committed, it is slashed by rule and leaves the next set, and no honest validator
+is slashed in any scenario.
+
+---
+
+## M10 — Token economics (planned)
+
+What the chain's own economy is. Fees are paid today in the asset received (D-115); M10
+decides what secures the chain and what validators earn. These are product, economic and
+legal decisions before they are protocol ones. Depends on M9. Owner: product, with protocol.
+
+### E10.1 Decisions
+
+- [ ] A native token or none: if one, its supply and issuance; if none, what stake is
+      held in.
+- [ ] Validator rewards and their sources (fees, issuance), and where the exchange's fees go.
+- [ ] Minimum stake, the set's size within the 128-signer bitmap (D-25), and delegation.
+- [ ] A legal review in the jurisdictions concerned before any public token.
+
+### E10.2 Execution and screens
+
+- [ ] Rewards and fee distribution in execution, conserved and equal on every node.
+- [ ] Staking and rewards in the SDK and the web app, if delegation is decided.
+
+Done when: the economics are documented with their assumptions and reviewed legally, and
+rewards and fees are distributed by rule, conserved and equal on every node.
+
+---
+
+## M11 — Aggregate or threshold signatures (planned)
+
+A certificate today carries one Ed25519 signature per signer in bitmap order (D-25), so its
+size and verification cost grow with the set; the browser verifies them too (M8). A new
+proof tag replaces them with one aggregate. Depends on M4 and M8. Owner: protocol, with
+frontend for the light client.
+
+### E11.1 Decisions
+
+- [ ] Aggregate multi-signatures (for example BLS12-381 with proofs of possession, keeping
+      the signer bitmap) or threshold signatures (a key generation per epoch).
+- [ ] Which certificates change: quorum and timeout certificates, state certificates, epoch
+      links; the protocol version that carries them.
+- [ ] Libraries, their audits, and verification in the browser (size and speed in WASM).
+
+### E11.2 Implementation
+
+- [ ] The crypto adapter, golden vectors and the new proof tag; mixed versions refused.
+- [ ] Certificates in consensus behind the new protocol version; the SDK light client
+      verifies them.
+
+Done when: nodes and the browser verify the new certificates, the vectors pass in Rust and
+TypeScript, TLC still passes, and the baseline is re-measured with certificate size and
+verification cost reported.
+
+---
+
+## M12 — Separate data availability (planned)
+
+A leader batches payloads inline and validators vote only with the full payload (D-03,
+D-18), so throughput is bounded by the leader's bandwidth. D-18 leaves a DAG or digest mode
+to a later protocol version. Depends on M4 and M11 (availability certificates are cheaper
+aggregated). Owner: protocol and backend.
+
+### E12.1 Decisions
+
+- [ ] A DAG of batches with availability certificates, or digests of batches held by
+      workers; what a validator must hold before it votes, replacing D-03's rule.
+- [ ] Sync, checkpoints and garbage collection of batches; the protocol version.
+
+### E12.2 Implementation and verification
+
+- [ ] The new mode behind its protocol version; the safety model extended to its voting
+      rule and checked by TLC.
+- [ ] Simulator scenarios where a leader or batch holder withholds data.
+- [ ] The baseline re-measured beyond one leader's bandwidth.
+
+Done when: the new voting rule passes TLC, the chain stays safe and live when data is
+withheld, and measured throughput exceeds the inline mode's.
+
+---
+
 ## Later
 
 Each item needs its own decision and verification evidence before work starts.
@@ -1541,6 +1684,3 @@ Each item needs its own decision and verification evidence before work starts.
 | Epic | Depends on | Note |
 | --- | --- | --- |
 | Leverage and perpetual markets | M5, W4 | Margin, funding, liquidation, oracle. Decided after W4 (2026-11-26). |
-| Aggregate or threshold signatures | M4 | New proof tag (D-25); QC size and verification cost. |
-| Separate data availability (DAG or digests) | M4 | New protocol version (D-18). |
-| Staking, slashing, token economics | M6 | Out of MVP scope (architecture). Required case from the verification review (2026-11-10): evidence that one validator signed two conflicting votes or proposals in one slot keeps both signed statements, verifies both signatures against that epoch's set, refuses identical statements and different slots, and is persisted before it is acted on. |
