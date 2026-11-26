@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sagittarius_execution::{LtHash16, StateTree};
-use sagittarius_types::{AccountId, Decode, DecodeError, DecodeLimits, Encode, Hasher, Reader};
+use sagittarius_types::{
+    AccountId, Decode, DecodeError, DecodeLimits, Encode, Hasher, PublicKeyBytes, Reader,
+};
 
 use crate::action::{Action, Phase};
 use crate::book::{Ladder, Resting};
@@ -16,12 +18,16 @@ use crate::config::{Config, Market, fee};
 use crate::element;
 use crate::receipt::{ActionResult, End, Fill, Reason};
 use crate::types::{AssetId, MarketId, OrderId, Side, Tif};
+use crate::wallet::{AGENT_LIFETIME_MS, AgentRecord, MAX_AGENTS, WalletOutcome, valid_name};
 
 /// Snapshot format version (D-100; version 1 is the toy executor's).
 pub const SNAPSHOT_VERSION: u8 = 2;
 /// The same contents followed by the system section, on protocol version 2
 /// chains (D-164; version 3 is the toy executor's).
 pub const SNAPSHOT_VERSION_SYSTEM: u8 = 4;
+/// The contents, the agents, then the system section, on protocol version 4
+/// chains (D-212).
+pub const SNAPSHOT_VERSION_AGENTS: u8 = 5;
 
 const SUPPLY_BOUND: &str = "supply bounds every balance";
 
@@ -69,6 +75,7 @@ enum Key {
     Balance(AccountId, AssetId),
     Supply(AssetId),
     Order(OrderId),
+    Agent(AccountId, PublicKeyBytes),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +90,8 @@ pub struct Exchange {
     /// Resting orders by owner (D-132): a read index, not part of the state
     /// root.
     by_owner: BTreeSet<(AccountId, OrderId)>,
+    /// Agent keys of wallet accounts (D-209, D-212), version 4.
+    agents: BTreeMap<(AccountId, PublicKeyBytes), AgentRecord>,
     acc: LtHash16,
     /// The commitment version 2 tree over the same elements (D-202,
     /// D-204), updated with the accumulator.
@@ -107,6 +116,7 @@ impl Exchange {
             index: BTreeMap::new(),
             open: BTreeMap::new(),
             by_owner: BTreeSet::new(),
+            agents: BTreeMap::new(),
             acc: LtHash16::default(),
             tree: StateTree::new(),
             dirty: BTreeMap::new(),
@@ -238,6 +248,19 @@ impl Exchange {
             .unwrap_or_default()
     }
 
+    /// `agent`'s record for `account`, expired or not.
+    pub fn agent(&self, account: &AccountId, agent: &PublicKeyBytes) -> Option<&AgentRecord> {
+        self.agents.get(&(*account, *agent))
+    }
+
+    /// An account's agents, by key.
+    pub fn agents_of(&self, account: &AccountId) -> Vec<(PublicKeyBytes, AgentRecord)> {
+        self.agents
+            .range(agent_range(account))
+            .map(|((_, k), r)| (*k, r.clone()))
+            .collect()
+    }
+
     /// The multiset hash of every element, as of the last commit.
     pub fn accumulator(&self) -> &LtHash16 {
         &self.acc
@@ -265,6 +288,73 @@ impl Exchange {
         self.touch(Key::Nonce(account));
         let nonce = self.nonces.entry(account).or_insert(0);
         *nonce = nonce.checked_add(1).expect("nonces never reach u64::MAX");
+    }
+
+    /// Approves `agent` for `account` at block time `now` (D-212): the
+    /// account's expired agents go first; an agent already approved is
+    /// replaced; otherwise `MAX_AGENTS` live agents refuse a new one.
+    pub fn approve_agent(
+        &mut self,
+        account: AccountId,
+        agent: PublicKeyBytes,
+        approval: u64,
+        name: Vec<u8>,
+        now: u64,
+    ) -> WalletOutcome {
+        let expired: Vec<PublicKeyBytes> = self
+            .agents
+            .range(agent_range(&account))
+            .filter(|(_, r)| r.expires_at <= now)
+            .map(|((_, k), _)| *k)
+            .collect();
+        for key in expired {
+            self.touch(Key::Agent(account, key));
+            self.agents.remove(&(account, key));
+        }
+        if !self.agents.contains_key(&(account, agent))
+            && self.agents.range(agent_range(&account)).count() >= MAX_AGENTS
+        {
+            return WalletOutcome::TooManyAgents;
+        }
+        self.touch(Key::Agent(account, agent));
+        self.agents.insert(
+            (account, agent),
+            AgentRecord {
+                approval,
+                expires_at: now.saturating_add(AGENT_LIFETIME_MS),
+                nonce: 0,
+                name,
+            },
+        );
+        WalletOutcome::Approved
+    }
+
+    /// Removes `agent`'s record for `account`.
+    pub fn revoke_agent(&mut self, account: AccountId, agent: PublicKeyBytes) -> WalletOutcome {
+        if !self.agents.contains_key(&(account, agent)) {
+            return WalletOutcome::UnknownAgent;
+        }
+        self.touch(Key::Agent(account, agent));
+        self.agents.remove(&(account, agent));
+        WalletOutcome::Revoked
+    }
+
+    /// Advances an approved agent's nonce by one (admission).
+    ///
+    /// # Panics
+    ///
+    /// If the agent has no record, which admission checks first, or at
+    /// `u64::MAX`.
+    pub fn advance_agent_nonce(&mut self, account: AccountId, agent: PublicKeyBytes) {
+        self.touch(Key::Agent(account, agent));
+        let record = self
+            .agents
+            .get_mut(&(account, agent))
+            .expect("admission found the agent");
+        record.nonce = record
+            .nonce
+            .checked_add(1)
+            .expect("nonces never reach u64::MAX");
     }
 
     /// Applies a block's admitted transactions in the D-112 phases and
@@ -731,6 +821,9 @@ impl Exchange {
             Key::Order(id) => self
                 .order(id)
                 .map(|o| element::order(o.market, id, &o.owner, o.side, o.price, o.remaining)),
+            Key::Agent(account, agent) => self.agents.get(&(account, agent)).map(|r| {
+                element::agent(&account, &agent, r.approval, r.expires_at, r.nonce, &r.name)
+            }),
         }
     }
 
@@ -805,6 +898,22 @@ impl Exchange {
         );
     }
 
+    /// The agents section of a version 4 snapshot (D-212): `u32`-counted in
+    /// key order, each its element without the tag.
+    ///
+    /// # Panics
+    ///
+    /// Never: an account holds at most `MAX_AGENTS`, accounts fit `u32`.
+    pub fn encode_agents(&self, out: &mut Vec<u8>) {
+        u32::try_from(self.agents.len())
+            .expect("state counts fit u32")
+            .encode(out);
+        for ((account, agent), r) in &self.agents {
+            let e = element::agent(account, agent, r.approval, r.expires_at, r.nonce, &r.name);
+            out.extend_from_slice(&e[1..]);
+        }
+    }
+
     /// Decodes [`Exchange::to_bytes`] for `config`, recomputes the
     /// accumulator, and checks every invariant ([`Exchange::audit`]). Only
     /// the canonical encoding is accepted.
@@ -838,6 +947,30 @@ impl Exchange {
         config: Config,
         hasher: &impl Hasher,
         r: &mut Reader<'_>,
+    ) -> Result<Self, DecodeError> {
+        Self::decode_sections(config, hasher, r, false)
+    }
+
+    /// [`Exchange::decode_contents`] followed by the agents section of a
+    /// version 4 snapshot ([`Exchange::encode_agents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Exchange::from_bytes`], and for agents out of order, with an
+    /// invalid name, or more than `MAX_AGENTS` to an account.
+    pub fn decode_with_agents(
+        config: Config,
+        hasher: &impl Hasher,
+        r: &mut Reader<'_>,
+    ) -> Result<Self, DecodeError> {
+        Self::decode_sections(config, hasher, r, true)
+    }
+
+    fn decode_sections(
+        config: Config,
+        hasher: &impl Hasher,
+        r: &mut Reader<'_>,
+        agents: bool,
     ) -> Result<Self, DecodeError> {
         let mut s = Self::new(config);
         for _ in 0..r.seq_len()? {
@@ -900,6 +1033,25 @@ impl Exchange {
             }
             s.rest(market, side, id, owner, price, remaining);
         }
+        if agents {
+            for _ in 0..r.seq_len()? {
+                let account = AccountId::decode(r)?;
+                let agent = PublicKeyBytes::decode(r)?;
+                let record = AgentRecord {
+                    approval: u64::decode(r)?,
+                    expires_at: u64::decode(r)?,
+                    nonce: u64::decode(r)?,
+                    name: r.bytes()?.to_vec(),
+                };
+                if s.agents
+                    .last_key_value()
+                    .is_some_and(|(l, _)| *l >= (account, agent))
+                {
+                    return Err(DecodeError::Invalid("agents not canonical"));
+                }
+                s.agents.insert((account, agent), record);
+            }
+        }
         s.dirty.clear();
         s.acc = s.recompute(hasher);
         s.tree = s.recompute_tree(hasher);
@@ -923,6 +1075,11 @@ impl Exchange {
         }
         for &id in self.index.keys() {
             if let Some(e) = self.element(Key::Order(id)) {
+                acc.add(hasher, &e);
+            }
+        }
+        for &(account, agent) in self.agents.keys() {
+            if let Some(e) = self.element(Key::Agent(account, agent)) {
                 acc.add(hasher, &e);
             }
         }
@@ -963,6 +1120,11 @@ impl Exchange {
             self.index
                 .keys()
                 .filter_map(|&id| self.element(Key::Order(id))),
+        );
+        out.extend(
+            self.agents
+                .keys()
+                .filter_map(|&(account, agent)| self.element(Key::Agent(account, agent))),
         );
         out
     }
@@ -1046,6 +1208,16 @@ impl Exchange {
         if open != self.open {
             return Err("open counts disagree with resting orders");
         }
+        let mut agents: BTreeMap<AccountId, usize> = BTreeMap::new();
+        for ((account, _), r) in &self.agents {
+            if !valid_name(&r.name) {
+                return Err("an agent's name is not a valid name");
+            }
+            *agents.entry(*account).or_insert(0) += 1;
+        }
+        if agents.values().any(|&n| n > MAX_AGENTS) {
+            return Err("an account holds more agents than allowed");
+        }
         if self.by_owner.len() != self.index.len()
             || self
                 .by_owner
@@ -1056,6 +1228,11 @@ impl Exchange {
         }
         Ok(())
     }
+}
+
+/// Every key `(account, _)` of the agents map.
+fn agent_range(account: &AccountId) -> std::ops::RangeInclusive<(AccountId, PublicKeyBytes)> {
+    (*account, PublicKeyBytes::new([0; 32]))..=(*account, PublicKeyBytes::new([0xff; 32]))
 }
 
 fn limit_len(limit: u32) -> usize {

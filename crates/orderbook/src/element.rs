@@ -6,9 +6,11 @@
 //! 0x02 ‖ account [32] ‖ asset u32 ‖ available u64 ‖ locked u64     (non-zero balance)
 //! 0x03 ‖ asset u32 ‖ supply u64                                    (supply > 0)
 //! 0x04 ‖ market u32 ‖ OrderId ‖ owner [32] ‖ side u8 ‖ price u64 ‖ remaining u64
+//! 0x05 ‖ account [32] ‖ agent [32] ‖ approval u64 ‖ expires_at u64 ‖ nonce u64 ‖ name Bytes
+//!                                                                  (an agent, version 4)
 //! ```
 
-use sagittarius_types::{AccountId, Encode};
+use sagittarius_types::{AccountId, Encode, PublicKeyBytes, encode_bytes};
 
 use crate::types::{AssetId, MarketId, OrderId, Side};
 
@@ -16,6 +18,7 @@ pub const NONCE: u8 = 0x01;
 pub const BALANCE: u8 = 0x02;
 pub const SUPPLY: u8 = 0x03;
 pub const ORDER: u8 = 0x04;
+pub const AGENT: u8 = 0x05;
 
 /// The identity prefix of an element, its key in the commitment version 2
 /// tree (D-202): the tag and what names the item, not what it holds.
@@ -25,6 +28,7 @@ pub const ORDER: u8 = 0x04;
 /// balance: 0x02 ‖ account ‖ asset         (37 bytes)
 /// supply:  0x03 ‖ asset                   (5 bytes)
 /// order:   0x04 ‖ market ‖ OrderId        (19 bytes)
+/// agent:   0x05 ‖ account ‖ agent         (65 bytes)
 /// ```
 ///
 /// `None` if `element` is not one: an unknown tag, or nothing after the key.
@@ -34,6 +38,7 @@ pub fn key(element: &[u8]) -> Option<&[u8]> {
         BALANCE => 1 + 32 + 4,
         SUPPLY => 1 + 4,
         ORDER => 1 + 4 + 14,
+        AGENT => 1 + 32 + 32,
         _ => return None,
     };
     (element.len() > len).then(|| &element[..len])
@@ -59,6 +64,30 @@ pub fn order_key(market: MarketId, id: OrderId) -> Vec<u8> {
     let mut out = vec![ORDER];
     market.encode(&mut out);
     id.encode(&mut out);
+    out
+}
+
+/// The key of `agent`'s record for `account`, whether or not it exists.
+pub fn agent_key(account: &AccountId, agent: &PublicKeyBytes) -> Vec<u8> {
+    let mut out = vec![AGENT];
+    account.encode(&mut out);
+    agent.encode(&mut out);
+    out
+}
+
+pub fn agent(
+    account: &AccountId,
+    agent: &PublicKeyBytes,
+    approval: u64,
+    expires_at: u64,
+    nonce: u64,
+    name: &[u8],
+) -> Vec<u8> {
+    let mut out = agent_key(account, agent);
+    approval.encode(&mut out);
+    expires_at.encode(&mut out);
+    nonce.encode(&mut out);
+    encode_bytes(name, &mut out);
     out
 }
 
@@ -124,7 +153,13 @@ mod tests {
             Some(order_key(MarketId(1), id).as_slice())
         );
         assert_eq!(key(&supply(AssetId(1), 9)).map(<[u8]>::len), Some(5));
+        let k = PublicKeyBytes::new([9; 32]);
+        assert_eq!(
+            key(&agent(&a, &k, 1, 2, 3, b"Laptop")),
+            Some(agent_key(&a, &k).as_slice())
+        );
         assert_eq!(key(&[0x05, 0]), None);
+        assert_eq!(key(&[0x06, 0]), None);
         assert_eq!(key(&nonce_key(&a)), None, "a key alone is not an element");
     }
 }

@@ -1,7 +1,7 @@
 ---
 id: D-212
 title: Wallets sign EIP-712 typed data without a chain ID or one canonical Solana text in either of two envelopes; each agent has its own nonce bound to its approval; at most 8 agents with safe names
-status: proposed
+status: accepted
 date: 2026-11-26
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,11 @@ refines: [D-209, D-61, D-86, D-137, D-142]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - orderbook/tests/wallets::rust_matches_the_wallet_vectors
+  - orderbook/tests/wallets::rust_matches_the_agent_vectors
+  - orderbook/tests/wallets::keys_that_cannot_verify_do_not_decode
+  - orderbook/tests/wallets::before_version_4_wallet_entries_are_malformed
+  - orderbook/tests/wallets::snapshots_carry_the_agents_and_restore_the_same_root
 ---
 
 # D-212: Wallets sign EIP-712 typed data without a chain ID or one canonical Solana text in either of two envelopes; each agent has its own nonce bound to its approval; at most 8 agents with safe names
@@ -98,9 +102,22 @@ choices that change bytes on the wire or the security model:
 
 ## Confirmation
 
-Proposed until W4 implements it. Then:
-- `crates/orderbook/tests/vectors/wallets.txt`, recomputed by the Rust
-  tests;
-- the refusal tests for a high `s`, another chain, a forged name, another
-  approval, an expired agent and an agent's transfer;
-- the SDK's vector test.
+Accepted with W4.4 (2026-11-26).
+
+- **`orderbook/tests/wallets` recomputes every entry of
+  `crates/orderbook/tests/vectors/wallets.txt`** (from the independent
+  reference `tools/vectors/gen.py`):
+  - both wallets' account IDs;
+  - the EIP-712 digests;
+  - the Solana texts and envelope;
+  - each wallet action's and the agent transaction's encoding, ID and
+    signature;
+  - the agent record's element, tree key, path and leaf;
+  - the receipts;
+  - each forgery refused.
+- **The same tests also check:**
+  - a small-order agent key does not decode;
+  - entries of kinds 2 and 3 are `Malformed` before version 4;
+  - version 4 snapshots carry the agents and restore the same root, while
+    a tampered agent or the version 3 format is refused.
+- **The signature primitives** are D-213's tests.

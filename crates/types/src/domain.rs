@@ -32,10 +32,18 @@ pub enum Domain {
     StateLeaf,
     /// An inner node of the commitment version 2 tree (D-202).
     StateNode,
+    /// A wallet account's ID, from its scheme and address (D-209).
+    WalletAccountId,
+    /// A wallet action's ID (D-212).
+    WalletAction,
+    /// An agent transaction's ID (D-212).
+    AgentTransaction,
+    /// What an agent key signs (D-212).
+    AgentSignature,
 }
 
 impl Domain {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 24] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -56,6 +64,10 @@ impl Domain {
         Self::StateKey,
         Self::StateLeaf,
         Self::StateNode,
+        Self::WalletAccountId,
+        Self::WalletAction,
+        Self::AgentTransaction,
+        Self::AgentSignature,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -80,6 +92,10 @@ impl Domain {
             Self::StateKey => "sagittarius 2026-11-24 v0 state-key",
             Self::StateLeaf => "sagittarius 2026-11-24 v0 state-leaf",
             Self::StateNode => "sagittarius 2026-11-24 v0 state-node",
+            Self::WalletAccountId => "sagittarius 2026-11-26 v0 wallet-account-id",
+            Self::WalletAction => "sagittarius 2026-11-26 v0 wallet-action",
+            Self::AgentTransaction => "sagittarius 2026-11-26 v0 agent-transaction",
+            Self::AgentSignature => "sagittarius 2026-11-26 v0 agent-signature",
         }
     }
 }

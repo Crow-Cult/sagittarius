@@ -1148,6 +1148,28 @@ survived the first run, when no test showed a cut history; the "≥" test was ad
 | Solana signatures verify over exactly the bytes the format names | `crypto/tests/wallets::solana_signatures_verify_over_the_envelope_or_the_raw_text_as_named` (the off-chain envelope rebuilt byte for byte; each signature only under its own format); `crypto/tests/wallets::small_order_wallet_keys_are_refused`. |
 | No I/O or randomness reaches the core crates | `scripts/check_core_deps.py` (`k256` without `std`, so no `getrandom`); `cargo deny check` (advisories, licences, sources; five new duplicate versions warned, D-213). |
 
+### Execution (W4.4)
+
+| Requirement | Evidence |
+| --- | --- |
+| Rust agrees with the independent reference on every wallet vector (D-212) | `orderbook/tests/wallets::rust_matches_the_wallet_vectors` (account IDs, EIP-712 digests, Solana texts and envelope, encodings, IDs, signatures, forgeries refused); `orderbook/tests/wallets::rust_matches_the_agent_vectors` (the agent transaction's preimage, ID and encoding; the agent record's element, tree key, path and leaf; the receipts). |
+| Admission in block order: approvals, agents, refusals (D-209, D-212) | `orderbook/tests/wallets::the_vectors_run_through_admission_in_block_order`: an approval then its agent's bid in one block; another approval's transaction `OtherApproval`; each forgery `BadSignature` or `Malformed`; the same approval in the other Solana format `StaleNonce`; the record is the vector's element, in the tree; a transfer `NotPermitted` with the agent's nonce advanced; after revocation `UnknownAgent` and the element gone. |
+| Agents trade only, for their account, for 30 days by block time | `orderbook/tests/wallets::agents_expire_by_block_time_and_trade_only_for_their_account`: the order is the wallet account's and another agent of it cancels it; a mint `NotPermitted`; valid at `t + 30 days − 1 ms`, `Expired` at `t + 30 days`, nothing advanced. |
+| Re-approval starts fresh; replays stay dead | `orderbook/tests/wallets::re_approval_starts_fresh_and_old_transactions_stay_dead`: a transaction under a revoked approval is `OtherApproval` after re-approval; a used wallet action is `StaleNonce`; revoking an unknown agent `UnknownAgent`; a gapped agent nonce `GappedNonce`; a live, used agent re-approved gets a fresh record (nonce 0, a new expiry) and its next transaction under the old approval is `OtherApproval`. |
+| At most 8 live agents; expired ones make room | `orderbook/tests/wallets::an_account_holds_at_most_8_live_agents_and_expired_ones_make_room` (a ninth `TooManyAgents`, re-approving one already there allowed; after expiry a new one prunes them; both commitments recompute; the audit passes). |
+| Keys that cannot verify, and wallet entries before version 4, do not decode | `orderbook/tests/wallets::keys_that_cannot_verify_do_not_decode` (a small-order agent key, a truncated entry: `Malformed`, nothing advances); `orderbook/tests/wallets::before_version_4_wallet_entries_are_malformed`; `config::genesis::tests::rejects_each_class_of_invalid_genesis` (version 4 needs the exchange; 5 is unsupported). |
+| Version 4 snapshots carry the agents | `orderbook/tests/wallets::snapshots_carry_the_agents_and_restore_the_same_root`: format `0x05`, restored root and agents equal, the version 3 format and a tampered agent refused. Found by this test: the snapshot reader capped byte strings at 0 bytes, so a snapshot with agent names did not restore; it now allows the 32-byte names. |
+
+Mutants, 16, each caught: expired agents never pruned, a ninth agent allowed, an agent acting
+at its expiry instant, agents allowed to transfer, the approval unchecked or unsigned, the
+agent's nonce never advancing, weak agent keys accepted, the EIP-712 domain without its
+version, the notice shortened, the snapshot without its agents, wallet accounts in the key
+account domain, any Ethereum signer accepted, wallet actions on version 3, a revocation not
+committed, and a re-approval keeping the old nonce. That last one survived the first run, when
+every re-approval in the tests followed a revocation or an unused agent; the re-approval test
+now re-approves a live, used agent.
+
+
 ## Simulator contract
 
 ```text

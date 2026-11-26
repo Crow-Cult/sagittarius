@@ -9,16 +9,16 @@ use sagittarius_orderbook::{
 use sagittarius_types::{
     BlockId, BlockValidator, CertVerifier, ChainId, Decode, DecodeError, DecodeLimits, Digest,
     Domain, Encode, EpochNumber, Height, LimitsError, MAX_VALIDATORS, PROTOCOL_V2, PROTOCOL_V3,
-    PROTOCOL_VERSION, ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, Round, Timing,
-    TimingError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet, ValidatorSetError,
-    Verifier, VotingPower, Wire, decode_exact, entries_hash, genesis_id,
+    PROTOCOL_V4, PROTOCOL_VERSION, ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, Round,
+    Timing, TimingError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet,
+    ValidatorSetError, Verifier, VotingPower, Wire, decode_exact, entries_hash, genesis_id,
 };
 
 /// The highest protocol version this implementation accepts; version 1
 /// adds the application section (D-123), version 2 the epoch length, block
 /// timestamps and payload entry kinds (D-154), version 3 certificates of
 /// the state tree (D-203), on the exchange only.
-pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V3;
+pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V4;
 
 /// The default epoch length in blocks (D-150).
 pub const DEFAULT_EPOCH_LENGTH: u64 = 10_000;
@@ -517,13 +517,25 @@ mod tests {
     #[test]
     fn rejects_each_class_of_invalid_genesis() {
         let mut version = config();
-        version.protocol_version = 4;
-        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(4)));
-        // D-203: version 3 certifies the exchange's state tree.
-        let mut key_value = config();
-        key_value.protocol_version = PROTOCOL_V3;
-        key_value.epoch_length = Some(1_000);
-        assert_eq!(key_value.validate(), Err(GenesisError::TreeNeedsExchange));
+        version.protocol_version = 5;
+        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(5)));
+        // D-203: version 3 certifies the exchange's state tree; version 4
+        // adds wallet accounts to the exchange (D-212).
+        for v in [PROTOCOL_V3, PROTOCOL_V4] {
+            let mut key_value = config();
+            key_value.protocol_version = v;
+            key_value.epoch_length = Some(1_000);
+            assert_eq!(key_value.validate(), Err(GenesisError::TreeNeedsExchange));
+        }
+        let v4 = (1..=4)
+            .fold(GenesisConfig::builder(), |b, i| {
+                b.validator(key(i), u64::from(i))
+            })
+            .exchange(exchange())
+            .protocol_version(PROTOCOL_V4)
+            .epoch_length(1_000)
+            .build();
+        assert!(v4.validate().unwrap().context().is_v4());
         let v3 = (1..=4)
             .fold(GenesisConfig::builder(), |b, i| {
                 b.validator(key(i), u64::from(i))

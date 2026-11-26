@@ -38,8 +38,8 @@ pub use cert::{
     TimeoutCertificate, VerifiedParent, VerifiedQc, VerifiedTc, VerifiedTimeout, VerifiedVote,
     Vote,
 };
-pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact};
-pub use context::{PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_VERSION, ProtocolContext};
+pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact, encode_bytes};
+pub use context::{PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_V4, PROTOCOL_VERSION, ProtocolContext};
 pub use domain::Domain;
 pub use epoch::{EpochRecord, SetChange, SetChangeStatement, entries_hash};
 pub use interfaces::{
@@ -68,8 +68,8 @@ pub use state_cert::{
 };
 pub use statement::{ProposalStatement, Statement, TimeoutStatement, VoteStatement};
 pub use transaction::{
-    ENTRY_SET_CHANGE, ENTRY_TRANSACTION, Transaction, TransactionError, VerifiedTransaction,
-    account_id,
+    ENTRY_AGENT_TRANSACTION, ENTRY_SET_CHANGE, ENTRY_TRANSACTION, ENTRY_WALLET_ACTION, Transaction,
+    TransactionError, VerifiedTransaction, account_id,
 };
 pub use validator::{
     HashedIds, MAX_VALIDATORS, PowerError, Validator, ValidatorEntry, ValidatorIdScheme,

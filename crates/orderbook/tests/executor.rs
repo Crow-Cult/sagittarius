@@ -1,7 +1,7 @@
 //! E5.3: the exchange behind the `Executor` interface (D-123, D-124).
 
 use sagittarius_config::Application;
-use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier};
+use sagittarius_crypto::{Blake3Hasher, Ed25519Signer, Ed25519Verifier, WalletChecks};
 use sagittarius_execution::ExecutionError;
 use sagittarius_orderbook::{
     Action, ActionResult, Body, DEVNET_BTC, DEVNET_MARKET, DEVNET_USDC, End, ExchangeExecutor,
@@ -12,7 +12,7 @@ use sagittarius_types::{
     AccountId, Encode, Executor, ProtocolLimits, Timing, Transaction, ValidatedBlock, account_id,
 };
 
-type Exec = ExchangeExecutor<Blake3Hasher, Ed25519Verifier>;
+type Exec = ExchangeExecutor<Blake3Hasher, Ed25519Verifier, WalletChecks>;
 
 const FUNDS: u64 = 1_000_000_000;
 
@@ -53,6 +53,7 @@ fn executor(net: &TestNetwork) -> Exec {
     ExchangeExecutor::new(
         Blake3Hasher,
         Ed25519Verifier,
+        WalletChecks,
         *net.context(),
         ProtocolLimits::DEFAULT,
         &genesis(),

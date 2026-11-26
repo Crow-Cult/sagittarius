@@ -283,8 +283,10 @@ other signature (D-137), with `address` as the key.
 ```
 
 Its commitment version 2 key is `0x05 ‖ account [32] ‖ agent [32]`, so a browser can prove
-which agents an account has, or that a key is not one. The snapshot's exchange contents gain
-the agents, `u32`-counted in key order, from version 4.
+which agents an account has, or that a key is not one. Both commitments hold it. A version 4
+snapshot is `0x05 ‖ contents ‖ agents ‖ System`: the exchange contents as before, then the
+agents, `u32`-counted in key order, each its element without the tag (version 2 and 3 chains
+keep `0x04 ‖ contents ‖ System`).
 
 ### Admission, in block order (D-112)
 

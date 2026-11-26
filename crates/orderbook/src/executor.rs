@@ -8,6 +8,11 @@
 //! (else `Malformed`). The admitted transactions then run together in the
 //! D-112 phases, and each gets `Applied` with one result per action.
 //!
+//! From version 4 (D-209, D-212), wallet actions (kind `0x02`) approve and
+//! revoke agent keys of wallet accounts, and agent transactions (kind
+//! `0x03`) place and cancel orders for them, admitted in block order with
+//! the transactions; see `docs/orderbook.md`.
+//!
 //! ```text
 //! Receipt = 0x00 Applied ‖ Vec<ActionResult>
 //!         | 0x01 StaleNonce ‖ expected u64 ‖ got u64
@@ -15,23 +20,27 @@
 //!         | 0x03 BadSignature
 //!         | 0x04 Malformed
 //!         | 0x05 SetChange ‖ outcome u8              (version 2, D-162)
+//!         | 0x06 AgentRefused ‖ refusal u8           (version 4, D-212)
+//!         | 0x07 Wallet ‖ outcome u8                 (version 4, D-212)
 //! state_root = BLAKE3(StateRoot domain, height u64 ‖ block_id [32] ‖ accumulator)
 //! ```
 
 use sagittarius_execution::ExecutionError;
 use sagittarius_execution::system::{SetChangeOutcome, SystemState, set_change_body};
 use sagittarius_types::{
-    AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, Encode, ExecutionResult,
-    Executor, ExecutorSnapshot, Hasher, Height, ProtocolContext, ProtocolLimits, PublicKeyBytes,
-    Reader, Transaction, TransactionError, ValidatedBlock, VerifiedTransaction, Verifier,
-    account_id, decode_exact,
+    AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, ENTRY_AGENT_TRANSACTION,
+    ENTRY_WALLET_ACTION, Encode, ExecutionResult, Executor, ExecutorSnapshot, Hasher, Height,
+    ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, SignatureError, Transaction,
+    TransactionError, ValidatedBlock, VerifiedTransaction, Verifier, WalletVerifier, account_id,
+    decode_exact,
 };
 
-use crate::action::Body;
+use crate::action::{Action, Body};
 use crate::config::Config;
 use crate::exchange::{Admitted, Exchange};
 use crate::genesis::{ExchangeGenesis, GenesisError};
 use crate::receipt::ActionResult;
+use crate::wallet::{AgentRefusal, AgentTransaction, WalletAction, WalletOp, WalletOutcome};
 
 /// One receipt per payload entry (D-124).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +61,11 @@ pub enum ExchangeReceipt {
     Malformed,
     /// A set-change entry (D-149), version 2: accepted or why not.
     SetChange(SetChangeOutcome),
+    /// An agent transaction refused by its agent's record or scope
+    /// (version 4, D-212).
+    AgentRefused(AgentRefusal),
+    /// What a wallet action did (version 4, D-212).
+    Wallet(WalletOutcome),
 }
 
 impl ExchangeReceipt {
@@ -64,6 +78,8 @@ impl ExchangeReceipt {
             Self::BadSignature => "bad-signature",
             Self::Malformed => "malformed",
             Self::SetChange(_) => "set-change",
+            Self::AgentRefused(_) => "agent-refused",
+            Self::Wallet(_) => "wallet",
         }
     }
 
@@ -95,6 +111,14 @@ impl Encode for ExchangeReceipt {
                 out.push(5);
                 outcome.encode(out);
             }
+            Self::AgentRefused(refusal) => {
+                out.push(6);
+                out.push(refusal.code());
+            }
+            Self::Wallet(outcome) => {
+                out.push(7);
+                out.push(outcome.code());
+            }
         }
     }
 }
@@ -114,6 +138,12 @@ impl Decode for ExchangeReceipt {
             3 => Ok(Self::BadSignature),
             4 => Ok(Self::Malformed),
             5 => Ok(Self::SetChange(SetChangeOutcome::decode(reader)?)),
+            6 => AgentRefusal::from_code(u8::decode(reader)?)
+                .map(Self::AgentRefused)
+                .ok_or(DecodeError::Invalid("agent refusal")),
+            7 => WalletOutcome::from_code(u8::decode(reader)?)
+                .map(Self::Wallet)
+                .ok_or(DecodeError::Invalid("wallet outcome")),
             tag => Err(DecodeError::InvalidTag {
                 type_name: "ExchangeReceipt",
                 tag,
@@ -125,9 +155,11 @@ impl Decode for ExchangeReceipt {
 /// The spot exchange as an [`Executor`]: the commit cursor and replay
 /// behavior of the toy executor, over [`Exchange`].
 #[derive(Clone, Debug)]
-pub struct ExchangeExecutor<H, V> {
+pub struct ExchangeExecutor<H, V, W> {
     hasher: H,
     verifier: V,
+    /// Checks wallet signatures (version 4, D-213).
+    wallets: W,
     context: ProtocolContext,
     limits: ProtocolLimits,
     config: Config,
@@ -144,11 +176,12 @@ enum Slot {
     Admitted(usize),
 }
 
-impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
+impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
     /// The state at height 0, from the application genesis.
     pub fn new(
         hasher: H,
         verifier: V,
+        wallets: W,
         context: ProtocolContext,
         limits: ProtocolLimits,
         genesis: &ExchangeGenesis,
@@ -158,6 +191,7 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
             config: state.config().clone(),
             hasher,
             verifier,
+            wallets,
             context,
             limits,
             state,
@@ -252,9 +286,127 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
             .map(|body| (account, body))
             .map_err(|_| ExchangeReceipt::Malformed)
     }
+
+    /// Runs a wallet action (version 4, D-212): decode, the keys it names,
+    /// the wallet's signature, the wallet account's nonce, then the action.
+    fn wallet_action(&mut self, bytes: &[u8], now: u64) -> ExchangeReceipt {
+        let Ok(action) = WalletAction::from_entry(bytes, self.limits.max_tx_bytes) else {
+            return ExchangeReceipt::Malformed;
+        };
+        // D-142: an agent, and a Solana wallet, is a usable canonical key.
+        let solana_ok = match &action.wallet {
+            crate::wallet::Wallet::Solana(key) => self.verifier.check_key(key).is_ok(),
+            crate::wallet::Wallet::Ethereum(_) => true,
+        };
+        if !solana_ok || self.verifier.check_key(action.op.agent()).is_err() {
+            return ExchangeReceipt::Malformed;
+        }
+        if action.verify(&self.context, &self.wallets).is_err() {
+            return ExchangeReceipt::BadSignature;
+        }
+        let account = action.account(&self.hasher);
+        let expected = self.state.nonce(&account);
+        if action.nonce != expected {
+            return nonce_receipt(expected, action.nonce);
+        }
+        self.state.advance_nonce(account);
+        ExchangeReceipt::Wallet(match action.op {
+            WalletOp::Approve { agent, name } => {
+                self.state
+                    .approve_agent(account, agent, action.nonce, name, now)
+            }
+            WalletOp::Revoke { agent } => self.state.revoke_agent(account, agent),
+        })
+    }
+
+    /// Admits an agent transaction (version 4, D-212) whose signature was
+    /// checked with the block's: the agent's record, its nonce, the body,
+    /// then its scope (place and cancel only).
+    fn admit_agent(
+        &mut self,
+        checked: Option<(AgentTransaction, Result<(), SignatureError>)>,
+        now: u64,
+    ) -> Result<(AccountId, Body), ExchangeReceipt> {
+        let Some((tx, signature)) = checked else {
+            return Err(ExchangeReceipt::Malformed);
+        };
+        if signature.is_err() {
+            return Err(ExchangeReceipt::BadSignature);
+        }
+        let Some(record) = self.state.agent(&tx.account, &tx.agent) else {
+            return Err(ExchangeReceipt::AgentRefused(AgentRefusal::UnknownAgent));
+        };
+        if record.approval != tx.approval {
+            return Err(ExchangeReceipt::AgentRefused(AgentRefusal::OtherApproval));
+        }
+        if record.expires_at <= now {
+            return Err(ExchangeReceipt::AgentRefused(AgentRefusal::Expired));
+        }
+        if tx.nonce != record.nonce {
+            return Err(nonce_receipt(record.nonce, tx.nonce));
+        }
+        self.state.advance_agent_nonce(tx.account, tx.agent);
+        let body = Body::decode(&tx.body).map_err(|_| ExchangeReceipt::Malformed)?;
+        if body
+            .actions
+            .iter()
+            .any(|a| !matches!(a, Action::Place { .. } | Action::Cancel { .. }))
+        {
+            return Err(ExchangeReceipt::AgentRefused(AgentRefusal::NotPermitted));
+        }
+        Ok((tx.account, body))
+    }
+
+    /// The block's agent transactions decoded and their signatures checked
+    /// as one batch (D-137), by entry; `None` for every other entry, or one
+    /// that does not decode.
+    fn check_agents(
+        &self,
+        entries: &[Vec<u8>],
+    ) -> Vec<Option<(AgentTransaction, Result<(), SignatureError>)>> {
+        let decoded: Vec<Option<AgentTransaction>> = entries
+            .iter()
+            .map(|entry| match entry.split_first() {
+                Some((&ENTRY_AGENT_TRANSACTION, body)) if self.context.is_v4() => {
+                    AgentTransaction::from_entry(body, self.limits.max_tx_bytes).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        let preimages: Vec<Vec<u8>> = decoded
+            .iter()
+            .flatten()
+            .map(|tx| tx.preimage(&self.context))
+            .collect();
+        let checks: Vec<_> = decoded
+            .iter()
+            .flatten()
+            .zip(&preimages)
+            .map(|(tx, p)| tx.check(p))
+            .collect();
+        let mut answers = self.verifier.verify_batch(&checks).into_iter();
+        drop(checks);
+        decoded
+            .into_iter()
+            .map(|tx| {
+                tx.map(|tx| {
+                    let answer = answers.next().unwrap_or(Err(SignatureError::BadSignature));
+                    (tx, answer)
+                })
+            })
+            .collect()
+    }
 }
 
-impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
+fn nonce_receipt(expected: u64, got: u64) -> ExchangeReceipt {
+    if got < expected {
+        ExchangeReceipt::StaleNonce { expected, got }
+    } else {
+        ExchangeReceipt::GappedNonce { expected, got }
+    }
+}
+
+impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
     /// The book and system section of `snapshot`, in the format this
     /// chain's version uses (D-164).
     fn decode_snapshot(
@@ -271,14 +423,25 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
             .state
             .split_first()
             .ok_or(ExecutionError::BadSnapshot("empty snapshot"))?;
-        if version != crate::exchange::SNAPSHOT_VERSION_SYSTEM {
+        let expected = if self.context.is_v4() {
+            crate::exchange::SNAPSHOT_VERSION_AGENTS
+        } else {
+            crate::exchange::SNAPSHOT_VERSION_SYSTEM
+        };
+        if version != expected {
             return Err(ExecutionError::BadSnapshot(
                 "snapshot format of another version",
             ));
         }
-        let mut reader = Reader::new(rest, DecodeLimits::new(0, u32::MAX));
-        let state = Exchange::decode_contents(self.config.clone(), &self.hasher, &mut reader)
-            .map_err(bad)?;
+        // Agent names are the snapshot's only byte strings (D-212).
+        let max_bytes = u32::try_from(crate::wallet::MAX_NAME).expect("a short name");
+        let mut reader = Reader::new(rest, DecodeLimits::new(max_bytes, u32::MAX));
+        let state = if self.context.is_v4() {
+            Exchange::decode_with_agents(self.config.clone(), &self.hasher, &mut reader)
+        } else {
+            Exchange::decode_contents(self.config.clone(), &self.hasher, &mut reader)
+        }
+        .map_err(bad)?;
         let restored =
             SystemState::decode_section(&self.hasher, system.epoch_length(), &mut reader)
                 .map_err(bad)?;
@@ -292,7 +455,7 @@ impl<H: Hasher, V: Verifier> ExchangeExecutor<H, V> {
     }
 }
 
-impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
+impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H, V, W> {
     type Error = ExecutionError;
 
     fn apply_committed(
@@ -330,7 +493,11 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
             &self.hasher,
             &self.verifier,
         );
+        let mut agents = self.check_agents(entries).into_iter();
+        // Version 4 expiry runs on the block's own time (D-138, D-212).
+        let now = block.timestamp().map_or(0, sagittarius_types::Millis::get);
         for (index, (entry, checked)) in entries.iter().zip(checked).enumerate() {
+            let agent = agents.next().flatten();
             if let (Some(body), Some(system)) =
                 (set_change_body(entry, &self.context), &mut self.system)
             {
@@ -340,7 +507,17 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
                 slots.push(Slot::Done(receipt));
                 continue;
             }
-            match self.admit(checked) {
+            let admitted_entry = match entry.split_first() {
+                Some((&ENTRY_WALLET_ACTION, body)) if self.context.is_v4() => {
+                    slots.push(Slot::Done(self.wallet_action(body, now)));
+                    continue;
+                }
+                Some((&ENTRY_AGENT_TRANSACTION, _)) if self.context.is_v4() => {
+                    self.admit_agent(agent, now)
+                }
+                _ => self.admit(checked),
+            };
+            match admitted_entry {
                 Ok((sender, body)) => {
                     slots.push(Slot::Admitted(admitted.len()));
                     admitted.push(Admitted {
@@ -392,9 +569,17 @@ impl<H: Hasher, V: Verifier> Executor for ExchangeExecutor<H, V> {
             state: match &self.system {
                 None => self.state.to_bytes(),
                 // D-164: the contents, then the system section.
-                Some(system) => {
+                Some(system) if !self.context.is_v4() => {
                     let mut out = vec![crate::exchange::SNAPSHOT_VERSION_SYSTEM];
                     self.state.encode_contents(&mut out);
+                    system.encode_section(&mut out);
+                    out
+                }
+                // D-212: the contents, the agents, then the system section.
+                Some(system) => {
+                    let mut out = vec![crate::exchange::SNAPSHOT_VERSION_AGENTS];
+                    self.state.encode_contents(&mut out);
+                    self.state.encode_agents(&mut out);
                     system.encode_section(&mut out);
                     out
                 }

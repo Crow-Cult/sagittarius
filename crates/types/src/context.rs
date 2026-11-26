@@ -14,6 +14,10 @@ pub const PROTOCOL_V2: u16 = 2;
 /// state tree's root (D-202), at every certified height; the exchange only.
 pub const PROTOCOL_V3: u16 = 3;
 
+/// Version 3 with wallet accounts and agent keys on the exchange (W4,
+/// D-209, D-212): payload entries of kinds `0x02` and `0x03`.
+pub const PROTOCOL_V4: u16 = 4;
+
 /// `chain_id ‖ protocol_version`, prefixed to every signed statement and to
 /// every block-ID preimage, so nothing signed on one chain or version is valid
 /// on another.
@@ -47,6 +51,11 @@ impl ProtocolContext {
     /// Version 3 and later: commitment 2 is certified beside commitment 1.
     pub const fn is_v3(&self) -> bool {
         self.protocol_version >= PROTOCOL_V3
+    }
+
+    /// Version 4 and later: wallet actions and agent transactions (D-212).
+    pub const fn is_v4(&self) -> bool {
+        self.protocol_version >= PROTOCOL_V4
     }
 }
 

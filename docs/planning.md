@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-26. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is in progress: decided (D-209 to D-211) and specified (D-212), with its crypto (D-213); execution next. T1, the public testnet, is in the backlog until hosting is chosen. After W4 come M9 accountability (evidence and slashing), B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
+Status: updated 2026-11-26. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is in progress: decided (D-209 to D-211) and specified (D-212), with its crypto (D-213) and execution; the node next. T1, the public testnet, is in the backlog until hosting is chosen. After W4 come M9 accountability (evidence and slashing), B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -38,7 +38,7 @@ decisions log.
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
 | M8 | Verified state in the browser (D-136, D-197 to D-199) | Done (2026-11-25): E8.1 to E8.7; new exchange chains are version 3 (D-207); a lying node is caught in CI | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
-| W4 | Wallet connection: Ethereum and Solana first | In progress: W4.1 decided, W4.2 specified, W4.3 crypto (2026-11-26, D-209 to D-213) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
+| W4 | Wallet connection: Ethereum and Solana first | In progress: W4.1 to W4.4 done (2026-11-26, D-209 to D-213): decided, specified, crypto, execution | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | M9 | Accountability: equivocation evidence, stake and slashing (after W4) | Planned (2026-11-26) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
@@ -177,7 +177,7 @@ In order, the work that unblocks the most:
     per order, market orders within a slippage bound, sizing from the balance, order history.
 39. W4, wallet connection, Ethereum and Solana first: in progress. W4.1 decided
     (2026-11-26, D-209 to D-211): wallet-owned accounts with agent keys, devnet funds until
-    B1, viem and the Solana Wallet Standard. W4.2 specified (D-212, vectors). W4.3 done (D-213). Next: W4.4, execution. Leverage is
+    B1, viem and the Solana Wallet Standard. W4.2 specified (D-212, vectors). W4.3 done (D-213). W4.4 done (D-209 and D-212 accepted). Next: W4.5, the node. Leverage is
     decided after W4, on that foundation, and stays in Later until then.
 40. After W4, the protocol milestones from Later, in this order (decided 2026-11-26): M9
     accountability (equivocation evidence, stake and slashing), M10 token economics, M11
@@ -1566,8 +1566,16 @@ See [verification](verification.md#crypto-w43).
 
 ### W4.4 Execution
 
-- [ ] Wallet actions and agent transactions in the exchange: approve, revoke, expiry, the
+- [x] Wallet actions and agent transactions in the exchange: approve, revoke, expiry, the
       agent's scope; agents in the snapshot and both commitments; version gates.
+
+Done (2026-11-26): protocol version 4 accepted by genesis (opt-in; the exchange's default stays
+3 until W4 closes); `sagittarius-orderbook::wallet` (entries, the EIP-712 digest, the Solana
+text and envelope, records, refusals); the exchange's agent records (element `0x05` in both
+commitments, snapshot format `0x05`); admission of kinds `0x02` and `0x03` in block order,
+agent signatures checked in one batch (D-137), expiry by the block's time; receipts `0x06`
+and `0x07`, named in the node's reads. `orderbook/tests/wallets` recomputes every W4.2 vector
+in Rust. D-209 and D-212 accepted. See [verification](verification.md#execution-w44).
 
 ### W4.5 Node
 

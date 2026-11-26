@@ -1,7 +1,7 @@
 ---
 id: D-209
 title: A wallet owns its account and approves browser agent keys that trade for it, for 30 days, never moving funds
-status: proposed
+status: accepted
 date: 2026-11-26
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,10 @@ refines: [D-17, D-116, D-181]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - orderbook/tests/wallets::the_vectors_run_through_admission_in_block_order
+  - orderbook/tests/wallets::agents_expire_by_block_time_and_trade_only_for_their_account
+  - orderbook/tests/wallets::re_approval_starts_fresh_and_old_transactions_stay_dead
+  - orderbook/tests/wallets::an_account_holds_at_most_8_live_agents_and_expired_ones_make_room
 ---
 
 # D-209: A wallet owns its account and approves browser agent keys that trade for it, for 30 days, never moving funds
@@ -102,8 +105,21 @@ revocable. The specification (W4.2) fixes the encodings. The decisions are:
 
 ## Confirmation
 
-Proposed until W4 implements it. Then the records gain their tests:
-- the vectors of every new encoding and of both wallet formats;
-- the refusals of each forged, replayed, expired, revoked or out-of-scope
-  agent transaction;
-- the end-to-end test with mocked Ethereum and Solana wallets.
+Accepted with W4.4 (2026-11-26), when the exchange enforces it.
+`orderbook/tests/wallets` covers:
+
+- **Admission.** The vectors run through admission in block order.
+- **Approval, expiry and revocation:**
+  - an agent's bid belongs to the wallet account;
+  - another agent of the account cancels it;
+  - a transfer or mint from an agent is refused;
+  - an agent acts until 30 days after its approving block, by block time,
+    and not after;
+  - revocation removes the agent.
+- **Re-approval.** A revoked key approved again starts a fresh nonce, and
+  its old transaction stays refused.
+- **The bound.** An account holds at most 8 live agents, and expired ones
+  make room.
+
+The browser's side (one approval per device) is enforced by W4.7's
+end-to-end tests.

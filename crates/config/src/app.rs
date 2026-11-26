@@ -1,6 +1,7 @@
 //! The executor a genesis names (D-123): one type for the node and the
 //! simulator, whichever application the chain runs.
 
+use sagittarius_crypto::WalletChecks;
 use sagittarius_execution::{BodyLimits, ExecutionError, KvExecutor, SystemState};
 use sagittarius_orderbook::ExchangeExecutor;
 use sagittarius_types::{
@@ -13,7 +14,8 @@ use crate::genesis::{Application, ValidatedGenesis};
 #[derive(Clone, Debug)]
 pub enum AppExecutor<H, V> {
     KeyValue(Box<KvExecutor<H, V>>),
-    Exchange(Box<ExchangeExecutor<H, V>>),
+    /// Wallet signatures are checked by `sagittarius-crypto` (D-213).
+    Exchange(Box<ExchangeExecutor<H, V, WalletChecks>>),
 }
 
 impl<H: Hasher, V: Verifier> AppExecutor<H, V> {
@@ -39,8 +41,15 @@ impl<H: Hasher, V: Verifier> AppExecutor<H, V> {
                 }))
             }
             Application::Exchange(exchange) => {
-                let executor = ExchangeExecutor::new(hasher, verifier, context, limits, exchange)
-                    .expect("a validated genesis builds its exchange");
+                let executor = ExchangeExecutor::new(
+                    hasher,
+                    verifier,
+                    WalletChecks,
+                    context,
+                    limits,
+                    exchange,
+                )
+                .expect("a validated genesis builds its exchange");
                 Self::Exchange(Box::new(match system {
                     Some(system) => executor.with_system(system),
                     None => executor,

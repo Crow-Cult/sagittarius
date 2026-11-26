@@ -1162,6 +1162,7 @@ dependencies = [
 name = "sagittarius-orderbook"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "proptest",
  "sagittarius-config",
  "sagittarius-crypto",

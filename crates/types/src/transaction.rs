@@ -59,6 +59,12 @@ fn preimage(
 pub const ENTRY_TRANSACTION: u8 = 0x00;
 /// A validator-set change (D-149), executed from E6.3.
 pub const ENTRY_SET_CHANGE: u8 = 0x01;
+/// A wallet approving or revoking an agent key (D-209, D-212), from protocol
+/// version 4; executed by the exchange.
+pub const ENTRY_WALLET_ACTION: u8 = 0x02;
+/// An agent's transaction for a wallet account (D-209, D-212), from protocol
+/// version 4; executed by the exchange.
+pub const ENTRY_AGENT_TRANSACTION: u8 = 0x03;
 
 pub fn account_id(hasher: &impl Hasher, sender: &PublicKeyBytes) -> AccountId {
     AccountId::new(hasher.digest(Domain::AccountId, sender.as_bytes()))

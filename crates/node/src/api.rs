@@ -172,6 +172,9 @@ pub fn receipt_json(exchange: bool, receipt: &[u8]) -> Value {
         ExchangeReceipt::BadSignature | ExchangeReceipt::Malformed => {}
         // D-162: what became of a set change.
         ExchangeReceipt::SetChange(outcome) => out["outcome"] = json!(outcome.name()),
+        // D-212: an agent transaction refused, or what a wallet action did.
+        ExchangeReceipt::AgentRefused(refusal) => out["refusal"] = json!(refusal.name()),
+        ExchangeReceipt::Wallet(outcome) => out["outcome"] = json!(outcome.name()),
     }
     out
 }
