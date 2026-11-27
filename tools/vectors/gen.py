@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Golden vectors for Sagittarius protocol versions 0 and 2, the order book and its
-commitment version 2, and (protocol version 4) wallet accounts and agents.
+commitment version 2, (protocol version 4) wallet accounts and agents, and (protocol
+version 5) stake, evidence and slashing.
 
 An independent implementation of the encodings in docs/protocol.md and
 docs/orderbook.md, written from the specs rather than from the Rust code. It
 writes crates/testkit/tests/vectors/v0.txt, crates/testkit/tests/vectors/v2.txt,
 crates/orderbook/tests/vectors/orderbook.txt and
 crates/orderbook/tests/vectors/commitment_v2.txt (and the files named below) as
-`name hex` lines; crates/orderbook/tests/vectors/wallets.txt waits for W4's Rust
-and TypeScript checks, and its own checks here (EIP-712's published example, each
-vector's verdict) run every time; the Rust
+`name hex` lines; crates/orderbook/tests/vectors/accountability.txt waits for M9's
+Rust checks (E9.3, E9.4), and its own checks here (each vector's verdict, each rule
+worked through) run every time, as do those of wallets.txt; the Rust
 tests crates/testkit/tests/vectors.rs and crates/orderbook/tests/vectors.rs
 recompute every entry.
 
@@ -36,6 +37,8 @@ ZIP215_OUTPUT = ROOT / "crates/crypto/tests/vectors/zip215.txt"
 COMMITMENT_V2_OUTPUT = ROOT / "crates/orderbook/tests/vectors/commitment_v2.txt"
 V3_OUTPUT = ROOT / "crates/testkit/tests/vectors/v3.txt"
 WALLETS_OUTPUT = ROOT / "crates/orderbook/tests/vectors/wallets.txt"
+# M9, E9.2 (D-217 to D-220): read by the Rust tests from E9.3 and E9.4.
+ACCOUNTABILITY_OUTPUT = ROOT / "crates/orderbook/tests/vectors/accountability.txt"
 
 CONTEXTS = {
     "validator-id": "sagittarius 2026-10-30 v0 validator-id",
@@ -64,6 +67,10 @@ CONTEXTS = {
     "wallet-action": "sagittarius 2026-11-26 v0 wallet-action",
     "agent-transaction": "sagittarius 2026-11-26 v0 agent-transaction",
     "agent-signature": "sagittarius 2026-11-26 v0 agent-signature",
+    # Stake, evidence and slashing (D-217 to D-220).
+    "operator-registration": "sagittarius 2026-11-27 v0 operator-registration",
+    "registration": "sagittarius 2026-11-27 v0 registration",
+    "evidence": "sagittarius 2026-11-27 v0 evidence",
 }
 
 
@@ -1765,6 +1772,574 @@ def build_wallets():
     return out
 
 
+# ---- Protocol version 5: stake, evidence and slashing (M9, D-217 to D-220) ----
+
+W5_TYPES = {
+    "EIP712Domain": [("name", "string"), ("version", "string")],
+    "BondStake": [("chain", "bytes32"), ("accountNonce", "uint64"), ("validator", "bytes32"),
+                  ("amount", "uint64"), ("notice", "string")],
+    "UnbondStake": [("chain", "bytes32"), ("accountNonce", "uint64"), ("validator", "bytes32"),
+                    ("amount", "uint64")],
+}
+W5_NOTICE = ("Bonded funds back this validator. Some or all are burnt if it signs "
+             "conflicting statements.")
+PPB = 10**9
+FLOOR = 50_000_000
+MULTIPLIER = 3
+CAP = PPB
+EPOCH_LEN = 1000
+DAY = 86_400_000
+
+
+def canonical_key(key):
+    """D-142: a canonical encoding of a point that is not of small order."""
+    point = point_decompress(key)
+    return point is not None and point_compress(point) == key and not small_order(point)
+
+
+def verifies(key, domain, statement, signature):
+    return zip215_verdict(key, signature, h(domain, statement)) == 0
+
+
+def stake_text(kind, chain, nonce, validator, amount):
+    lines = [
+        "Sagittarius: bond stake to a validator" if kind == "bond"
+        else "Sagittarius: unbond stake from a validator",
+        f"Chain: {chain.hex()}",
+        f"Account nonce: {nonce}",
+        f"Validator: {validator.hex()}",
+        f"Amount: {amount}",
+    ]
+    if kind == "bond":
+        lines.append(W5_NOTICE)
+    return "\n".join(lines).encode()
+
+
+def stake_digest(kind, chain, nonce, validator, amount):
+    message = {"chain": chain, "accountNonce": nonce, "validator": validator, "amount": amount}
+    if kind == "bond":
+        message["notice"] = W5_NOTICE
+        return eip712_digest(W5_TYPES, W4_DOMAIN, "BondStake", message)
+    return eip712_digest(W5_TYPES, W4_DOMAIN, "UnbondStake", message)
+
+
+def check_stake_action(entry, context):
+    """The spec's verdict on a version 5 wallet bond or unbond (kind 2, tags
+    2 and 3): "ok", "Malformed" or "BadSignature" (nonces aside)."""
+    from nacl.exceptions import BadSignatureError
+    from nacl.signing import VerifyKey
+
+    if entry[0] != 2:
+        return "Malformed"
+    b = entry[1:]
+    width = {1: 20, 2: 32}.get(b[0])
+    if width is None:
+        return "Malformed"
+    scheme, address, b = b[0], b[1:1 + width], b[1 + width:]
+    nonce, b = int.from_bytes(b[:8], "big"), b[8:]
+    tag = b[0]
+    if tag not in (2, 3) or len(b) < 41:
+        return "Malformed"
+    validator, amount, b = b[1:33], int.from_bytes(b[33:41], "big"), b[41:]
+    if amount == 0:
+        return "Malformed"
+    kind = "bond" if tag == 2 else "unbond"
+    chain = context[:32]
+    if len(b) != 65:
+        return "Malformed"
+    if scheme == 1:
+        r, s_, v = int.from_bytes(b[:32], "big"), int.from_bytes(b[32:64], "big"), b[64]
+        if v not in (27, 28):
+            return "Malformed"
+        digest = stake_digest(kind, chain, nonce, validator, amount)
+        return "ok" if secp_recover(digest, r, s_, v) == address else "BadSignature"
+    if b[0] not in (0, 1):
+        return "Malformed"
+    text = stake_text(kind, chain, nonce, validator, amount)
+    signed = ocms_v1(address, text) if b[0] == 0 else text
+    try:
+        VerifyKey(address).verify(signed, b[1:])
+    except BadSignatureError:
+        return "BadSignature"
+    return "ok"
+
+
+def check_registration(entry, context, caught, registered):
+    """A registration entry's receipt: Malformed, BadSignature, Removed,
+    AlreadyRegistered or Registered."""
+    if entry[0] != 5 or len(entry) != 1 + 32 + 32 + 64:
+        return "Malformed"
+    key, operator, signature = entry[1:33], entry[33:65], entry[65:]
+    if not canonical_key(key):
+        return "Malformed"
+    if not verifies(key, "operator-registration", context + key + operator, signature):
+        return "BadSignature"
+    validator = h("validator-id", key)
+    if validator in caught:
+        return "Removed"
+    if validator in registered:
+        return "AlreadyRegistered"
+    return "Registered"
+
+
+def read_validators(b):
+    n, b = int.from_bytes(b[:4], "big"), b[4:]
+    entries = []
+    for _ in range(n):
+        entries.append((b[:32], b[32:64], int.from_bytes(b[64:72], "big")))
+        b = b[72:]
+    return entries, b
+
+
+def valid_set(entries):
+    if not 1 <= len(entries) <= 128:
+        return False
+    ids = [e[0] for e in entries]
+    return (ids == sorted(set(ids)) and all(p > 0 for _, _, p in entries)
+            and all(h("validator-id", k) == i and canonical_key(k) for i, k, _ in entries))
+
+
+def decode_evidence(entry):
+    """Evidence (kind 4) as a dict, or None when it is Malformed."""
+    if entry[0] != 4:
+        return None
+    b = entry[1:]
+    key, epoch, b = b[:32], int.from_bytes(b[32:40], "big"), b[40:]
+    if not canonical_key(key):
+        return None
+    entries, b = read_validators(b)
+    if not valid_set(entries):
+        return None
+    tag, b = b[0], b[1:]
+    if tag in (0, 1):
+        if len(b) != 8 + 2 * (32 + 64):
+            return None
+        slot = int.from_bytes(b[:8], "big")
+        a, sa, bb, sb = b[8:40], b[40:104], b[104:136], b[136:200]
+        if not a < bb:
+            return None
+        domain = "proposal-signature" if tag == 0 else "vote-signature"
+        prefix = u64(epoch) + u64(slot)
+        statements = [(prefix + a, sa), (prefix + bb, sb)]
+    elif tag == 2:
+        height, commitment, b = int.from_bytes(b[:8], "big"), b[8], b[9:]
+        if commitment not in (1, 2) or height == 0 or (height - 1) // EPOCH_LEN != epoch:
+            return None
+        width = 96 if height % EPOCH_LEN == 0 else 64
+        if len(b) != 2 * (width + 64):
+            return None
+        ca, sa = b[:width], b[width:width + 64]
+        cb, sb = b[width + 64:2 * width + 64], b[2 * width + 64:]
+        if not ca < cb:
+            return None
+        domain = "state-signature"
+
+        def claim(c):
+            return u64(height) + c[:32] + u8(commitment) + c[32:]
+
+        statements = [(u64(epoch) + claim(ca), sa), (u64(epoch) + claim(cb), sb)]
+    else:
+        return None
+    return {"key": key, "epoch": epoch, "entries": entries, "domain": domain,
+            "statements": statements}
+
+
+def check_evidence(entry, context, current_epoch, records, caught, t, window):
+    """Evidence's receipt in admission order (orderbook.md): Malformed,
+    UnknownEpoch, TooOld, WrongSet, NotMember, AlreadyCaught, BadSignature
+    or Slashed. `records` maps an epoch to (set_hash, total, ended_at)."""
+    ev = decode_evidence(entry)
+    if ev is None:
+        return "Malformed"
+    if ev["epoch"] > current_epoch:
+        return "UnknownEpoch"
+    record = records.get(ev["epoch"])
+    if record is None or (record[2] != 0 and t - record[2] > window):
+        return "TooOld"
+    set_bytes = sequence([i + k + u64(p) for i, k, p in ev["entries"]])
+    if h("validator-set", u64(ev["epoch"]) + set_bytes) != record[0]:
+        return "WrongSet"
+    if not any(k == ev["key"] for _, k, _ in ev["entries"]):
+        return "NotMember"
+    if h("validator-id", ev["key"]) in caught:
+        return "AlreadyCaught"
+    for statement, signature in ev["statements"]:
+        if not verifies(ev["key"], ev["domain"], context + statement, signature):
+            return "BadSignature"
+    return "Slashed"
+
+
+def share(o):
+    return o["power"] * PPB // o["total"]
+
+
+def recompute(caught, t, window):
+    """D-219, D-220: raise every frozen caught key's rate, in key order;
+    returns each one's new slash (burnt)."""
+    def time(o):
+        return o["offence_time"] or t
+
+    burnt = {}
+    for vid in sorted(caught):
+        o = caught[vid]
+        if not frozen(o, t, window):
+            continue
+        s = sum(share(p) for p in caught.values() if abs(time(p) - time(o)) <= window)
+        o["rate"] = max(o["rate"], min(CAP, max(FLOOR, MULTIPLIER * s)))
+        delta = o["base"] * o["rate"] // PPB - o["slashed"]
+        o["slashed"] += delta
+        burnt[vid] = delta
+    return burnt
+
+
+def frozen(o, t, window):
+    return o["offence_time"] == 0 or t < o["offence_time"] + 2 * window
+
+
+def take(bonded, unbonding, amount):
+    """Slash `amount`: from the bond first, then unbonding funds oldest first."""
+    first = min(bonded, amount)
+    bonded, amount = bonded - first, amount - first
+    left = []
+    for requested_at, funds in sorted(unbonding):
+        cut = min(funds, amount)
+        amount -= cut
+        if funds - cut:
+            left.append((requested_at, funds - cut))
+    assert amount == 0
+    return bonded, left
+
+
+def release_time(requested_at, served_until, unbonding):
+    return max(requested_at, served_until) + unbonding
+
+
+def next_set(entries, caught, bonds, min_bond):
+    """The set that takes over at a boundary, or None (the chain halts)."""
+    kept = [e for e in entries if e[0] not in caught and bonds.get(e[0], 0) >= min_bond]
+    return kept or None
+
+
+def build_accountability():
+    """docs/orderbook.md, "Stake, evidence and slashing" (D-217 to D-220):
+    the version 5 genesis, registrations, bonds of both account kinds,
+    evidence of each offence, state elements, the rules worked through, and
+    evidence that must be refused."""
+    check_wallet_primitives()
+    out = []
+
+    def emit(name, value):
+        out.append((name, value))
+
+    # Four validators of powers 1 to 4, as everywhere else.
+    validators = []
+    for seed in range(1, 5):
+        sk, pk = keypair(seed)
+        validators.append({"id": h("validator-id", pk), "pk": pk, "power": seed, "sk": sk})
+    validators.sort(key=lambda v: v["id"])
+    entries = [v["id"] + v["pk"] + u64(v["power"]) for v in validators]
+
+    # Operators: key accounts of seeds 11 to 14, bonding 1,000 STAKE each.
+    operators = {}
+    for i, v in enumerate(validators):
+        osk, opk = keypair(11 + i)
+        operators[v["id"]] = {"sk": osk, "pk": opk, "account": h("account-id", opk)}
+    min_bond, window, unbonding = 500, 14 * DAY, 15 * DAY
+    btc, usdc, stake = 0, 1, 2
+    exchange = (
+        sequence([u32(btc) + byte_string(b"BTC") + u8(8), u32(usdc) + byte_string(b"USDC") + u8(6),
+                  u32(stake) + byte_string(b"STAKE") + u8(0)])
+        + sequence([u32(0) + u32(btc) + u32(usdc) + u64(10_000) + u64(1) + u64(1) + u16(10) + u16(20)])
+        + sequence([operators[validators[0]["id"]]["account"] + u32(stake) + u64(5_000)])
+        + bytes([0x0F]) * 32
+        + option(None)
+    )
+    bond_genesis = (u32(stake) + u64(min_bond) + u64(window) + u64(unbonding)
+                    + sequence([v["id"] + operators[v["id"]]["account"] + u64(1_000)
+                                for v in validators]))
+    timing = u64(250) + u64(1000) + u64(30000)
+    limits = u32(65536) + u32(10000) + u32(4194304) + u32(64)
+    config = (u16(5) + sequence(entries) + timing + limits + u8(1) + exchange + bond_genesis
+              + u64(EPOCH_LEN))
+    chain_id = h("protocol-config", config)
+    context = chain_id + u16(5)
+    emit("bond_genesis", bond_genesis)
+    emit("genesis_config", config)
+    emit("chain_id", chain_id)
+    emit("context", context)
+
+    # Epoch 3's set: the same validators.
+    epoch = 3
+    set_bytes = sequence(entries)
+    set_hash = h("validator-set", u64(epoch) + set_bytes)
+    emit("epoch3.set_hash", set_hash)
+
+    # Registrations: a validator outside the set (seed 5) names a key account
+    # and one (seed 6) a Solana wallet account.
+    reg_sk, reg_pk = keypair(5)
+    op_sk, op_pk = keypair(15)
+    operator = h("account-id", op_pk)
+    statement = context + reg_pk + operator
+    registration = reg_pk + operator + sign(reg_sk, "operator-registration", statement)
+    emit("registration.statement", statement)
+    emit("registration.digest", h("operator-registration", statement))
+    emit("registration.entry", u8(5) + registration)
+    emit("registration.id", h("registration", statement))
+    sol_sk, sol_pk = keypair(0x21)
+    sol_account = h("wallet-account-id", u8(2) + sol_pk)
+    reg2_sk, reg2_pk = keypair(6)
+    statement2 = context + reg2_pk + sol_account
+    emit("registration.wallet.entry",
+         u8(5) + reg2_pk + sol_account + sign(reg2_sk, "operator-registration", statement2))
+    new_validator = h("validator-id", reg_pk)
+    emit("registration.validator", new_validator)
+
+    # Bond and unbond from the key account: one transaction each.
+    def tx(sk, pk, nonce, body):
+        preimage = context + pk + u64(nonce) + byte_string(body)
+        return u8(0) + pk + u64(nonce) + byte_string(body) + sign(sk, "transaction-signature", preimage)
+
+    bond_action = u8(4) + new_validator + u64(700)
+    unbond_action = u8(5) + new_validator + u64(200)
+    emit("action.bond", bond_action)
+    emit("action.unbond", unbond_action)
+    emit("bond.tx_entry", tx(op_sk, op_pk, 0, u32(1) + bond_action))
+    emit("unbond.tx_entry", tx(op_sk, op_pk, 1, u32(1) + unbond_action))
+
+    # Bond and unbond from wallets: EIP-712 and both Solana formats.
+    chain = context[:32]
+    eth_secret = int("46" * 32, 16)
+    eth_addr = eth_address(secp_mul(eth_secret, SECP_G))
+    emit("eip712.bond_type", eip712_encode_type("BondStake", W5_TYPES))
+    emit("eip712.unbond_type", eip712_encode_type("UnbondStake", W5_TYPES))
+
+    def eth_entry(kind, nonce, validator, amount):
+        digest = stake_digest(kind, chain, nonce, validator, amount)
+        r, s, v = secp_sign(eth_secret, digest)
+        action = u8(2 if kind == "bond" else 3) + validator + u64(amount)
+        return digest, u8(2) + u8(1) + eth_addr + u64(nonce) + action + (
+            r.to_bytes(32, "big") + s.to_bytes(32, "big") + u8(v))
+
+    digest, entry = eth_entry("bond", 2, new_validator, 700)
+    emit("eth.bond.digest", digest)
+    emit("eth.bond.entry", entry)
+    digest, entry = eth_entry("unbond", 3, new_validator, 200)
+    emit("eth.unbond.digest", digest)
+    emit("eth.unbond.entry", entry)
+    for kind, nonce, amount in (("bond", 0, 700), ("unbond", 1, 200)):
+        text = stake_text(kind, chain, nonce, new_validator, amount)
+        emit(f"sol.{kind}.text", text)
+        action = u8(2 if kind == "bond" else 3) + new_validator + u64(amount)
+        head = u8(2) + u8(2) + sol_pk + u64(nonce) + action
+        emit(f"sol.{kind}.ocms.entry", head + u8(0) + sol_sk.sign(ocms_v1(sol_pk, text)).signature)
+        emit(f"sol.{kind}.raw.entry", head + u8(1) + sol_sk.sign(text).signature)
+
+    # Evidence: validators[1] equivocates in each way, in epoch 3.
+    offender = next(v for v in validators if v["power"] == 2)
+    blocks = sorted([bytes([0xA1]) * 32, bytes([0xB2]) * 32])
+
+    def evidence(tag, slot_bytes, parts, key=offender["pk"], ep=epoch, set_part=set_bytes):
+        return u8(4) + key + u64(ep) + set_part + u8(tag) + slot_bytes + parts
+
+    def pair(domain, prefix, items, sk=offender["sk"], ctx=context):
+        out_ = b""
+        for item in items:
+            out_ += item + sign(sk, domain, ctx + prefix + item)
+        return out_
+
+    round_, view = 7, 9
+    proposals = evidence(0, u64(round_), pair("proposal-signature", u64(epoch) + u64(round_), blocks))
+    votes = evidence(1, u64(view), pair("vote-signature", u64(epoch) + u64(view), blocks))
+    emit("evidence.proposals.entry", proposals)
+    emit("evidence.votes.entry", votes)
+    emit("evidence.votes.id", h("evidence", context + votes[1:]))
+
+    def state_pair(height, commitment, claims, sk=offender["sk"]):
+        out_ = b""
+        for c in claims:
+            statement = context + u64(epoch) + u64(height) + c[:32] + u8(commitment) + c[32:]
+            out_ += c + sign(sk, "state-signature", statement)
+        return out_
+
+    block = bytes([0x44]) * 32
+    roots = sorted([bytes([0x33]) * 32, bytes([0x34]) * 32])
+    claims = sorted([block + r for r in roots])
+    state = evidence(2, u64(3_500) + u8(2), state_pair(3_500, 2, claims))
+    emit("evidence.state.entry", state)
+    # At the boundary 4,000: the same block and root, two next sets.
+    nexts = sorted([block + roots[0] + bytes([0x55]) * 32, block + roots[0] + bytes([0x56]) * 32])
+    boundary = evidence(2, u64(4_000) + u8(1), state_pair(4_000, 1, nexts))
+    emit("evidence.boundary.entry", boundary)
+
+    # The receipt of the votes evidence, in a block at t of epoch 3 with no
+    # other offender: a power 2 of 10 offender, 20% share, 60% rate.
+    t = 1_800_000_000_000
+    records = {epoch: (set_hash, 10, 0), 2: (h("validator-set", u64(2) + set_bytes), 10, t - window - 1)}
+    caught = {}
+    for name, entry in (("proposals", proposals), ("votes", votes), ("state", state),
+                        ("boundary", boundary)):
+        assert check_evidence(entry, context, epoch, records, caught, t, window) == "Slashed", name
+    o = {"power": offender["power"], "total": 10, "offence_time": 0, "base": 1_000,
+         "rate": 0, "slashed": 0}
+    caught[offender["id"]] = o
+    burnt = recompute(caught, t, window)
+    assert (o["rate"], burnt[offender["id"]]) == (600_000_000, 600)
+    emit("receipt.evidence.slashed", u8(9) + u8(0) + u64(600) + u32(600_000_000))
+    emit("receipt.registered", u8(8) + u8(0))
+    emit("receipt.set_change.removed_key", u8(5) + u8(6))
+    emit("result.not_operator", u8(2) + u8(12))
+    emit("wallet_outcome.bonded", u8(7) + u8(4))
+    # A second offence of the same key is refused.
+    assert check_evidence(proposals, context, epoch, records, caught, t, window) == "AlreadyCaught"
+
+    # State elements after it: the offender's record, its bond (400 left),
+    # the burnt total, epoch 3's record, a registration, unbonding funds,
+    # served-until; with commitment 2 keys and leaves for two of them.
+    off_id = offender["id"]
+    elements = {
+        "registration": (u8(6) + new_validator + operator, u8(6) + new_validator),
+        "bond": (u8(7) + off_id + u64(400), u8(7) + off_id),
+        "unbonding": (u8(8) + new_validator + u64(t) + u64(200), u8(8) + new_validator + u64(t)),
+        "caught": (u8(9) + off_id + u64(epoch) + u64(2) + u64(10) + u64(0) + u64(1_000)
+                   + u32(600_000_000) + u64(600), u8(9) + off_id),
+        "served": (u8(0x0A) + off_id + u64(t - 5), u8(0x0A) + off_id),
+        "burnt": (u8(0x0B) + u32(stake) + u64(600), u8(0x0B) + u32(stake)),
+        "epoch": (u8(0x0C) + u64(epoch) + set_hash + u64(10) + u64(0), u8(0x0C) + u64(epoch)),
+    }
+    for name, (element, key) in elements.items():
+        emit(f"element.{name}", element)
+        emit(f"element.{name}.key_v2", key)
+    for name in ("bond", "caught"):
+        element, key = elements[name]
+        path = h("state-key", key)
+        emit(f"element.{name}.leaf", h("state-leaf", path + element))
+
+    # Rules, worked through (each value as its encoding).
+    # A lone offender of power 1 in 100: share 1%, 3% < the floor, so 5%.
+    lone = {"x": {"power": 1, "total": 100, "offence_time": t, "base": 10_000, "rate": 0,
+                  "slashed": 0}}
+    burnt = recompute(lone, t, window)
+    emit("rule.lone", u32(share(lone["x"])) + u32(lone["x"]["rate"]) + u64(burnt["x"]))
+    assert (lone["x"]["rate"], burnt["x"]) == (FLOOR, 500)
+    # Correlated: A (1 in 100) caught first at 5%; B (10 in 100), whose
+    # epoch ended W later, raises A to 3 × 11% = 33%; C, ended W + 1 after A,
+    # correlates with B only. Rates never fall.
+    pairs = {"a": {"power": 1, "total": 100, "offence_time": t, "base": 10_000, "rate": 0,
+                   "slashed": 0}}
+    first = recompute(pairs, t, window)["a"]
+    pairs["b"] = {"power": 10, "total": 100, "offence_time": t + window, "base": 10_000,
+                  "rate": 0, "slashed": 0}
+    second = recompute(pairs, t + window, window)
+    pairs["c"] = {"power": 10, "total": 100, "offence_time": t + window + 1, "base": 10_000,
+                  "rate": 0, "slashed": 0}
+    third = recompute(pairs, t + window + 1, window)
+    assert (first, second["a"], pairs["a"]["rate"]) == (500, 2_800, 330_000_000)
+    assert pairs["b"]["rate"] == 630_000_000 and pairs["c"]["rate"] == 600_000_000
+    emit("rule.correlated",
+         u64(first) + u64(second["a"]) + u64(second["b"]) + u64(third.get("a", 0))
+         + u64(third["b"]) + u64(third["c"])
+         + u32(pairs["a"]["rate"]) + u32(pairs["b"]["rate"]) + u32(pairs["c"]["rate"]))
+    # Never lowered: X, of an open epoch, counts as now and correlates with P
+    # (ended W ago): 3 × 20% = 60%. When X's epoch ends 5 ms later, P falls
+    # out of X's window (W + 5), but X keeps 60%.
+    lower = {"p": {"power": 10, "total": 100, "offence_time": t - window, "base": 1_000,
+                   "rate": 0, "slashed": 0},
+             "x": {"power": 10, "total": 100, "offence_time": 0, "base": 1_000, "rate": 0,
+                   "slashed": 0}}
+    recompute(lower, t, window)
+    assert lower["x"]["rate"] == 600_000_000
+    lower["x"]["offence_time"] = t + 5
+    recompute(lower, t + 5, window)
+    assert lower["x"]["rate"] == 600_000_000 and lower["x"]["slashed"] == 600
+    emit("rule.never_lowered", u32(lower["x"]["rate"]) + u64(lower["x"]["slashed"]))
+    # A third of the power together loses everything: 4 of 10 → 3 × 40% capped.
+    third_power = {"z": {"power": 4, "total": 10, "offence_time": 0, "base": 777, "rate": 0,
+                         "slashed": 0}}
+    burnt = recompute(third_power, t, window)
+    assert (third_power["z"]["rate"], burnt["z"]) == (CAP, 777)
+    emit("rule.cap", u32(CAP) + u64(777))
+    # Taking 750: the bond (600) first, then unbonding funds oldest first.
+    bonded, left = take(600, [(t + 2, 100), (t + 1, 300)], 750)
+    assert (bonded, left) == (0, [(t + 1, 150), (t + 2, 100)])
+    emit("rule.take", u64(bonded) + b"".join(u64(r) + u64(a) for r, a in left))
+    # Release: asked at R, served until S > R: S + U; frozen until T + 2W.
+    r_at, served = t, t + 3 * DAY
+    emit("rule.release", u64(release_time(r_at, served, unbonding)))
+    emit("rule.frozen_until", u64(t + 2 * window))
+    assert frozen({"offence_time": t}, t + 2 * window - 1, window)
+    assert not frozen({"offence_time": t}, t + 2 * window, window)
+    assert frozen({"offence_time": 0}, t + 100 * window, window)
+    # The set that takes over epoch 4: the offender out, and validators[3]
+    # bonded below the minimum; none left halts the chain.
+    bonds = {v["id"]: 1_000 for v in validators}
+    bonds[validators[3]["id"]] = min_bond - 1
+    kept = next_set([(v["id"], v["pk"], v["power"]) for v in validators], {off_id}, bonds, min_bond)
+    kept_bytes = sequence([i + k + u64(p) for i, k, p in kept])
+    emit("rule.next_set", kept_bytes)
+    emit("rule.next_set_hash", h("validator-set", u64(epoch + 1) + kept_bytes))
+    assert next_set([(v["id"], v["pk"], v["power"]) for v in validators],
+                    {v["id"] for v in validators}, bonds, min_bond) is None
+
+    # Must be refused, each with the receipt its name claims.
+    same = evidence(1, u64(view), pair("vote-signature", u64(epoch) + u64(view), [blocks[0]] * 2))
+    emit("refused.identical", same)
+    swapped = evidence(1, u64(view), pair("vote-signature", u64(epoch) + u64(view), blocks[::-1]))
+    emit("refused.order", swapped)
+    two_set = h("validator-set", u64(2) + set_bytes)
+    other_set = sequence(entries[:3])
+    emit("refused.wrong_set", evidence(1, u64(view), pair("vote-signature", u64(epoch) + u64(view), blocks),
+                                       set_part=other_set))
+    stranger_sk, stranger_pk = keypair(7)
+    emit("refused.not_member",
+         evidence(1, u64(view), pair("vote-signature", u64(epoch) + u64(view), blocks, sk=stranger_sk),
+                  key=stranger_pk))
+    forged = bytearray(votes)
+    forged[-1] ^= 1
+    emit("refused.forged", bytes(forged))
+    other_context = bytes([0x45]) * 32 + u16(5)
+    emit("refused.other_chain",
+         evidence(1, u64(view), pair("vote-signature", u64(epoch) + u64(view), blocks, ctx=other_context)))
+    emit("refused.state_outside_epoch",
+         evidence(2, u64(2_500) + u8(2), state_pair(2_500, 2, claims)))
+    emit("refused.too_old", evidence(1, u64(view), pair("vote-signature", u64(2) + u64(view), blocks), ep=2))
+    emit("refused.unknown_epoch", evidence(1, u64(view), pair("vote-signature", u64(4) + u64(view), blocks), ep=4))
+    assert two_set == records[2][0]
+    verdicts = {
+        "refused.identical": "Malformed", "refused.order": "Malformed",
+        "refused.wrong_set": "WrongSet", "refused.not_member": "NotMember",
+        "refused.forged": "BadSignature", "refused.other_chain": "BadSignature",
+        "refused.state_outside_epoch": "Malformed", "refused.too_old": "TooOld",
+        "refused.unknown_epoch": "UnknownEpoch",
+    }
+    values = dict(out)
+    for name, verdict in verdicts.items():
+        got = check_evidence(values[name], context, epoch, records, {}, t, window)
+        assert got == verdict, (name, got)
+    # Wallet bond and unbond verdicts, and a bond signed as an approval's text.
+    for name in ("eth.bond.entry", "eth.unbond.entry", "sol.bond.ocms.entry", "sol.bond.raw.entry",
+                 "sol.unbond.ocms.entry", "sol.unbond.raw.entry"):
+        assert check_stake_action(values[name], context) == "ok", name
+    forged_amount = bytearray(values["sol.bond.raw.entry"])
+    forged_amount[1 + 1 + 32 + 8 + 1 + 32 + 7] ^= 1
+    emit("refused.wallet.bond_amount", bytes(forged_amount))
+    assert check_stake_action(bytes(forged_amount), context) == "BadSignature"
+    # An Ethereum bond whose amount was changed after signing.
+    forged_eth = bytearray(values["eth.bond.entry"])
+    forged_eth[1 + 1 + 20 + 8 + 1 + 32 + 7] ^= 1
+    emit("refused.wallet.eth_bond_amount", bytes(forged_eth))
+    assert check_stake_action(bytes(forged_eth), context) == "BadSignature"
+    # Registration verdicts.
+    assert check_registration(values["registration.entry"], context, set(), set()) == "Registered"
+    assert check_registration(values["registration.wallet.entry"], context, set(), set()) == "Registered"
+    assert check_registration(values["registration.entry"], context, set(), {new_validator}) == "AlreadyRegistered"
+    assert check_registration(values["registration.entry"], context, {new_validator}, set()) == "Removed"
+    bad = bytearray(values["registration.entry"])
+    bad[40] ^= 1  # the operator
+    emit("refused.registration.operator", bytes(bad))
+    assert check_registration(bytes(bad), context, set(), set()) == "BadSignature"
+    return out
+
+
 def render(vectors):
     lines = ["# Generated by tools/vectors/gen.py. Do not edit."]
     lines += [f"{name} {value.hex()}" for name, value in vectors]
@@ -1785,6 +2360,7 @@ def main():
         (COMMITMENT_V2_OUTPUT, build_commitment_v2()),
         (V3_OUTPUT, build_v3()),
         (WALLETS_OUTPUT, build_wallets()),
+        (ACCOUNTABILITY_OUTPUT, build_accountability()),
     ):
         text = render(vectors)
         if not args.check:

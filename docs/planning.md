@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-27. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. M9, accountability (evidence and slashing), is in progress: decided (D-217 to D-219), the specification next. Then come B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
+Status: updated 2026-11-27. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. M9, accountability (evidence and slashing), is in progress: decided (D-217 to D-219) and specified (D-220, protocol version 5); evidence in the node next. Then come B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -40,7 +40,7 @@ decisions log.
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
 | W4 | Wallet connection: Ethereum and Solana first | Done (2026-11-27, D-209 to D-216) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided (2026-11-27, D-217 to D-219) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
+| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided, E9.2 specified (2026-11-27, D-217 to D-220) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
 | M10 | Token economics (after M9) | Planned (2026-11-26) | Supply, rewards and fees decided, documented with their assumptions and reviewed legally; rewards and fees distributed by rule and conserved, equal on every node |
 | M11 | Aggregate or threshold signatures (after M10) | Planned (2026-11-26) | Certificates of a new protocol version, verified by nodes and the browser, with golden vectors; certificate size and verification cost measured against the baseline |
@@ -188,7 +188,7 @@ In order, the work that unblocks the most:
     genesis-named asset from an operator account, beside D-149's set changes; conflicting
     votes, proposals and state claims are offences; evidence for 14 days of block time,
     unbonding 15; correlated slashing with a 5% floor, burnt; offenders removed for good.
-    Next: E9.2, the specification and vectors.
+    E9.2 specified (D-220, protocol version 5, vectors). Next: E9.3, evidence in the node.
 
 ---
 
@@ -1705,19 +1705,32 @@ needs evidence beyond two statements for one slot; E9.5 settles it with the mode
 
 ### E9.2 Specification and vectors
 
-- [ ] Protocol version 5: the evidence entry kind; operator registration (signed by the
+- [x] Protocol version 5: the evidence entry kind; operator registration (signed by the
       consensus key), bond and unbond; their encodings, IDs, admission order and receipts.
-- [ ] State elements for registrations, bonds, unbonding funds, frozen offenders,
+- [x] State elements for registrations, bonds, unbonding funds, frozen offenders,
       permanently removed keys and the bond asset's burnt total, with commitment version 2
       keys.
-- [ ] The rules as functions: when a pair is evidence, a statement's time, the correlated
+- [x] The rules as functions: when a pair is evidence, a statement's time, the correlated
       rate and its raising, freezing, the set that takes over at a boundary (signed or
       current, minus offenders and members below the minimum bond), the chain halting
       with no member left.
-- [ ] Genesis: the bond asset, the minimum bond, both windows, operators and bonds at
+- [x] Genesis: the bond asset, the minimum bond, both windows, operators and bonds at
       genesis.
-- [ ] Golden vectors from the Python reference for every new encoding and rule, including
+- [x] Golden vectors from the Python reference for every new encoding and rule, including
       evidence that must be refused.
+
+Done (2026-11-27): [D-220](adr/D-220-protocol-version-5-specifies-registration-bonds-evidence-and-slashing.md)
+(`proposed`): operators bond from key accounts (transaction actions) and wallet accounts
+(wallet actions, EIP-712 and Solana text), and never change; frozen for twice the evidence
+window; unbonded funds return by themselves. The spec showed three gaps in D-218 as
+written, closed by D-220: a statement's time is its epoch's end (executed state cannot
+date a block); unbonded funds wait until the validator has left the set; evidence carries
+its epoch's set, checked against the recorded hash. [`orderbook.md`](orderbook.md#stake-evidence-and-slashing-m9-d-217-to-d-220),
+[`protocol.md`](protocol.md#protocol-version-5-m9-d-217-to-d-220);
+`crates/orderbook/tests/vectors/accountability.txt` (74 entries) from `tools/vectors/gen.py`,
+whose checks give every vector the receipt its name claims and work each rule through;
+eleven mutants of those checks, each caught. The Rust checks of the file come with E9.3
+and E9.4.
 
 ### E9.3 Evidence in the node
 

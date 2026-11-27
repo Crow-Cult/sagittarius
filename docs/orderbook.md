@@ -374,6 +374,242 @@ fixed keys, an agent record and its key and leaf, and forgeries that must fail (
 another address, another chain, a name with a newline, the raw text under the envelope
 format).
 
+## Stake, evidence and slashing (M9, D-217 to D-220)
+
+From protocol version 5 every validator's power is backed by a bond. Power still comes from
+D-149's signed set changes. A validator caught signing two conflicting statements for one
+slot loses part of its bond, which is burnt, and its key leaves the set for good. Version 5
+is version 4 with two more payload entry kinds, two more transaction actions, two more
+wallet actions, seven more state elements, two more receipts and a bond section in genesis.
+It needs the exchange. Specified in E9.2; nodes accept version 5 from E9.4.
+
+### Genesis
+
+```text
+ExchangeGenesis v5 = ExchangeGenesis ‖ BondGenesis
+BondGenesis        = bond_asset u32 ‖ min_bond u64 ‖ evidence_window_ms u64 ‖ unbonding_ms u64
+                     ‖ Vec<validator [32] ‖ operator [32] ‖ bond u64>   (IDs strictly ascending)
+```
+
+- **The bond asset** is any genesis asset. The devnet adds `STAKE` (0 decimals) with no
+  market (D-217).
+- **Windows.** `evidence_window_ms` is W, `unbonding_ms` is U, and `U > W`. The defaults
+  are W = 14 days and U = 15 days; the devnet uses minutes (D-218).
+- **Genesis validators.** The list registers each one, with its operator account and its
+  bond, which must be at least `min_bond`. It names exactly the genesis validators. Bonds
+  count towards the bond asset's supply.
+- **Constants.** `FREEZE` = 2 × W (D-220). `FLOOR` = 50,000,000 ppb (5%), `MULTIPLIER` = 3,
+  `CAP` = 1,000,000,000 ppb (D-219).
+
+### Payload entries
+
+```text
+Payload v5 entry = … | 0x04 ‖ Evidence | 0x05 ‖ Registration          (from version 5)
+
+Registration     = validator_key [32] ‖ operator [32] ‖ signature [64]
+RegistrationStmt = context ‖ validator_key [32] ‖ operator [32]
+signature        = Ed25519(BLAKE3(OperatorRegistration domain, RegistrationStmt))
+registration_id  = BLAKE3(Registration domain, RegistrationStmt)
+
+Evidence         = offender_key [32] ‖ epoch u64 ‖ validators Vec<ValidatorEntry> ‖ offence
+offence          = 0x00 Proposals   ‖ round u64 ‖ block_a [32] ‖ sig_a [64] ‖ block_b [32] ‖ sig_b [64]
+                 | 0x01 Votes       ‖ view u64  ‖ block_a [32] ‖ sig_a [64] ‖ block_b [32] ‖ sig_b [64]
+                 | 0x02 StateClaims ‖ height u64 ‖ commitment u8 ‖ claim_a ‖ sig_a [64] ‖ claim_b ‖ sig_b [64]
+claim            = block_id [32] ‖ state_root [32] [‖ next_set_hash [32]   (boundary heights only)]
+evidence_id      = BLAKE3(Evidence domain, context ‖ Evidence)
+```
+
+- **The signed statements are rebuilt** from the evidence under this chain's context, so
+  evidence from another chain never verifies:
+  - `ProposalStatement = context ‖ epoch ‖ round ‖ block`;
+  - `VoteStatement = context ‖ epoch ‖ view ‖ block`;
+  - `StateStatement = context ‖ epoch ‖ height ‖ block_id ‖ commitment ‖ state_root [‖ next_set_hash]`.
+
+  Each is checked under its usual domain (proposal-, vote- and state-signature).
+- **One slot per encoding.** The two statements share their slot by construction: one
+  round, one view, or one height and commitment. "Different slots" cannot be encoded.
+- **Timeouts and set-change signatures have no offence tag.** One view's timeouts sign the
+  same bytes, and signing two candidate sets is honest (D-218).
+- **Decoding refuses (`Malformed`):**
+  - `a ≥ b` as bytes (`block_a ≥ block_b`, or `claim_a ≥ claim_b`): identical statements,
+    and the second encoding of one offence;
+  - a commitment other than 1 or 2;
+  - a state claim's height outside epoch `epoch` (`(height − 1) / L ≠ epoch`), or of 0;
+  - a set that is not valid as genesis requires;
+  - an offender key that is not canonical (D-142);
+  - a trailing byte.
+- **Registrations.** `validator_key` is canonical (D-142). `operator` is any account: a key
+  account (D-17) or a wallet account (D-209). Anyone may submit a registration; it carries
+  no nonce, since a key registers once.
+
+### Transaction actions and wallet actions
+
+```text
+Action v5   = … | 0x04 Bond   ‖ validator [32] ‖ amount u64
+                | 0x05 Unbond ‖ validator [32] ‖ amount u64
+action (wallet, v5) = … | 0x02 Bond ‖ validator [32] ‖ amount u64
+                        | 0x03 Unbond ‖ validator [32] ‖ amount u64
+```
+
+- **`validator` is a validator ID** (`BLAKE3(ValidatorId domain, key)`). Amounts are in the
+  bond asset's smallest units, and positive.
+- **Who sends them.** A key account sends them in a transaction (phase A, beside `Transfer`).
+  A wallet account sends them as wallet actions (at admission, beside approvals). An agent
+  may not: `NotPermitted`. Before version 5 they do not decode.
+- **What the wallet signs.**
+  - Ethereum, the same EIP-712 domain as W4's:
+
+    ```text
+    BondStake(bytes32 chain,uint64 accountNonce,bytes32 validator,uint64 amount,string notice)
+    UnbondStake(bytes32 chain,uint64 accountNonce,bytes32 validator,uint64 amount)
+    notice = "Bonded funds back this validator. Some or all are burnt if it signs conflicting statements."
+    ```
+
+  - Solana, the same two formats as W4's, over the text:
+
+    ```text
+    Bond:    Sagittarius: bond stake to a validator      Unbond: Sagittarius: unbond stake from a validator
+             Chain: <chain id, 64 hex>                           Chain: <chain id, 64 hex>
+             Account nonce: <nonce>                              Account nonce: <nonce>
+             Validator: <validator ID, 64 hex>                   Validator: <validator ID, 64 hex>
+             Amount: <smallest units>                            Amount: <smallest units>
+             Bonded funds back this validator. Some or all are burnt if it signs conflicting statements.
+    ```
+
+### State
+
+```text
+0x06 ‖ validator [32] ‖ operator [32]                                   registration
+0x07 ‖ validator [32] ‖ bonded u64                                      bond (> 0)
+0x08 ‖ validator [32] ‖ requested_at u64 ‖ amount u64                   unbonding funds (> 0)
+0x09 ‖ validator [32] ‖ epoch u64 ‖ power u64 ‖ total u64 ‖ offence_time u64
+     ‖ base u64 ‖ rate_ppb u32 ‖ slashed u64                            a caught key, for good
+0x0A ‖ validator [32] ‖ served_until u64                                end of the last epoch served
+0x0B ‖ asset u32 ‖ burnt u64                                            burnt total (> 0)
+0x0C ‖ epoch u64 ‖ set_hash [32] ‖ total_power u64 ‖ ended_at u64       an epoch within the window
+```
+
+- **Commitment version 2 keys** are each element's tag and the fields before its first
+  value:
+  - `0x06 ‖ validator`, `0x07 ‖ validator`, `0x08 ‖ validator ‖ requested_at`;
+  - `0x09 ‖ validator`, `0x0A ‖ validator`, `0x0B ‖ asset`, `0x0C ‖ epoch`.
+- **Zero means not yet.** `offence_time` 0 means the offence's epoch has not ended;
+  `ended_at` 0 means the epoch is current.
+- **The epoch record** `0x0C` is written when an epoch starts (epoch 0 at genesis). It is
+  removed once `t − ended_at > W`.
+- **Conservation** for the bond asset becomes:
+  Σ (available + locked) + Σ bonded + Σ unbonding = supply. Burning lowers `supply` and
+  raises `burnt` by the same amount.
+- **The version 5 snapshot** is `0x06 ‖ contents ‖ agents ‖ accountability ‖ System`.
+  `accountability` holds the seven kinds in tag order, each `u32`-counted in key order and
+  each element without its tag.
+
+### Execution, in block order (D-112)
+
+`t` is the block's timestamp, `e` its epoch, and L the epoch length.
+
+1. **Release, before admission.** Each unbonding entry `(v, requested_at, amount)`, in key
+   order, returns to `v`'s operator's available balance when all of these hold:
+   - `v` is in neither the current set nor the pending one;
+   - `v` is not frozen;
+   - `t ≥ max(requested_at, served_until(v)) + U`.
+
+   Expired epoch records are removed.
+2. **Registration**, at admission: decode (`Malformed`), then signature (`BadSignature`),
+   then:
+   - `Removed` if the key was caught;
+   - `AlreadyRegistered` if it has a registration;
+   - otherwise `Registered`, and the element is written.
+3. **Bond and Unbond.** For a transaction, in phase A; for a wallet action, at admission
+   after its signature and nonce. Checked in order:
+   - **Bond:** `NotOperator` (no registration naming the sender), `KeyRemoved` (the key
+     was caught), `ZeroAmount`, `InsufficientBalance`. Then the amount moves from available
+     to `bonded`.
+   - **Unbond:** `NotOperator`, `ZeroAmount`, `InsufficientBond`. Then the amount moves
+     from `bonded` to the unbonding entry `(v, t)`, added to it if one exists.
+   - An unbond is allowed while frozen; the funds stay frozen.
+4. **Evidence**, at admission, cheapest checks first (D-110):
+   - decode (`Malformed`);
+   - `UnknownEpoch` if `epoch > e`;
+   - `TooOld` if there is no record `0x0C` for `epoch`, or it has ended and
+     `t − ended_at > W`;
+   - `WrongSet` if `BLAKE3(ValidatorSet domain, epoch ‖ validators)` is not its
+     `set_hash`;
+   - `NotMember` if no entry has `offender_key`;
+   - `AlreadyCaught` if the key was caught;
+   - both signatures, checked as one batch (`BadSignature`, D-137).
+
+   Then the offender `o` is caught (`Slashed`):
+   - its record is written: `power`, the set's `total`, `offence_time` = `ended_at` (or 0);
+   - `base` = its bond plus its unbonding funds;
+   - its rate is set (below), and the amount slashed burnt.
+5. **The boundary block** (height H_e = (e + 1) · L), after its entries:
+   - `ended_at(e)` = `t`;
+   - `served_until(v)` = `t` for every member `v` of S_e;
+   - every caught key of epoch `e` gets `offence_time` = `t`, and rates are recomputed;
+   - the set that takes over is fixed: the pending set, or S_e's members, for e + 1, minus
+     caught keys, minus members whose `bonded` is below `min_bond`. It becomes the pending
+     set, and the boundary claim's `next_set_hash` names it. With no member left, the
+     chain halts at the boundary (D-219). The first block of e + 1 then moves it in as
+     before, and writes epoch e + 1's record `0x0C`.
+6. **A set change** naming a caught key is refused (`RemovedKey`), checked after
+   `InvalidSet`.
+
+### Freezing and the correlated rate (D-219, D-220)
+
+```text
+time(o)    = offence_time(o) if set, else t                       (an open epoch counts as now)
+share(o)   = ⌊power(o) · 10^9 / total(o)⌋                         ppb
+s(o)       = Σ share(o') over caught keys o' with |time(o') − time(o)| ≤ W
+rate(o)    = max(rate(o), min(CAP, max(FLOOR, MULTIPLIER · s(o))))   never lowered
+slash(o)   = ⌊base(o) · rate(o) / 10^9⌋ − slashed(o)              taken from bonded, then unbonding oldest first
+frozen(o)  = offence_time(o) = 0, or t < offence_time(o) + FREEZE
+```
+
+- **When rates are recomputed.** For every caught key still frozen, whenever evidence
+  commits and at every boundary block, in key order.
+- **What moves.** Each slash burns from the bond asset's supply and adds to `burnt`. A
+  frozen key's unbonding funds are never released.
+- **Every node agrees.** Rates depend only on committed evidence and block times, so every
+  node slashes the same amounts.
+
+### Receipts
+
+```text
+Receipt v5 = … | 0x08 ‖ outcome u8                registration: 0 Registered | 1 AlreadyRegistered | 2 Removed
+               | 0x09 ‖ outcome u8 [‖ slashed u64 ‖ rate_ppb u32]   evidence: 0 Slashed (with the amount and rate)
+                                                  | 1 AlreadyCaught | 2 TooOld | 3 UnknownEpoch
+                                                  | 4 WrongSet | 5 NotMember
+reason v5  = … | 12 NotOperator | 13 InsufficientBond | 14 KeyRemoved        (Bond, Unbond results)
+wallet outcome v5 = … | 4 Bonded | 5 Unbonded | 6 NotOperator | 7 InsufficientBalance
+                    | 8 InsufficientBond | 9 KeyRemoved | 10 ZeroAmount
+set-change outcome v5 = … | 6 removed key
+```
+
+Evidence and registrations that do not decode are `Malformed`; a bad signature is
+`BadSignature`, as for every entry.
+
+### Domains
+
+| Domain | Context string |
+| --- | --- |
+| OperatorRegistration | `sagittarius 2026-11-27 v0 operator-registration` |
+| Registration | `sagittarius 2026-11-27 v0 registration` |
+| Evidence | `sagittarius 2026-11-27 v0 evidence` |
+
+Golden vectors: `crates/orderbook/tests/vectors/accountability.txt`, from the independent
+reference in `tools/vectors/gen.py`:
+
+- every encoding above, with registrations and evidence signed by fixed keys;
+- the wallet bond and unbond actions of both schemes and both Solana formats;
+- state elements with their keys and leaves;
+- the rules worked through: a lone offender at the floor, a correlated pair, a rate raised
+  by later evidence, slashing across bond and unbonding funds, release times, and the set
+  that takes over;
+- evidence that must be refused: identical statements, the wrong order, another epoch's
+  set, a non-member, a forged signature, another chain, and a state claim outside its
+  epoch.
+
 ## State, root and snapshot
 
 The executor's state is nonces, balances, supplies and resting orders, all in

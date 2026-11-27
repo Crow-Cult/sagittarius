@@ -81,6 +81,10 @@ Offences option 1, and windows option 1, decided 2026-11-27 (E9.1).
   - A statement's time is the time of the block it names or certifies. A
     vote or proposal for a block that never committed takes the time of the
     newest committed block of its epoch, so it cannot be backdated.
+  - Refined by [D-220](D-220-protocol-version-5-specifies-registration-bonds-evidence-and-slashing.md)
+    in E9.2: executed state cannot date a block, so a statement's time is
+    its epoch's end, and unbonded funds wait for the validator to leave the
+    set.
 
 ## Consequences
 

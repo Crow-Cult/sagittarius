@@ -445,7 +445,7 @@ section, two elements in the root's multiset hash beside the application's:
 0x11 ‖ next_epoch u64 ‖ validators Vec<ValidatorEntry>   the pending set, if any
 Receipt (both applications) = … | 0x05 ‖ outcome u8
 outcome = 0 pending | 1 wrong epoch | 2 already pending | 3 invalid set
-        | 4 no quorum | 5 bad signature
+        | 4 no quorum | 5 bad signature | 6 removed key (version 5, D-219)
 Snapshot = 0x03 ‖ toy contents ‖ System | 0x04 ‖ exchange contents ‖ System
 System   = epoch u64 ‖ current Vec<ValidatorEntry> ‖ pending Option<Vec<ValidatorEntry>>
 ```
@@ -483,7 +483,29 @@ agent transaction (an approved Ed25519 key placing and cancelling orders for a w
 account), one more state element, and two more receipts. Consensus is unchanged: entries
 stay opaque to it. Like version 3 it needs the exchange. The encodings, what the wallets
 sign and the admission rules are in [orderbook.md](orderbook.md#wallet-accounts-and-agents-w4-d-209-d-212).
-Version 4 is opt-in until W4 closes; version 3 chains are unchanged.
+Version 4 has been the exchange's default since W4.7 (D-216); version 3 chains are
+unchanged.
+
+### Protocol version 5 (M9, D-217 to D-220)
+
+Version 5 is version 4 with accountability. A validator's power still comes from D-149's
+set changes, but every member must be registered with an operator account and bonded. A
+validator that signs two conflicting proposals, votes or state claims for one slot can be
+caught by evidence, a payload entry anyone may submit. It is then slashed at a correlated
+rate, its funds are burnt, and its key leaves the set at the next boundary, for good.
+
+- **New entry kinds:** `0x04` evidence and `0x05` operator registration.
+- **Consensus is unchanged:** entries stay opaque to it, and timeouts and set-change
+  signatures are not offences.
+- **What does change:**
+  - the set that takes over at a boundary is the pending (or current) set minus caught
+    keys and members below the minimum bond, and the boundary claim's `next_set_hash`
+    names it;
+  - a set change naming a caught key is refused (outcome 6);
+  - with no member left the chain halts at the boundary.
+- **Where it is specified.** The encodings, the rules and the rates are in
+  [orderbook.md](orderbook.md#stake-evidence-and-slashing-m9-d-217-to-d-220). Version 5
+  needs the exchange. It is specified (E9.2); nodes accept it from E9.4.
 
 ### Toy transactions (decision D-17)
 
@@ -826,7 +848,10 @@ as long as nodes sync through that epoch. Keys of a past set that are later
 compromised could sign a conflicting closing proof or boundary certificate for
 an epoch that already ended; a node refuses a second epoch-change proof for an
 epoch it already holds, and syncs from genesis or from a trusted certified
-checkpoint (weak subjectivity). Slashing and evidence for this are later work.
+checkpoint (weak subjectivity). From version 5 a second state claim for one
+height, a boundary certificate included, is evidence against each signer while its
+epoch ended at most the evidence window ago (D-218, D-220); keys compromised after that
+are still answered only by weak subjectivity.
 
 ### Required cases (verification review, 2026-11-10)
 
