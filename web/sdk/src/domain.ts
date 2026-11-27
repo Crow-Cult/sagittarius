@@ -18,6 +18,11 @@ export const DOMAINS = {
   "state-key": "sagittarius 2026-11-24 v0 state-key",
   "state-leaf": "sagittarius 2026-11-24 v0 state-leaf",
   "state-node": "sagittarius 2026-11-24 v0 state-node",
+  // Wallet accounts and agent keys (W4, D-209, D-212).
+  "wallet-account-id": "sagittarius 2026-11-26 v0 wallet-account-id",
+  "wallet-action": "sagittarius 2026-11-26 v0 wallet-action",
+  "agent-transaction": "sagittarius 2026-11-26 v0 agent-transaction",
+  "agent-signature": "sagittarius 2026-11-26 v0 agent-signature",
 } as const
 
 export type Domain = keyof typeof DOMAINS

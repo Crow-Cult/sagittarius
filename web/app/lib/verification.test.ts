@@ -38,6 +38,7 @@ const live = (
     { asset: 0, available: 100n, locked: 5n },
     { asset: 1, available: 7n, locked: 0n },
   ],
+  agents: [],
   ...over,
 })
 const proven: VerifiedAccount = {

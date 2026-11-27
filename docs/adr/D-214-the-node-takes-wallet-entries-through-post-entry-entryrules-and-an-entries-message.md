@@ -17,6 +17,7 @@ enforced_by:
   - mempool/tests/entries::entries_share_the_pools_bounds
   - network::frame::tests::entries_gossip_is_a_version_4_message
   - scripts/devnet.py
+  - web/sdk/scripts/wallet-check.ts
   - .github/workflows/ci.yml
 ---
 

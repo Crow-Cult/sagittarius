@@ -38,7 +38,7 @@ decisions log.
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
 | M8 | Verified state in the browser (D-136, D-197 to D-199) | Done (2026-11-25): E8.1 to E8.7; new exchange chains are version 3 (D-207); a lying node is caught in CI | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
-| W4 | Wallet connection: Ethereum and Solana first | In progress: W4.1 to W4.5 done (2026-11-27, D-209 to D-214): decided, specified, crypto, execution, node | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
+| W4 | Wallet connection: Ethereum and Solana first | In progress: W4.1 to W4.6 done (2026-11-27, D-209 to D-214): decided, specified, crypto, execution, node, SDK | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | M9 | Accountability: equivocation evidence, stake and slashing (after W4) | Planned (2026-11-26) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
@@ -177,7 +177,7 @@ In order, the work that unblocks the most:
     per order, market orders within a slippage bound, sizing from the balance, order history.
 39. W4, wallet connection, Ethereum and Solana first: in progress. W4.1 decided
     (2026-11-26, D-209 to D-211): wallet-owned accounts with agent keys, devnet funds until
-    B1, viem and the Solana Wallet Standard. W4.2 specified (D-212, vectors). W4.3 done (D-213). W4.4 done (D-209 and D-212 accepted). W4.5 done (D-214). Next: W4.6, the SDK. Leverage is
+    B1, viem and the Solana Wallet Standard. W4.2 specified (D-212, vectors). W4.3 done (D-213). W4.4 done (D-209 and D-212 accepted). W4.5 done (D-214). W4.6 done. Next: W4.7, the app. Leverage is
     decided after W4, on that foundation, and stays in Later until then.
 40. After W4, the protocol milestones from Later, in this order (decided 2026-11-26): M9
     accountability (equivocation evidence, stake and slashing), M10 token economics, M11
@@ -1592,8 +1592,17 @@ into the cache; `/tx/{id}` for both kinds; agents in `/account/{id}`;
 
 ### W4.6 SDK
 
-- [ ] Encodings, the typed data and messages to sign, agent transactions, checks against the
+- [x] Encodings, the typed data and messages to sign, agent transactions, checks against the
       vectors; the light client verifies an account's agents.
+
+Done (2026-11-27): `web/sdk/src/wallet.ts`: wallet account IDs, wallet actions and agent
+transactions (encode, decode, IDs), the EIP-712 typed data in viem's shape and its digest,
+the Solana text in both envelopes, checks as the node makes them (low `s`, `v` 27 or 28,
+usable Ed25519 keys, safe names, place and cancel only), agent records; receipts `0x06` and
+`0x07`; `NodeClient.submitEntry`, `agentProof` and agents in `account`;
+`LightClient.verifyAgent`. Every W4.2 vector agrees in TypeScript; `devnet.py
+--protocol-version 4 --light-client` runs the SDK against five nodes. See
+[verification](verification.md#sdk-w46).
 
 ### W4.7 App
 

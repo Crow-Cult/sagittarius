@@ -202,6 +202,48 @@ describe("NodeClient", () => {
     expect(await client.transaction("ff".repeat(32))).toEqual({ status: "unknown" })
   })
 
+  test("W4 (D-214): agents in an account, an agent's proof, and an entry submitted and looked up", async () => {
+    const K = "0b".repeat(32)
+    const { client, seen } = fake({
+      [`/account/${A}`]: [
+        200,
+        `{"account": "${A}", "nonce": 2, "open_orders": 0, "balances": [], "agents": [{"key": "${K}",
+          "name": "Laptop", "approval": 0, "expires_at": 1766592000000, "nonce": 3}], ${STAMP}}`,
+      ],
+      [`/proof/agent/${A}/${K}`]: [
+        200,
+        `{"key": "05", "element": null, "proof": "0000000000", "account": "${A}", "agent": "${K}",
+          "record": {"approval": 4, "expires_at": 1766592000000, "nonce": 2, "name": "Phone"},
+          "height": 10, "block_id": "09", "epoch": 0, "root": "00", "certificate": "aa"}`,
+      ],
+      "/entry": [200, `{"id": "${"cc".repeat(32)}", "status": "known"}`],
+      [`/tx/${"cc".repeat(32)}`]: [
+        200,
+        `{"id": "${"cc".repeat(32)}", "status": "committed", "height": 9, "time": 1,
+          "receipt": {"kind": "wallet", "bytes": "0700", "outcome": "approved"}}`,
+      ],
+    })
+    expect((await client.account(A)).agents).toEqual([
+      { key: K, name: "Laptop", approval: 0n, expiresAt: 1766592000000n, nonce: 3n },
+    ])
+    const proof = await client.agentProof(A, K)
+    expect([proof.record, proof.agent, proof.height]).toEqual([
+      { approval: 4n, expiresAt: 1766592000000n, nonce: 2n, name: "Phone" },
+      K,
+      10n,
+    ])
+    expect(await client.submitEntry(new Uint8Array([2, 1, 2]))).toEqual({
+      id: "cc".repeat(32),
+      status: "known",
+    })
+    expect(seen.at(-1)?.url).toBe("http://node/entry")
+    expect(JSON.parse(seen.at(-1)?.body ?? "")).toEqual({ entry: "020102" })
+    expect((await client.transaction("cc".repeat(32))).status).toBe("committed")
+    expect(await client.transaction("cc".repeat(32))).toMatchObject({
+      receipt: { kind: "wallet", outcome: "approved" },
+    })
+  })
+
   test("errors carry the node's message and status; wrong shapes are refused", async () => {
     const { client } = fake({
       "/tx": [400, '{"error": "stale nonce"}'],

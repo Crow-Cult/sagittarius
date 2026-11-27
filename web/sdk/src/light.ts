@@ -29,18 +29,27 @@ import {
   verifyCertificate,
   writeValidatorEntry,
 } from "./certificate.ts"
-import type { AccountProof, EpochsPage, OrderProof, ProvenEntry } from "./client.ts"
+import type {
+  AccountProof,
+  AgentProof,
+  CertifiedAnswer,
+  EpochsPage,
+  OrderProof,
+  ProvenEntry,
+} from "./client.ts"
 import { type Genesis, parseGenesis } from "./genesis.ts"
 import { equalBytes, fromHex, toHex } from "./hex.ts"
 import type { OrderId, Side } from "./orderbook.ts"
 import {
   ProofError,
+  agentKey,
   balanceKey,
   decodeStateProof,
   nonceKey,
   orderKey,
   verifyStateProof,
 } from "./tree.ts"
+import { type AgentRecord, readAgentElement } from "./wallet.ts"
 
 /** What a node sent did not verify. */
 export class Refused extends Error {
@@ -119,6 +128,13 @@ export interface VerifiedAccount {
   readonly epoch: bigint
   readonly nonce: bigint
   readonly balances: readonly { readonly asset: number; readonly available: bigint; readonly locked: bigint }[]
+}
+
+/** D-214: an agent's record, or its absence, at a certified height. */
+export interface VerifiedAgent {
+  readonly height: bigint
+  readonly epoch: bigint
+  readonly record: AgentRecord | null
 }
 
 export interface VerifiedOrder {
@@ -274,7 +290,7 @@ export class LightClient {
   }
 
   /** The certificate an answer names, checked under its epoch's set. */
-  private certified(answer: AccountProof | OrderProof): Uint8Array {
+  private certified(answer: CertifiedAnswer): Uint8Array {
     const set = this.setOf(answer.epoch)
     if (set === undefined) throw new Refused(`epoch ${answer.epoch}'s set is not verified yet: sync first`)
     let claim: StateClaim
@@ -342,6 +358,39 @@ export class LightClient {
       return { asset: asset.id, available, locked }
     })
     return { height: answer.height, epoch: answer.epoch, nonce, balances }
+  }
+
+  /**
+   * D-214: an agent's record for a wallet account, verified present (its
+   * approval, expiry, nonce and name) or absent. Throws [`Refused`].
+   */
+  verifyAgent(answer: AgentProof, account: Uint8Array, agent: Uint8Array): VerifiedAgent {
+    const root = this.certified(answer)
+    if (answer.account !== toHex(account) || answer.agent !== toHex(agent)) {
+      throw new Refused("another agent")
+    }
+    const element = this.proven(root, answer, agentKey(account, agent), "the agent")
+    let record: AgentRecord | null = null
+    if (element !== undefined) {
+      try {
+        record = readAgentElement(element).record
+      } catch {
+        throw new Refused("the agent: not an agent record")
+      }
+    }
+    const shown = answer.record
+    if (
+      (shown === null) !== (record === null) ||
+      (shown !== null &&
+        record !== null &&
+        (shown.approval !== record.approval ||
+          shown.expiresAt !== record.expiresAt ||
+          shown.nonce !== record.nonce ||
+          shown.name !== record.name))
+    ) {
+      throw new Refused("the agent shown is not the one proven")
+    }
+    return { height: answer.height, epoch: answer.epoch, record }
   }
 
   /** An order by its market and ID, verified present or absent. */

@@ -1192,6 +1192,24 @@ includes a client's entry before gossip matters; the end-to-end test now submits
 transaction behind a gap, which only gossip can spread and only a dead lane can clear, and
 that check found the lane bug above.
 
+### SDK (W4.6)
+
+| Requirement | Evidence |
+| --- | --- |
+| The SDK computes every wallet and agent vector as Rust and Python do (D-212) | `web/sdk/test/vectors.test.ts` reads `crates/orderbook/tests/vectors/wallets.txt` (the file `orderbook/tests/wallets::rust_matches_the_wallet_vectors` and `orderbook/tests/wallets::rust_matches_the_agent_vectors` check): wallet account IDs, the EIP-712 type string, domain separator and digest (and EIP-712's own `Mail` example), the Solana text and both envelopes, wallet action and agent transaction bytes, IDs and preimages, signatures recovered and verified, agent records, receipts `0x06` and `0x07`; every entry in the file is covered, and an unknown receipt tag or outcome throws. Found by this test: the off-chain envelope's `0xff` was encoded as text (two bytes); it is now the raw byte. |
+| Wallet signatures are refused as the node refuses them | the vectors' forgeries in `web/sdk/test/vectors.test.ts` (a high `s`, another chain or address, raw text as the envelope, a forged name); `web/sdk/test/wallet.test.ts`: `v` outside 27 and 28 (including recovery bits 2 and 3 over small `r`, where `x = r + n` could recover a key), small-order and non-canonical Solana keys, names outside the safe set, agents sending anything but places and cancels. |
+| The light client verifies an account's agents (D-205, D-214) | `web/sdk/test/light.test.ts` (an agent's record, and its absence, under a certified root); `web/sdk/test/client.test.ts` (`/account` agents, `/proof/agent`, `POST /entry`, the wallet receipt). |
+| The SDK works against real version 4 nodes | `web/sdk/scripts/wallet-check.ts`, run by `scripts/devnet.py --protocol-version 4 --light-client` in CI: the faucet funds an Ethereum and a Solana wallet account; each approves an agent through `POST /entry` (EIP-712, then the off-chain envelope); the agents' bids rest as the wallet accounts' orders; the light client verifies the agents, the accounts and the orders on all five nodes from the genesis file; after a Solana revocation (raw text) the agent is proven absent everywhere and its next transaction refused by every node. |
+
+Mutants, 13, each caught: the notice left out of the EIP-712 digest, high `s` accepted, any
+`v` accepted, any Ethereum signer accepted, the off-chain envelope without its signer count,
+wallet accounts in the key domain, the approval not signed by the agent, an agent's name not
+compared by the light client, receipt `0x06`'s codes shifted, newlines allowed in names,
+small-order keys usable, a proof's expiry read from another field, and agent elements with
+no tree key. One survived the first run, any `v` accepted: decoding already refuses such
+bytes, and for a random `r` recovery bits 2 and 3 fail; a test over small `r`, where they
+can succeed, now catches it.
+
 
 ## Simulator contract
 

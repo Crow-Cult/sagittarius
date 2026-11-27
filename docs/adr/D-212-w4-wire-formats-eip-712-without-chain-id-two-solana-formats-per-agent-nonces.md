@@ -15,6 +15,8 @@ enforced_by:
   - orderbook/tests/wallets::keys_that_cannot_verify_do_not_decode
   - orderbook/tests/wallets::before_version_4_wallet_entries_are_malformed
   - orderbook/tests/wallets::snapshots_carry_the_agents_and_restore_the_same_root
+  - web/sdk/test/vectors.test.ts
+  - web/sdk/test/wallet.test.ts
 ---
 
 # D-212: Wallets sign EIP-712 typed data without a chain ID or one canonical Solana text in either of two envelopes; each agent has its own nonce bound to its approval; at most 8 agents with safe names

@@ -9,6 +9,28 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
 import {
+  AGENT_LIFETIME_MS,
+  agentElement,
+  agentKey,
+  agentPreimage,
+  agentTransactionEntry,
+  agentTransactionId,
+  decodeAgentTransactionEntry,
+  decodeWalletActionEntry,
+  eip712Digest,
+  eip712DomainSeparator,
+  eip712TypeString,
+  ethereumSignature,
+  recoverEthereumAddress,
+  signAgentTransaction,
+  solanaMessage,
+  solanaText,
+  verifyAgentTransaction,
+  verifyWalletAction,
+  walletAccountId,
+  walletActionEntry,
+  walletActionId,
+  type WalletOp,
   COMMITMENT_LTHASH,
   COMMITMENT_TREE,
   CertificateError,
@@ -82,6 +104,7 @@ const OB = load("crates/orderbook/tests/vectors/orderbook.txt")
 const V3 = load("crates/testkit/tests/vectors/v3.txt")
 const CV2 = load("crates/orderbook/tests/vectors/commitment_v2.txt")
 const ZIP = load("crates/crypto/tests/vectors/zip215.txt")
+const W = load("crates/orderbook/tests/vectors/wallets.txt")
 
 const covered = {
   v0: new Set<string>(),
@@ -90,10 +113,11 @@ const covered = {
   v3: new Set<string>(),
   cv2: new Set<string>(),
   zip: new Set<string>(),
+  w: new Set<string>(),
 }
 
 function vector(file: keyof typeof covered, name: string): string {
-  const table = { v0: V0, v2: V2, ob: OB, v3: V3, cv2: CV2, zip: ZIP }[file]
+  const table = { v0: V0, v2: V2, ob: OB, v3: V3, cv2: CV2, zip: ZIP, w: W }[file]
   const hex = table.get(name)
   if (hex === undefined) throw new Error(`no vector ${name} in ${file}`)
   covered[file].add(name)
@@ -342,7 +366,10 @@ describe("one encoding per value", () => {
     const tx = fromHex(vector("v0", "tx"))
     expect(() => decodeTransaction(new Uint8Array([...tx, 0]))).toThrow("trailing")
     expect(() => decodeTransaction(tx.slice(0, -1))).toThrow("needs 64 bytes")
-    expect(() => decodeReceipt(new Uint8Array([6]))).toThrow("receipt tag 6")
+    expect(() => decodeReceipt(new Uint8Array([8]))).toThrow("receipt tag 8")
+    // W4: receipts 6 and 7 carry a code from a closed list.
+    expect(() => decodeReceipt(new Uint8Array([6, 4]))).toThrow("agent refusal")
+    expect(() => decodeReceipt(new Uint8Array([7, 4]))).toThrow("wallet outcome")
     expect(() => decodeBody(fromHex("00000001" + "04"))).toThrow("action tag 4")
     const seventeen = encode((w) => w.u32(17))
     expect(() => decodeBody(seventeen)).toThrow("at most 16")
@@ -629,12 +656,132 @@ const NOT_FOR_CLIENTS: Record<keyof typeof covered, Record<string, string>> = {
   ),
   cv2: {},
   zip: {},
+  w: {},
 }
 // The toy key-value application's body and applied receipt, and its signed
 // transaction: the web app is for the exchange.
 for (const n of ["exec_body", "exec_tx", "exec_receipt_applied"]) {
   NOT_FOR_CLIENTS.v0[n] = "the toy key-value application"
 }
+
+describe("wallet accounts and agents (W4, D-212)", () => {
+  const ctx: ProtocolContext = { chainId: new Uint8Array(32).fill(0x44), version: 4 }
+  const agent = publicKeyOf(seed(0x31))
+  const solana = publicKeyOf(seed(0x21))
+  const eth = fromHex(vector("w", "eth.address"))
+  const approve = (name: string): WalletOp => ({ kind: "approve", agent, name })
+  const revoke: WalletOp = { kind: "revoke", agent }
+  const utf8 = new TextEncoder()
+
+  test("the context and both wallets' accounts, never key accounts", () => {
+    same("w", "context", encode((w) => w.raw(ctx.chainId).u16(4)))
+    same("w", "agent.key", agent)
+    same("w", "sol.address", solana)
+    same("w", "eth.account", walletAccountId({ scheme: "ethereum", address: eth }))
+    same("w", "sol.account", walletAccountId({ scheme: "solana", address: solana }))
+    same("w", "sol.key_account", accountId(solana))
+  })
+
+  test("Ethereum: the typed data, its digests, the signed entries and their IDs", () => {
+    same("w", "eip712.domain_type", utf8.encode(eip712TypeString("EIP712Domain")))
+    same("w", "eip712.approve_type", utf8.encode(eip712TypeString("ApproveAgent")))
+    same("w", "eip712.revoke_type", utf8.encode(eip712TypeString("RevokeAgent")))
+    same("w", "eip712.domain_separator", eip712DomainSeparator())
+    same("w", "eth.approve.digest", eip712Digest(ctx, 0n, approve("Laptop")))
+    same("w", "eth.revoke.digest", eip712Digest(ctx, 1n, revoke))
+    for (const [entry, id, digestName] of [
+      ["eth.approve.entry", "eth.approve.id", "eth.approve.digest"],
+      ["eth.revoke.entry", "eth.revoke.id", "eth.revoke.digest"],
+    ] as const) {
+      const bytes = fromHex(vector("w", entry))
+      const action = decodeWalletActionEntry(bytes)
+      expect(toHex(walletActionEntry(action))).toBe(toHex(bytes))
+      if (entry === "eth.approve.entry") same("w", "eth.approve.action", bytes.subarray(1))
+      expect(verifyWalletAction(ctx, action)).toBe(true)
+      same("w", id, walletActionId(ctx, action))
+      const signature = action.proof.signature
+      expect(toHex(recoverEthereumAddress(fromHex(vector("w", digestName)), signature)!)).toBe(toHex(eth))
+    }
+  })
+
+  test("Solana: the canonical texts, the off-chain envelope, both formats", () => {
+    same("w", "sol.approve.text", utf8.encode(solanaText(ctx, 0n, approve("Phone 2"))))
+    same("w", "sol.revoke.text", utf8.encode(solanaText(ctx, 1n, revoke)))
+    same("w", "sol.approve.envelope", solanaMessage(ctx, solana, 0n, approve("Phone 2"), "offchain-v1"))
+    for (const name of ["sol.approve.ocms.entry", "sol.approve.raw.entry", "sol.revoke.ocms.entry"]) {
+      const bytes = fromHex(vector("w", name))
+      const action = decodeWalletActionEntry(bytes)
+      expect(toHex(walletActionEntry(action))).toBe(toHex(bytes))
+      expect({ name, verified: verifyWalletAction(ctx, action) }).toEqual({ name, verified: true })
+    }
+    const ocms = decodeWalletActionEntry(fromHex(vector("w", "sol.approve.ocms.entry")))
+    same("w", "sol.approve.id", walletActionId(ctx, ocms))
+  })
+
+  test("the agent's transaction, signed here byte for byte, and its record in the tree", () => {
+    const body = fromHex(vector("w", "agent_tx.body"))
+    expect(decodeBody(body)).toEqual([place("bid", 6_400_000n, 2n, "gtc")])
+    const account = walletAccountId({ scheme: "ethereum", address: eth })
+    const tx = signAgentTransaction(ctx, seed(0x31), account, 0n, 0n, body)
+    same("w", "agent_tx.entry", agentTransactionEntry(tx))
+    same("w", "agent_tx.preimage", agentPreimage(ctx, account, agent, 0n, 0n, body))
+    same("w", "agent_tx.id", agentTransactionId(ctx, tx))
+    expect(verifyAgentTransaction(ctx, decodeAgentTransactionEntry(fromHex(vector("w", "agent_tx.entry"))))).toBe(true)
+    // Validly signed, though execution refuses them (another approval; a transfer).
+    for (const name of ["refused.agent_tx.other_approval", "refused.agent_tx.transfer"]) {
+      expect(verifyAgentTransaction(ctx, decodeAgentTransactionEntry(fromHex(vector("w", name))))).toBe(true)
+    }
+    const record = { approval: 0n, expiresAt: 1_764_000_000_000n + AGENT_LIFETIME_MS, nonce: 1n, name: "Laptop" }
+    const element = agentElement(account, agent, record)
+    same("w", "agent.record", element)
+    same("w", "agent.key_v2", agentKey(account, agent))
+    expect(toHex(elementKey(element)!)).toBe(vector("w", "agent.key_v2"))
+    const path = treePath(agentKey(account, agent))
+    same("w", "agent.path", path)
+    same("w", "agent.leaf", treeLeaf(path, element))
+  })
+
+  test("the new receipts", () => {
+    for (const [name, receipt] of [
+      ["receipt.not_permitted", { kind: "agent-refused", refusal: "not-permitted" }],
+      ["receipt.approved", { kind: "wallet", outcome: "approved" }],
+      ["receipt.too_many_agents", { kind: "wallet", outcome: "too-many-agents" }],
+    ] as const) {
+      same("w", name, encodeReceipt(receipt))
+      expect(decodeReceipt(fromHex(vector("w", name)))).toEqual(receipt)
+    }
+  })
+
+  test("forgeries are refused: a high s, another chain or address, a raw text as the envelope, a forged name", () => {
+    for (const name of [
+      "forged.eth.high_s",
+      "forged.eth.other_chain",
+      "forged.eth.other_address",
+      "forged.sol.raw_as_envelope",
+    ]) {
+      const action = decodeWalletActionEntry(fromHex(vector("w", name)))
+      expect({ name, verified: verifyWalletAction(ctx, action) }).toEqual({ name, verified: false })
+    }
+    expect(() => decodeWalletActionEntry(fromHex(vector("w", "forged.name_newline")))).toThrow()
+  })
+
+  test("EIP-712's published example recovers its signer; its twins do not", () => {
+    // EIP-712's Mail example, signed by keccak256("cow") = 0xCD2a…D826.
+    const digestOf = fromHex("be609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2")
+    const rs = "4355c47d63924e8a72e509b65029052eb6c299d53a04e167c5775fd466751c9d07299936d304c153f6443dfa05f40ff007d72911b6f72307f996231605b91562"
+    const cow = "cd2a3d9f938e13cd947ec05abc7fe734df8dd826"
+    expect(toHex(recoverEthereumAddress(digestOf, ethereumSignature(`0x${rs}1c`))!)).toBe(cow)
+    // A wallet answering v as 0/1 is normalized to 27/28.
+    expect(toHex(recoverEthereumAddress(digestOf, ethereumSignature(`0x${rs}01`))!)).toBe(cow)
+    expect(toHex(recoverEthereumAddress(digestOf, ethereumSignature(`0x${rs}1b`)) ?? new Uint8Array())).not.toBe(cow)
+    expect(recoverEthereumAddress(digestOf, fromHex(`${rs}1d`))).toBeUndefined()
+    // n − s: the malleable twin.
+    const n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
+    const s = BigInt(`0x${rs.slice(64)}`)
+    const twin = `${rs.slice(0, 64)}${(n - s).toString(16).padStart(64, "0")}1b`
+    expect(recoverEthereumAddress(digestOf, fromHex(twin))).toBeUndefined()
+  })
+})
 
 test("every vector is covered or listed with a reason", () => {
   for (const [file, table] of [
@@ -644,6 +791,7 @@ test("every vector is covered or listed with a reason", () => {
     ["v3", V3],
     ["cv2", CV2],
     ["zip", ZIP],
+    ["w", W],
   ] as const) {
     const unaccounted = [...table.keys()].filter(
       (n) => !covered[file].has(n) && NOT_FOR_CLIENTS[file][n] === undefined

@@ -99,11 +99,25 @@ export interface Balance {
   readonly locked: bigint
 }
 
+/** D-214: an agent key of a wallet account, as `/account/{id}` lists it. */
+export interface AgentView {
+  readonly key: string
+  readonly name: string
+  /** The wallet nonce of its approval. */
+  readonly approval: bigint
+  /** Block time (ms) from which it no longer acts. */
+  readonly expiresAt: bigint
+  /** Its next nonce. */
+  readonly nonce: bigint
+}
+
 export interface AccountView extends Stamp {
   readonly account: string
   readonly nonce: bigint
   readonly openOrders: number
   readonly balances: readonly Balance[]
+  /** A wallet account's agents (D-214); none for a key account or before version 4. */
+  readonly agents: readonly AgentView[]
 }
 
 export interface RestingOrder {
@@ -171,6 +185,18 @@ export interface OrderProof extends CertifiedAnswer, ProvenEntry {
     readonly side: Side
     readonly price: bigint
     readonly remaining: bigint
+  } | null
+}
+
+/** D-214: an agent's record for an account, proven present or absent. */
+export interface AgentProof extends CertifiedAnswer, ProvenEntry {
+  readonly account: string
+  readonly agent: string
+  readonly record: {
+    readonly approval: bigint
+    readonly expiresAt: bigint
+    readonly nonce: bigint
+    readonly name: string
   } | null
 }
 
@@ -428,6 +454,37 @@ export class NodeClient {
           locked: int(b, "locked"),
         }
       }),
+      agents: (o.agents === undefined ? [] : arr(o.agents, "agents")).map((v) => {
+        const a = obj(v, "agent")
+        return {
+          key: str(a, "key"),
+          name: str(a, "name"),
+          approval: int(a, "approval"),
+          expiresAt: int(a, "expires_at"),
+          nonce: int(a, "nonce"),
+        }
+      }),
+    }
+  }
+
+  /** D-214: an agent's record for an account, proven present or absent. */
+  async agentProof(account: Uint8Array | string, agent: Uint8Array | string): Promise<AgentProof> {
+    const o = await this.get(`/proof/agent/${hexOf(account)}/${hexOf(agent)}`)
+    const record = o.record === null ? null : obj(o.record ?? null, "record")
+    return {
+      ...certified(o),
+      ...entry(o),
+      account: str(o, "account"),
+      agent: str(o, "agent"),
+      record:
+        record === null
+          ? null
+          : {
+              approval: int(record, "approval"),
+              expiresAt: int(record, "expires_at"),
+              nonce: int(record, "nonce"),
+              name: str(record, "name"),
+            },
     }
   }
 
@@ -536,6 +593,21 @@ export class NodeClient {
       time: intOrNull(o, "time"),
       receipt: decodeReceipt(fromHex(str(receipt, "bytes"))),
     }
+  }
+
+  /**
+   * D-214: a payload entry, kind byte first (a wallet action or an agent
+   * transaction, D-212), answered as [`NodeClient.submit`] is.
+   */
+  async submitEntry(entry: Uint8Array): Promise<Submitted> {
+    const o = (await this.call("/entry", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ entry: toHex(entry) }),
+    })) as Obj
+    const status = str(o, "status")
+    if (status !== "admitted" && status !== "known") shape(`status ${status}`, o)
+    return { id: str(o, "id"), status }
   }
 
   async submit(tx: Transaction): Promise<Submitted> {

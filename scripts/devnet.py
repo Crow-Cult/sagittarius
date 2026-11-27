@@ -480,6 +480,26 @@ def light_check(genesis, client_dir, binary, nonce, epoch, nodes):
     return reports
 
 
+def wallet_check(genesis, client_dir, nodes):
+    """W4.6 (D-214): the SDK's wallet flow on every node of a version 4
+    chain: two stand-in wallets funded by the faucet approve agents, the
+    agents trade, the light client verifies the records, accounts and
+    orders on each node, and a revoked agent is proven absent and refused."""
+    bun = shutil.which("bun")
+    if bun is None:
+        raise RuntimeError("--light-client needs bun on PATH")
+    args = [bun, "scripts/wallet-check.ts", "--genesis", str(genesis), "--faucet-key",
+            str(client_dir / "consensus.key")]
+    args += [f"http://{node.api}" for node in nodes]
+    result = subprocess.run(args, cwd=ROOT / "web" / "sdk", capture_output=True, text=True,
+                            timeout=TIMEOUT * (len(nodes) + 4), check=False)
+    steps = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    errors = [s for s in steps if "error" in s]
+    if result.returncode != 0 or errors:
+        raise RuntimeError(f"the wallet check failed: {errors or result.stdout + result.stderr}")
+    return steps
+
+
 def scenario(binary, workdir, keep, app, version=None, light_client=False):
     version = version or default_version(app)
     membership = int(version) >= 2
@@ -585,6 +605,13 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
                         f"{r['unavailable']} answers of 503 first")
                 log(f"the light client followed the links to epoch {epoch} and verified "
                     f"proofs on all {len(reports)} nodes")
+                if int(version) >= 4:
+                    steps = wallet_check(genesis, client_dir, everyone)
+                    verified = sum(1 for s in steps if s.get("step") == "verified")
+                    log(f"wallets: an Ethereum and a Solana wallet approved agents that traded; "
+                        f"the light client verified agents, accounts and orders on "
+                        f"{verified // 2} nodes, before and after a revocation, and every node "
+                        f"refused the revoked agent")
 
         code, metrics = http(victim.api, "GET", "/metrics")
         if code != 200 or "sagittarius_finalized_height" not in metrics:
@@ -685,11 +712,12 @@ def main():
                              "exchange and 2 on key-value; D-174, D-207; 4 adds wallet "
                              "accounts, D-212)")
     parser.add_argument("--light-client", action="store_true",
-                        help="version 3: check every node with the SDK's light client (D-198)")
+                        help="versions 3 and 4: check every node with the SDK's light client "
+                             "(D-198); on 4, also the SDK's wallet flow (D-214)")
     args = parser.parse_args()
     version = args.protocol_version or default_version(args.app)
-    if args.light_client and version != "3":
-        parser.error("--light-client needs protocol version 3 (the exchange's default)")
+    if args.light_client and version not in ("3", "4"):
+        parser.error("--light-client needs protocol version 3 (the exchange's default) or 4")
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))

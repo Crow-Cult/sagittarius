@@ -9,6 +9,9 @@ import { ed25519 } from "@noble/curves/ed25519.js"
 
 import {
   type AccountProof,
+  type AgentProof,
+  agentElement,
+  agentKey,
   COMMITMENT_LTHASH,
   COMMITMENT_TREE,
   type EpochsPage,
@@ -267,6 +270,8 @@ const elements = [
   encode((w) => w.u8(2).raw(alice).u32(0).u64(900n).u64(100n)),
   encode((w) => w.u8(2).raw(bob).u32(1).u64(5n).u64(0n)),
   encode((w) => w.u8(4).u32(0).u64(order1.height).u32(order1.txIndex).u16(order1.actionIndex).raw(alice).u8(1).u64(6_500_000n).u64(1n)),
+  // D-214: an agent of alice's (W4).
+  agentElement(alice, publicKeyOf(seed(42)), { approval: 3n, expiresAt: 9_000n, nonce: 4n, name: "Laptop" }),
 ]
 const root = treeRoot(elements)
 const HEIGHT = 2010n
@@ -381,6 +386,43 @@ describe("state proofs (D-197, D-205)", () => {
     expect(() => client.verifyOrder(answer(order1, null), 0, order1)).toThrow(/order shown/)
     expect(() => client.verifyOrder(answer(order1, shown), 0, missing)).toThrow(/another order/)
   })
+})
+
+test("D-214: an agent's record, present or absent, verifies; a changed one is refused", async () => {
+  const client = await synced()
+  const laptop = publicKeyOf(seed(42))
+  const other = publicKeyOf(seed(43))
+  const answer = (agent: Uint8Array, record: AgentProof["record"]): AgentProof => ({
+    height: HEIGHT,
+    blockId: "09".repeat(32),
+    epoch: 2n,
+    root: toHex(root),
+    certificate: certificateAt(),
+    ...entryOf(agentKey(alice, agent)),
+    account: toHex(alice),
+    agent: toHex(agent),
+    record,
+  })
+  const shown = { approval: 3n, expiresAt: 9_000n, nonce: 4n, name: "Laptop" }
+  expect(client.verifyAgent(answer(laptop, shown), alice, laptop)).toEqual({
+    height: HEIGHT,
+    epoch: 2n,
+    record: shown,
+  })
+  expect(client.verifyAgent(answer(other, null), alice, other).record).toBeNull()
+  for (const lie of [
+    { ...shown, nonce: 5n },
+    { ...shown, expiresAt: 9_001n },
+    { ...shown, approval: 2n },
+    { ...shown, name: "Phone" },
+  ]) {
+    expect(() => client.verifyAgent(answer(laptop, lie), alice, laptop)).toThrow(/agent shown/)
+  }
+  // A present agent hidden, an absent one invented, another agent's answer.
+  expect(() => client.verifyAgent(answer(laptop, null), alice, laptop)).toThrow(/agent shown/)
+  expect(() => client.verifyAgent(answer(other, shown), alice, other)).toThrow(/agent shown/)
+  expect(() => client.verifyAgent(answer(laptop, shown), alice, other)).toThrow(/another agent/)
+  expect(() => client.verifyAgent(answer(laptop, shown), bob, laptop)).toThrow(/another agent/)
 })
 
 test("a leaf and a node are the definition's", () => {

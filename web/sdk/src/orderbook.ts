@@ -116,6 +116,16 @@ export type Receipt =
   | { readonly kind: "malformed" }
   /** A set-change entry's outcome (D-149), kept as its bytes. */
   | { readonly kind: "set-change"; readonly outcome: Uint8Array }
+  /** An agent transaction refused by its agent's record or scope (D-212). */
+  | { readonly kind: "agent-refused"; readonly refusal: AgentRefusal }
+  /** What a wallet action did (D-212). */
+  | { readonly kind: "wallet"; readonly outcome: WalletOutcome }
+
+/** Receipt `0x06`'s refusals and `0x07`'s outcomes, by code (D-212). */
+export const AGENT_REFUSALS = ["unknown-agent", "other-approval", "expired", "not-permitted"] as const
+export type AgentRefusal = (typeof AGENT_REFUSALS)[number]
+export const WALLET_OUTCOMES = ["approved", "revoked", "too-many-agents", "unknown-agent"] as const
+export type WalletOutcome = (typeof WALLET_OUTCOMES)[number]
 
 export interface Asset {
   readonly id: number
@@ -273,6 +283,10 @@ export function writeReceipt(w: Writer, receipt: Receipt): Writer {
       return w.u8(4)
     case "set-change":
       return w.u8(5).raw(receipt.outcome)
+    case "agent-refused":
+      return w.u8(6).u8(AGENT_REFUSALS.indexOf(receipt.refusal))
+    case "wallet":
+      return w.u8(7).u8(WALLET_OUTCOMES.indexOf(receipt.outcome))
   }
 }
 
@@ -296,6 +310,16 @@ export function decodeReceipt(bytes: Uint8Array): Receipt {
         return { kind: "malformed" }
       case 5:
         return { kind: "set-change", outcome: r.raw(r.remaining) }
+      case 6: {
+        const refusal = AGENT_REFUSALS[r.u8()]
+        if (refusal === undefined) throw new DecodeError("agent refusal")
+        return { kind: "agent-refused", refusal }
+      }
+      case 7: {
+        const outcome = WALLET_OUTCOMES[r.u8()]
+        if (outcome === undefined) throw new DecodeError("wallet outcome")
+        return { kind: "wallet", outcome }
+      }
       default:
         throw new DecodeError(`receipt tag ${kind}`)
     }

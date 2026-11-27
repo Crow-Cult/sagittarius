@@ -91,6 +91,7 @@ export function resetFake() {
       { asset: 0, available: 100_000_000n, locked: 0n },
       { asset: 1, available: 99_957_498_913n, locked: 6_300_000n },
     ],
+    agents: [],
   }
   fake.orders = { ...STAMP, orders: [], next: null }
   fake.fills = { ...STAMP, trades: [], next: null, truncated: false }

@@ -20,7 +20,7 @@ export const MAX_ELEMENT = 128
 const EMPTY = new Uint8Array(32)
 
 /** Each kind's tag and the length of its key, the identity prefix. */
-const KEY_LENGTH: Readonly<Record<number, number>> = { 1: 33, 2: 37, 3: 5, 4: 19 }
+const KEY_LENGTH: Readonly<Record<number, number>> = { 1: 33, 2: 37, 3: 5, 4: 19, 5: 65 }
 
 /** The key of a state element; `undefined` if it is not one. */
 export function elementKey(element: Uint8Array): Uint8Array | undefined {
@@ -39,6 +39,11 @@ export function balanceKey(account: Uint8Array, asset: number): Uint8Array {
 
 export function orderKey(market: number, id: OrderId): Uint8Array {
   return writeOrderId(new Writer().u8(4).u32(market), id).finish()
+}
+
+/** An agent's record for an account (D-212): `0x05 ‖ account ‖ agent`. */
+export function agentKey(account: Uint8Array, agent: Uint8Array): Uint8Array {
+  return new Writer().u8(5).raw(account, 32).raw(agent, 32).finish()
 }
 
 export function treePath(key: Uint8Array): Uint8Array {

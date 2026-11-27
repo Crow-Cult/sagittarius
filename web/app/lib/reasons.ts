@@ -52,5 +52,20 @@ export function receiptText(r: Receipt): string {
       return "malformed"
     case "set-change":
       return "set change"
+    // W4 (D-212): an agent's transaction refused, or what a wallet did.
+    case "agent-refused":
+      return {
+        "unknown-agent": "refused: this key is not an approved agent",
+        "other-approval": "refused: the agent was approved again since",
+        expired: "refused: the agent's approval expired",
+        "not-permitted": "refused: agents only place and cancel orders",
+      }[r.refusal]
+    case "wallet":
+      return {
+        approved: "agent approved",
+        revoked: "agent revoked",
+        "too-many-agents": "refused: the account has 8 agents",
+        "unknown-agent": "no such agent to revoke",
+      }[r.outcome]
   }
 }
