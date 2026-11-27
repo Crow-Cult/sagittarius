@@ -18,7 +18,7 @@ export function MarketView({ id }: { id: number }) {
   const { market, isPending, error } = useMarket(id)
   const book = useBook(id, 1)
   const tape = useTape(id)
-  if (isPending) return <Skeleton className="h-[32rem] w-full" />
+  if (isPending) return <Skeleton className="min-h-0 w-full flex-1" />
   if (!market) {
     return (
       <div className="space-y-3">
@@ -34,9 +34,9 @@ export function MarketView({ id }: { id: number }) {
   const top = book.data ? topOfBook(book.data) : undefined
   const last = tape.data?.trades.find((t) => t.size > 0n)
   return (
-    <div className="space-y-4">
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
       <NodeError error={book.error ?? tape.error} />
-      <header className="flex flex-wrap items-baseline gap-x-6 gap-y-1">
+      <header className="flex shrink-0 flex-wrap items-baseline gap-x-6 gap-y-1">
         <h1 className="text-xl font-medium">
           {units.base.symbol}/{units.quote.symbol}
         </h1>
@@ -75,20 +75,26 @@ export function MarketView({ id }: { id: number }) {
           </div>
         </dl>
       </header>
-      <div className="grid gap-4 lg:grid-cols-[1fr_20rem_18rem]">
-        <PriceChart market={id} units={units} />
-        <DepthLadder market={id} units={units} />
-        <TradeTape market={id} units={units} />
+      <div className="grid min-h-0 flex-1 grid-cols-3 grid-rows-[minmax(0,1.15fr)_minmax(0,1fr)] gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(14rem,18rem)_minmax(14rem,17rem)_minmax(16rem,18rem)] xl:grid-rows-1">
+        <div className="col-span-3 min-h-0 xl:col-span-1">
+          <PriceChart market={id} units={units} />
+        </div>
+        <div className="min-h-0">
+          <DepthLadder market={id} units={units} />
+        </div>
+        <div className="min-h-0">
+          <TradeTape market={id} units={units} />
+        </div>
+        <div className="min-h-0">
+          <OrderForm
+            market={id}
+            units={units}
+            minLots={market.market.minLots}
+            takerFeeBps={market.market.takerFeeBps}
+          />
+        </div>
       </div>
-      <div className="grid gap-4 lg:grid-cols-[22rem_1fr]">
-        <OrderForm
-          market={id}
-          units={units}
-          minLots={market.market.minLots}
-          takerFeeBps={market.market.takerFeeBps}
-        />
-        <MyOrders market={id} units={units} />
-      </div>
+      <MyOrders market={id} units={units} />
     </div>
   )
 }

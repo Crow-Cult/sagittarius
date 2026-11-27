@@ -18,7 +18,7 @@ export function LieBanner() {
       role={trust.paused ? "alert" : "status"}
       className="border-b border-destructive/40 bg-destructive/10"
     >
-      <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-3 px-4 py-3 text-sm">
+      <div className="mx-auto flex max-w-[96rem] flex-wrap items-center gap-3 px-4 py-3 text-sm">
         <p className="min-w-0 flex-1">
           <strong>The node lied.</strong> {trust.lie.reason}.{" "}
           {trust.paused

@@ -146,8 +146,8 @@ export function PriceChart({
   }, [data, colors, seconds])
 
   return (
-    <Card className="h-full gap-2">
-      <CardHeader>
+    <Card className="h-full min-h-0 gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
         <CardTitle>
           Price ({units.base.symbol}/{units.quote.symbol})
         </CardTitle>
@@ -165,8 +165,8 @@ export function PriceChart({
           ))}
         </div>
       </CardHeader>
-      <CardContent className="flex-1">
-        <div className="relative h-full min-h-80 w-full">
+      <CardContent className="min-h-0 flex-1">
+        <div className="relative h-full min-h-0 w-full">
           <div ref={box} className="absolute inset-0" />
           {data.length === 0 ? (
             <p className="absolute inset-0 grid place-items-center text-sm text-muted-foreground">

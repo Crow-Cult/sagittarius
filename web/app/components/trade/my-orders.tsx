@@ -281,12 +281,12 @@ export function MyOrders({
         fills
       ).slice(0, HISTORY_SHOWN)
   return (
-    <Card>
-      <CardHeader>
+    <Card className="max-h-44 min-h-0 shrink-0 gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
         <CardTitle>Your orders</CardTitle>
         <Stamp stamp={orders.data} />
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="min-h-0 space-y-4 overflow-y-auto">
         {mine.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No open orders in this market.

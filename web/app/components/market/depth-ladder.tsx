@@ -40,10 +40,10 @@ function Rows({
           />
           <span className="relative">{units.price(level.price)}</span>
         </td>
-        <td className="py-0.5 pr-2 text-right tabular-nums">
+        <td className="py-0.5 pl-2 text-right whitespace-nowrap tabular-nums">
           {units.size(level.lots)}
         </td>
-        <td className="py-0.5 text-right text-muted-foreground tabular-nums">
+        <td className="py-0.5 pl-2 text-right whitespace-nowrap text-muted-foreground tabular-nums">
           {units.size(sum)}
         </td>
       </tr>
@@ -68,28 +68,32 @@ export function DepthLadder({
       ].reduce((a, b) => (a > b ? a : b))
     : 0n
   return (
-    <Card className="gap-2">
-      <CardHeader>
-        <CardTitle>Order book</CardTitle>
-        <span className="flex flex-wrap items-center justify-end gap-2">
-          <NodesWord />
+    <Card className="h-full min-h-0 gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
+        <div className="flex w-full min-w-0 flex-col gap-1">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+            <CardTitle className="shrink-0">Order book</CardTitle>
+            <NodesWord />
+          </div>
           <Stamp stamp={data} />
-        </span>
+        </div>
       </CardHeader>
-      <CardContent>
+      <CardContent className="min-h-0 flex-1 overflow-auto px-3">
         {!data ? (
-          <Skeleton className="h-80 w-full" />
+          <Skeleton className="h-full min-h-40 w-full" />
         ) : (
-          <table className="w-full text-xs" aria-label="Order book">
-            <thead>
+          <table className="w-full table-fixed text-xs" aria-label="Order book">
+            <thead className="sticky top-0 bg-card">
               <tr className="text-muted-foreground">
-                <th className="pb-1 text-left font-medium">
+                <th className="w-[46%] pb-1 text-left font-medium whitespace-nowrap">
                   Price ({units.quote.symbol})
                 </th>
-                <th className="pb-1 text-right font-medium">
+                <th className="w-[27%] pb-1 pl-2 text-right font-medium whitespace-nowrap">
                   Size ({units.base.symbol})
                 </th>
-                <th className="pb-1 text-right font-medium">Total</th>
+                <th className="w-[27%] pb-1 pl-2 text-right font-medium whitespace-nowrap">
+                  Total
+                </th>
               </tr>
             </thead>
             <tbody>

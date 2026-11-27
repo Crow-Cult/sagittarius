@@ -7,6 +7,7 @@ import { FinalityFlow } from "@/components/landing/finality-flow"
 import { HeroFibers } from "@/components/landing/hero-fibers"
 import { GITHUB_URL } from "@/components/landing/links"
 import { LiveStrip } from "@/components/landing/live-strip"
+import TextType from "@/components/landing/text-type"
 
 export const metadata: Metadata = {
   title: { absolute: "Fathom · a spot exchange on the Sagittarius network" },
@@ -129,23 +130,35 @@ export default function LandingPage() {
           aria-hidden="true"
           className="pointer-events-none absolute inset-x-0 -bottom-px h-1/2 bg-gradient-to-t from-background from-28% to-transparent"
         />
-        <div className="relative mx-auto flex min-h-[calc(100svh-4.25rem)] max-w-6xl flex-col justify-center px-4 py-16 sm:px-6">
-          <div className="max-w-xl sm:max-w-2xl">
+        <div className="relative mx-auto flex min-h-[calc(100svh-4.25rem)] max-w-6xl flex-col justify-center px-4 pt-16 pb-32 sm:px-6">
+          <div className="max-w-4xl">
             <p className="text-sm text-primary">Sagittarius devnet</p>
-            <h1 className="mt-4 max-w-xl font-heading text-4xl leading-tight sm:text-6xl">
-              Keep your keys. Check every step.
-            </h1>
-            <p className="mt-6 max-w-xl text-lg text-muted-foreground">
+            <TextType
+              as="h1"
+              text={["Keep your keys.", "Check every step."]}
+              typingSpeed={100}
+              pauseDuration={1500}
+              deletingSpeed={50}
+              deleteMode="backspace"
+              typeEffect="fade"
+              mistakes={0.2}
+              cursorStyle="bar"
+              cursorClassName="text-primary"
+              cursorGlide
+              showCursor
+              className="mt-4 max-w-4xl font-heading text-[2.5rem] leading-[1.05] sm:text-7xl lg:text-8xl"
+            />
+            <p className="mt-6 max-w-2xl text-xl text-muted-foreground">
               Fathom is a spot exchange on Sagittarius, a Layer 1 network built
               for order books. Your key is made and kept in your browser, and
               every screen shows how far the validators have confirmed what you
               see.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
-              <Button asChild size="lg">
+              <Button asChild size="default">
                 <Link href="/markets">Open the app</Link>
               </Button>
-              <Button asChild size="lg" variant="outline">
+              <Button asChild size="default" variant="outline">
                 <a href={GITHUB_URL}>Read the code</a>
               </Button>
             </div>
@@ -238,7 +251,7 @@ export default function LandingPage() {
             Make a key, take test funds from the faucet, and place your first
             order. It takes about a minute.
           </p>
-          <Button asChild size="lg" className="mt-6">
+          <Button asChild size="default" className="mt-6">
             <Link href="/markets">Open the app</Link>
           </Button>
         </div>

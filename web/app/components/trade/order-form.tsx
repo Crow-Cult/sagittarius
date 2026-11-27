@@ -80,11 +80,11 @@ export function OrderForm({
 
   if (wallet.blocked !== null && wallet.blocked !== "Loading") {
     return (
-      <Card>
-        <CardHeader>
+      <Card className="h-full min-h-0 gap-2 overflow-hidden">
+        <CardHeader className="shrink-0">
           <CardTitle>Trade</CardTitle>
         </CardHeader>
-        <CardContent className="text-sm">
+        <CardContent className="min-h-0 flex-1 overflow-y-auto text-sm">
           {wallet.mode === "key" ? (
             <>
               <Link href="/account" className="underline">
@@ -172,19 +172,21 @@ export function OrderForm({
   }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Trade</CardTitle>
-        <span className="text-xs text-muted-foreground tabular-nums">
-          Available{" "}
-          {available === undefined
-            ? "–"
-            : side === "bid"
-              ? `${formatRatio(available, quoteScale, units.quote.decimals)} ${units.quote.symbol}`
-              : `${formatRatio(available, 10n ** BigInt(units.base.decimals), units.base.decimals)} ${units.base.symbol}`}
-        </span>
+    <Card className="h-full min-h-0 gap-2 overflow-hidden">
+      <CardHeader className="shrink-0">
+        <div className="flex w-full min-w-0 flex-col gap-1">
+          <CardTitle>Trade</CardTitle>
+          <span className="text-xs text-muted-foreground tabular-nums">
+            Available{" "}
+            {available === undefined
+              ? "–"
+              : side === "bid"
+                ? `${formatRatio(available, quoteScale, units.quote.decimals)} ${units.quote.symbol}`
+                : `${formatRatio(available, 10n ** BigInt(units.base.decimals), units.base.decimals)} ${units.base.symbol}`}
+          </span>
+        </div>
       </CardHeader>
-      <CardContent>
+      <CardContent className="min-h-0 flex-1 overflow-y-auto">
         <form
           className="space-y-3"
           onSubmit={(e) => {

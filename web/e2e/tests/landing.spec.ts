@@ -38,7 +38,9 @@ test("the landing says what Fathom is and shows the devnet live", async ({ page 
   // A first visit opens in Deep Ocean & Ice, the dark theme (D-201).
   await expectTheme(page, "dark")
   await expect(page).toHaveTitle("Fathom · a spot exchange on the Sagittarius network")
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+  // The headline types itself. A screen reader gets the whole line at once,
+  // including while a clause is still being typed (D-201).
+  await expect(page.getByRole("heading", { level: 1 })).toHaveAccessibleName(
     "Keep your keys. Check every step."
   )
   for (const section of [

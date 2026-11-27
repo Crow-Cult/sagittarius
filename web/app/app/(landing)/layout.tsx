@@ -1,7 +1,9 @@
 import Link from "next/link"
 
 import { Button } from "@/components/ui/button"
+import { Logo } from "@/components/ui/logo"
 
+import { BottomBlur } from "@/components/landing/bottom-blur"
 import { GITHUB_URL } from "@/components/landing/links"
 
 /**
@@ -26,11 +28,9 @@ export default function LandingLayout({
           aria-label="Main"
           className="mx-auto flex max-w-6xl items-center gap-6 px-4 py-4 sm:px-6"
         >
-          <Link href="/" className="flex items-baseline gap-2">
-            <span className="font-heading text-xl">Fathom</span>
-            <span className="hidden text-xs text-muted-foreground sm:inline">
-              on Sagittarius
-            </span>
+          <Link href="/" className="flex items-center gap-2">
+            <Logo />
+            <span className="font-heading text-2xl">Fathom</span>
           </Link>
           <div className="hidden items-center gap-5 text-sm text-muted-foreground md:flex">
             <a href="#how" className="hover:text-foreground">
@@ -46,7 +46,7 @@ export default function LandingLayout({
               GitHub
             </a>
           </div>
-          <Button asChild size="sm" className="ml-auto">
+          <Button asChild size="default" className="ml-auto">
             <Link href="/markets">Open the app</Link>
           </Button>
         </nav>
@@ -54,7 +54,8 @@ export default function LandingLayout({
       <main id="main" className="flex-1">
         {children}
       </main>
-      <footer className="border-t">
+      <BottomBlur />
+      <footer className="border-t pb-32">
         <div className="mx-auto flex max-w-6xl flex-col gap-2 px-4 py-8 text-sm text-muted-foreground sm:px-6 md:flex-row md:justify-between">
           <p>
             Fathom is a spot exchange on the Sagittarius network.{" "}
