@@ -122,6 +122,8 @@ impl Model {
     fn apply(&mut self, id: OrderId, sender: AccountId, action: &Action) -> ActionResult {
         use ActionResult::Rejected;
         match *action {
+            // The model has no bonding (D-220): nobody operates a validator.
+            Action::Bond { .. } | Action::Unbond { .. } => Rejected(Reason::NotOperator),
             Action::Mint { asset, to, amount } => {
                 if self.config.faucet() != Some(sender) {
                     return Rejected(Reason::Unauthorized);

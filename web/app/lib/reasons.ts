@@ -14,6 +14,10 @@ export const REASON_TEXT: Readonly<Record<Reason, string>> = {
   "not-owner": "not your order",
   unauthorized: "not allowed for this key",
   "zero-amount": "amount is zero",
+  // M9 (D-220): Bond and Unbond.
+  "not-operator": "not this validator's operator",
+  "insufficient-bond": "not that much bonded",
+  "key-removed": "the validator's key was removed for an offence",
 }
 
 function lots(n: bigint): string {
@@ -66,6 +70,19 @@ export function receiptText(r: Receipt): string {
         revoked: "agent revoked",
         "too-many-agents": "refused: the account has 8 agents",
         "unknown-agent": "no such agent to revoke",
+        // M9 (D-220): a wallet's Bond and Unbond.
+        bonded: "bonded",
+        unbonded: "unbonding",
+        "not-operator": "refused: not this validator's operator",
+        "insufficient-balance": "refused: not enough available balance",
+        "insufficient-bond": "refused: not that much bonded",
+        "key-removed": "refused: the validator's key was removed for an offence",
+        "zero-amount": "refused: amount is zero",
       }[r.outcome]
+    // M9 (D-220): entries nodes submit.
+    case "registration":
+      return `registration: ${r.outcome.replaceAll("-", " ")}`
+    case "evidence":
+      return `evidence: ${r.outcome.replaceAll("-", " ")}`
   }
 }

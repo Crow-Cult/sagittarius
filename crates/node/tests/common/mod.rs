@@ -24,6 +24,27 @@ pub const FAST: Timing = Timing {
 pub const WAIT: Duration = Duration::from_secs(60);
 /// The bond asset of [`Cluster::exchange_v5`].
 pub const STAKE: sagittarius_orderbook::AssetId = sagittarius_orderbook::AssetId(2);
+/// What each operator holds, available, at genesis of [`Cluster::exchange_v5`].
+pub const OPERATOR_FUNDS: u64 = 5_000;
+
+/// Validator key `seed`'s ID.
+pub fn validator_of(seed: u8) -> sagittarius_types::ValidatorId {
+    use sagittarius_types::ValidatorIdScheme;
+    sagittarius_types::HashedIds(&sagittarius_crypto::Blake3Hasher)
+        .validator_id(&sagittarius_testkit::signer(seed).public_key())
+}
+
+/// The operator key of validator key `seed`, in [`Cluster::exchange_v5`].
+pub fn operator_key(seed: u8) -> sagittarius_crypto::Ed25519Signer {
+    sagittarius_testkit::signer(40 + seed)
+}
+
+pub fn operator_of(seed: u8) -> sagittarius_types::AccountId {
+    sagittarius_types::account_id(
+        &sagittarius_crypto::Blake3Hasher,
+        &sagittarius_types::Signer::public_key(&operator_key(seed)),
+    )
+}
 
 pub struct TempDir(pub PathBuf);
 
@@ -137,34 +158,50 @@ impl Cluster {
     /// bonded `bond` of [`STAKE`] in genesis, with an evidence window of a
     /// minute of block time.
     pub fn exchange_v5(n: usize, tag: &str, bond: u64) -> Self {
-        use sagittarius_crypto::Blake3Hasher;
-        use sagittarius_orderbook::{BondGenesis, Bonding, GenesisStake};
-        use sagittarius_types::{AccountId, Digest, HashedIds, ValidatorIdScheme};
-        let mut ids: Vec<_> = (1..=n)
+        Self::exchange_v5_with(n, tag, bond, 60_000, 120_000)
+    }
+
+    /// [`Cluster::exchange_v5`] with an evidence window of `window` and an
+    /// unbonding period of `unbonding` milliseconds. Validator key `seed`'s
+    /// operator is [`operator_key`]`(seed)`; operators 1 to 9 each hold
+    /// [`OPERATOR_FUNDS`] of the bond asset at genesis.
+    pub fn exchange_v5_with(n: usize, tag: &str, bond: u64, window: u64, unbonding: u64) -> Self {
+        use sagittarius_orderbook::{BondGenesis, Bonding, GenesisBalance, GenesisStake};
+        let mut stakes: Vec<_> = (1..=n)
             .map(|seed| {
-                let key = sagittarius_testkit::signer(u8::try_from(seed).unwrap()).public_key();
-                HashedIds(&Blake3Hasher).validator_id(&key)
+                let seed = u8::try_from(seed).unwrap();
+                (validator_of(seed), operator_of(seed))
             })
             .collect();
-        ids.sort();
+        stakes.sort();
         let mut exchange = sagittarius_orderbook::ExchangeGenesis::devnet([], 0, None);
         exchange.assets.push(sagittarius_orderbook::Asset {
             id: STAKE,
             symbol: b"STAKE".to_vec(),
             decimals: 0,
         });
+        let mut funded: Vec<_> = (1..=9).map(operator_of).collect();
+        funded.sort();
+        exchange.balances = funded
+            .into_iter()
+            .map(|account| GenesisBalance {
+                account,
+                asset: STAKE,
+                amount: OPERATOR_FUNDS,
+            })
+            .collect();
         exchange.bonding = Some(BondGenesis {
             bonding: Bonding {
                 asset: STAKE,
                 min_bond: 1_000,
-                evidence_window_ms: 60_000,
-                unbonding_ms: 120_000,
+                evidence_window_ms: window,
+                unbonding_ms: unbonding,
             },
-            validators: ids
+            validators: stakes
                 .iter()
-                .map(|&validator| GenesisStake {
+                .map(|&(validator, operator)| GenesisStake {
                     validator,
-                    operator: AccountId::new(Digest::new([0x0B; 32])),
+                    operator,
                     bond,
                 })
                 .collect(),

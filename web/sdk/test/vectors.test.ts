@@ -366,11 +366,11 @@ describe("one encoding per value", () => {
     const tx = fromHex(vector("v0", "tx"))
     expect(() => decodeTransaction(new Uint8Array([...tx, 0]))).toThrow("trailing")
     expect(() => decodeTransaction(tx.slice(0, -1))).toThrow("needs 64 bytes")
-    expect(() => decodeReceipt(new Uint8Array([8]))).toThrow("receipt tag 8")
-    // W4: receipts 6 and 7 carry a code from a closed list.
+    expect(() => decodeReceipt(new Uint8Array([10]))).toThrow("receipt tag 10")
+    // W4: receipts 6 and 7 carry a code from a closed list (7's grew in M9).
     expect(() => decodeReceipt(new Uint8Array([6, 4]))).toThrow("agent refusal")
-    expect(() => decodeReceipt(new Uint8Array([7, 4]))).toThrow("wallet outcome")
-    expect(() => decodeBody(fromHex("00000001" + "04"))).toThrow("action tag 4")
+    expect(() => decodeReceipt(new Uint8Array([7, 11]))).toThrow("wallet outcome")
+    expect(() => decodeBody(fromHex("00000001" + "06"))).toThrow("action tag 6")
     const seventeen = encode((w) => w.u32(17))
     expect(() => decodeBody(seventeen)).toThrow("at most 16")
     const order = place("bid", 1n, 1n, "gtc")

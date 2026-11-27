@@ -119,6 +119,22 @@ impl<H: Hasher, V: Verifier> AppExecutor<H, V> {
         }
     }
 
+    /// D-222: what executing registration `body` would do, without doing it:
+    /// `Ok` with the registration when it would register, else why not.
+    /// `None` on the key-value application.
+    pub fn check_registration(
+        &self,
+        body: &[u8],
+    ) -> Option<Result<sagittarius_types::Registration, &'static str>> {
+        match self {
+            Self::KeyValue(_) => None,
+            Self::Exchange(e) => Some(e.check_registration(body).map_err(|r| match r {
+                sagittarius_orderbook::ExchangeReceipt::Registration(o) => o.name(),
+                other => other.kind(),
+            })),
+        }
+    }
+
     /// The order book, if this chain runs the exchange.
     pub fn exchange(&self) -> Option<&sagittarius_orderbook::Exchange> {
         match self {

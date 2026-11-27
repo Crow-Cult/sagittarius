@@ -20,7 +20,21 @@ export const MAX_ELEMENT = 128
 const EMPTY = new Uint8Array(32)
 
 /** Each kind's tag and the length of its key, the identity prefix. */
-const KEY_LENGTH: Readonly<Record<number, number>> = { 1: 33, 2: 37, 3: 5, 4: 19, 5: 65 }
+const KEY_LENGTH: Readonly<Record<number, number>> = {
+  1: 33,
+  2: 37,
+  3: 5,
+  4: 19,
+  5: 65,
+  // Stake (D-220): registration, bond, unbonding, caught, served, burnt, epoch.
+  6: 33,
+  7: 33,
+  8: 41,
+  9: 33,
+  10: 33,
+  11: 5,
+  12: 9,
+}
 
 /** The key of a state element; `undefined` if it is not one. */
 export function elementKey(element: Uint8Array): Uint8Array | undefined {
@@ -44,6 +58,19 @@ export function orderKey(market: number, id: OrderId): Uint8Array {
 /** An agent's record for an account (D-212): `0x05 ‖ account ‖ agent`. */
 export function agentKey(account: Uint8Array, agent: Uint8Array): Uint8Array {
   return new Writer().u8(5).raw(account, 32).raw(agent, 32).finish()
+}
+
+/**
+ * A validator's stake element of kind `tag` (D-220): `tag ‖ validator`, for
+ * registration (`0x06`), bond (`0x07`), caught (`0x09`) and served (`0x0A`).
+ */
+export function validatorKey(tag: number, validator: Uint8Array): Uint8Array {
+  return new Writer().u8(tag).raw(validator, 32).finish()
+}
+
+/** Unbonding funds asked at `requestedAt`: `0x08 ‖ validator ‖ requested_at`. */
+export function unbondingKey(validator: Uint8Array, requestedAt: bigint): Uint8Array {
+  return new Writer().u8(8).raw(validator, 32).u64(requestedAt).finish()
 }
 
 export function treePath(key: Uint8Array): Uint8Array {

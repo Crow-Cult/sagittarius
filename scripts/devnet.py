@@ -24,6 +24,13 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
   2 certificate (`web/sdk/scripts/light-check.ts`, needs `bun` and
   `web/node_modules`); on version 4 the SDK's wallet flow runs on every node
   too (`web/sdk/scripts/wallet-check.ts`, D-214);
+- on version 5 (D-220, D-222), each validator is bonded at genesis by its own
+  key's account; before the set change the fifth key registers that account as
+  its operator (`register`, `POST /entry`) and bonds the minimum (`tx --bond`),
+  or the boundary would drop it; after the change v3's operator unbonds its
+  whole bond (`tx --unbond`), and every node pays it back once v3 has left the
+  set and the unbonding period has passed since the end of its last epoch
+  (`GET /validator/{id}`);
 - the survivors stop cleanly on SIGTERM.
 
 The protocol version is the node's default unless asked for: 4 on the
@@ -49,9 +56,12 @@ committing on all five.
                                       a version 2 exchange (D-154), commitment 1
                                       alone; 3 has no wallet accounts; version 4
                                       is the default (D-216)
-    scripts/devnet.py --light-client  also check every node of a version 3 or 4
-                                      exchange with the SDK's light client
-                                      (E8.5, D-198), and on 4 its wallet flow
+    scripts/devnet.py --light-client  also check every node of a version 3, 4 or
+                                      5 exchange with the SDK's light client
+                                      (E8.5, D-198), and from 4 its wallet flow
+    scripts/devnet.py --protocol-version 5
+                                      a version 5 exchange (D-220): bonds,
+                                      registration, unbonding and release
 
 Standard library only.
 """
@@ -74,6 +84,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 NODES = 4
 TIMEOUT = 90.0
+# Version 5 (D-222): the bond asset, the genesis CLI's default bond and
+# minimum, and windows short enough for a run.
+STAKE = 2
+GENESIS_BOND = 10_000
+MIN_BOND = 1_000
+EVIDENCE_WINDOW_MS = 10_000
+UNBONDING_MS = 15_000
 
 
 def log(message):
@@ -264,6 +281,13 @@ def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version=None, e
     if int(version) >= 2:
         # Short epochs, so runs cross boundaries (D-174).
         args += ["--epoch-length", EPOCH_LENGTH]
+    if int(version) >= 5:
+        # D-222: every key's own account is funded (STAKE too) and operates
+        # it; windows short enough to see funds return.
+        for identity in identities:
+            args += ["--fund-key", identity["consensus_public_key"]]
+        args += ["--evidence-window-ms", str(EVIDENCE_WINDOW_MS),
+                 "--unbonding-ms", str(UNBONDING_MS)]
     chain = run(binary, *args)
     log(f"chain {chain['chain_id'][:16]}… ({chain['application']}, version "
         f"{chain['protocol_version']}) with {NODES} validators in {workdir}")
@@ -406,6 +430,93 @@ def boundary_certificates(nodes, boundary=1000, tree=False):
     return True
 
 
+def account_of(binary, genesis, key):
+    """The account of the key in `key`'s file (`tx` reports it)."""
+    return run(binary, "tx", "--genesis", genesis, "--key", key, "--nonce", 0)["account"]
+
+
+def validator_stake(node, validator_id):
+    code, body = http(node.api, "GET", f"/validator/{validator_id}")
+    return body if code == 200 else None
+
+
+def stake_balance(node, account):
+    code, body = http(node.api, "GET", f"/account/{account}")
+    if code != 200:
+        return None
+    return next((b["available"] for b in body["balances"] if b["asset"] == STAKE), 0)
+
+
+def wait_committed(nodes, tx_id, kind):
+    """`tx_id` committed on every node; its receipt (the first node's)."""
+    def check():
+        receipts = []
+        for node in nodes:
+            code, body = http(node.api, "GET", f"/tx/{tx_id}")
+            if code != 200 or body.get("status") != "committed":
+                return None
+            receipts.append(body["receipt"])
+        return receipts[0]
+    return wait(f"the {kind} to commit everywhere", check)
+
+
+def register_and_bond(binary, genesis, nodes, joiner):
+    """D-222: the joiner names its own account as operator and bonds the
+    minimum, through two different nodes."""
+    key = joiner.dir / "keys" / "consensus.key"
+    validator = joiner.identity["validator_id"]
+    operator = account_of(binary, genesis, key)
+    r = run(binary, "register", "--genesis", genesis, "--key", key, "--operator", operator)
+    code, body = http(nodes[1].api, "POST", "/entry", {"entry": r["entry"]})
+    if code != 200:
+        raise RuntimeError(f"registration refused: {body}")
+    receipt = wait_committed(nodes, r["id"], "registration")
+    if receipt.get("outcome") != "registered":
+        raise RuntimeError(f"registration receipt {receipt}")
+    tx = run(binary, "tx", "--genesis", genesis, "--key", key, "--nonce", 0,
+             "--bond", f"{validator}:{MIN_BOND}")
+    code, body = http(nodes[2].api, "POST", "/tx", {"tx": tx["tx"]})
+    if code != 200:
+        raise RuntimeError(f"bond refused: {body}")
+    receipt = wait_committed(nodes, tx["id"], "bond")
+    if receipt["actions"][0].get("result") != "done":
+        raise RuntimeError(f"bond receipt {receipt}")
+    stake = validator_stake(nodes[0], validator)
+    if stake["operator"] != operator or stake["bonded"] != MIN_BOND:
+        raise RuntimeError(f"the joiner's stake {stake}")
+
+
+def unbond_and_release(binary, genesis, nodes, leaver):
+    """D-220: the leaver's operator unbonds everything; every node pays it
+    back the unbonding period after the end of its last epoch."""
+    key = leaver.dir / "keys" / "consensus.key"
+    validator = leaver.identity["validator_id"]
+    operator = account_of(binary, genesis, key)
+    before = stake_balance(nodes[0], operator)
+    tx = run(binary, "tx", "--genesis", genesis, "--key", key, "--nonce", 0,
+             "--unbond", f"{validator}:{GENESIS_BOND}")
+    code, body = http(nodes[0].api, "POST", "/tx", {"tx": tx["tx"]})
+    if code != 200:
+        raise RuntimeError(f"unbond refused: {body}")
+    receipt = wait_committed(nodes, tx["id"], "unbond")
+    if receipt["actions"][0].get("result") != "done":
+        raise RuntimeError(f"unbond receipt {receipt}")
+
+    def released():
+        for node in nodes:
+            stake = validator_stake(node, validator)
+            if stake is None or stake["unbonding"] or stake["member"] or stake["pending"]:
+                return None
+            if stake_balance(node, operator) != before + GENESIS_BOND:
+                return None
+        return stake
+    stake = wait("the leaver's funds to return on every node", released,
+                 timeout=TIMEOUT + UNBONDING_MS / 1000)
+    if stake["time"] < stake["served_until"] + UNBONDING_MS:
+        raise RuntimeError(f"released too early: {stake}")
+    return stake
+
+
 def validators(node):
     code, body = http(node.api, "GET", "/validators")
     return body if code == 200 else None
@@ -458,7 +569,7 @@ def check_membership(nodes, joiner, leaver, epoch):
     return joiner.status()["proposals_sent"] > 0
 
 
-def light_check(genesis, client_dir, binary, nonce, epoch, nodes):
+def light_check(genesis, client_dir, binary, nonce, epoch, nodes, staked=None):
     """D-198: the SDK's light client, from the genesis file alone, follows
     the links to `epoch` or later and verifies the client's account (its
     nonce proven to be `nonce`) and its resting orders on every node."""
@@ -469,6 +580,9 @@ def light_check(genesis, client_dir, binary, nonce, epoch, nodes):
         raise RuntimeError("--light-client needs bun on PATH")
     args = [bun, "scripts/light-check.ts", "--genesis", str(genesis), "--account", account,
             "--nonce", str(nonce), "--min-epoch", str(epoch)]
+    if staked:
+        # D-222: version 5, a validator's stake proven too: `ID:BONDED`.
+        args += ["--validator", staked]
     args += [f"http://{node.api}" for node in nodes]
     names = {f"http://{node.api}": f"v{node.index}" for node in nodes}
     result = subprocess.run(args, cwd=ROOT / "web" / "sdk", capture_output=True, text=True,
@@ -527,6 +641,9 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
             joiner.start()
             wait("the fifth process to follow", lambda: (joiner.status() or {}).get("follower"))
             leaver = nodes[3]
+            if int(version) >= 5:
+                register_and_bond(binary, genesis, nodes, joiner)
+                log(f"v{joiner.index} registered its operator and bonded {MIN_BOND} STAKE")
             epoch = change_membership(binary, workdir, genesis, nodes, joiner, leaver)
             log(f"submitted a set change for epoch {epoch}: v{joiner.index} in, v3 out")
         wait("20 transactions to commit everywhere",
@@ -587,6 +704,11 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
             wait(f"epoch {epoch} with v{joiner.index} proposing and v3 following",
                  lambda: check_membership(everyone, joiner, leaver, epoch))
             log(f"epoch {epoch} runs with v{joiner.index} in and v3 following")
+            if int(version) >= 5:
+                stake = unbond_and_release(binary, genesis, everyone, leaver)
+                log(f"v3's operator unbonded {GENESIS_BOND} STAKE and every node paid it back "
+                    f"{(stake['time'] - stake['served_until']) / 1000:.1f} s after its last "
+                    f"epoch ended (unbonding {UNBONDING_MS / 1000:.0f} s)")
             # The boundary has passed, so its certificates exist by now.
             wait("the boundary certificates at 1000 on all four",
                  lambda: boundary_certificates(nodes, tree=certifies_tree))
@@ -599,7 +721,9 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
             common = same_blocks(everyone)
             log(f"10 more transactions committed; all five agree up to height {common}")
             if light_client:
-                reports = light_check(genesis, client_dir, binary, 40, epoch, everyone)
+                staked = (f"{joiner.identity['validator_id']}:{MIN_BOND}"
+                          if int(version) >= 5 else None)
+                reports = light_check(genesis, client_dir, binary, 40, epoch, everyone, staked)
                 for r in reports:
                     log(f"  light client on {r['api']}: epoch {r['epoch']} (set changed: "
                         f"{r['set_changed']}), nonce {r['nonce']} and {r['orders_proven']} "
@@ -607,6 +731,9 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
                         f"{r['unavailable']} answers of 503 first")
                 log(f"the light client followed the links to epoch {epoch} and verified "
                     f"proofs on all {len(reports)} nodes")
+                if staked:
+                    log(f"the light client verified v{joiner.index}'s registration and bond of "
+                        f"{MIN_BOND} on all {len(reports)} nodes (D-222)")
                 if int(version) >= 4:
                     steps = wallet_check(genesis, client_dir, everyone)
                     verified = sum(1 for s in steps if s.get("step") == "verified")
@@ -709,7 +836,7 @@ def main():
                         help="no checks: run four validators, write their endpoints to FILE")
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
-    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3", "4"],
+    parser.add_argument("--protocol-version", choices=["0", "1", "2", "3", "4", "5"],
                         help="the genesis protocol version (default: the node's, 4 on the "
                              "exchange and 2 on key-value; D-174, D-216; 4 adds wallet "
                              "accounts, D-212)")
@@ -718,8 +845,8 @@ def main():
                              "(D-198); on 4, also the SDK's wallet flow (D-214)")
     args = parser.parse_args()
     version = args.protocol_version or default_version(args.app)
-    if args.light_client and version not in ("3", "4"):
-        parser.error("--light-client needs protocol version 3, or 4 (the exchange's default)")
+    if args.light_client and version not in ("3", "4", "5"):
+        parser.error("--light-client needs protocol version 3 to 5 (4 is the exchange's default)")
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))

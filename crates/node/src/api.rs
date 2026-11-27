@@ -14,7 +14,8 @@
 //! | `GET /account/{id}/trades?limit=N` | | `200 {"trades", ...}`: the account's newest fills (D-133) |
 //! | `GET /trades/{market}?after=CURSOR&limit=N` | | `200 {"trades", "next", "truncated"}`: fills after the cursor, or the newest (D-134); each fill carries its block's `time` (milliseconds, `null` before version 2) |
 //! | `GET /certificate/{height}?commitment=1\|2` | | `200 {"height", "block_id", "commitment", "state_root", "next_set_hash", "signers", "bytes"}`: the state certificate (D-127) under commitment 1 (the default) or, on protocol version 3, 2 (D-203), or `404`; `400` for another commitment; `next_set_hash` is set at version 2 boundary heights (D-159), else `null` |
-//! | `GET /proof/account/{id}`, `GET /proof/order/{market}/{h.t.a}`, `GET /epochs?from=E` | | state proofs at the newest certified height and epoch links for light clients (D-205; see the `proofs` module) |
+//! | `GET /proof/account/{id}`, `GET /proof/order/{market}/{h.t.a}`, `GET /proof/validator/{id}?unbonding=T1,T2`, `GET /epochs?from=E` | | state proofs at the newest certified height and epoch links for light clients (D-205, D-222; see the `proofs` module) |
+//! | `GET /validator/{id}` | | `200 {"validator", "operator", "bonded", "unbonding", "served_until", "member", "pending", "caught", "bond_asset", "min_bond", "time"}` (D-222); `404` before version 5 |
 //! | `GET /metrics` | | Prometheus text exposition (D-92) |
 //! | `POST /txs` | `{"txs": ["<hex>", ...]}` (at most 10,000) | `200 {"admitted", "known", "rejected", "errors"}` (D-95) |
 //! | `GET /samples`, `POST /samples/drain` | | `200 {"unit": "us", "finality", "inclusion", "timeout_views"}`; drain also clears them (D-97) |
@@ -181,6 +182,8 @@ pub fn receipt_json(exchange: bool, receipt: &[u8]) -> Value {
         // D-212: an agent transaction refused, or what a wallet action did.
         ExchangeReceipt::AgentRefused(refusal) => out["refusal"] = json!(refusal.name()),
         ExchangeReceipt::Wallet(outcome) => out["outcome"] = json!(outcome.name()),
+        // D-220: what a registration did.
+        ExchangeReceipt::Registration(outcome) => out["outcome"] = json!(outcome.name()),
         // D-220: what evidence did, and when it slashed, how much at what
         // rate (parts per billion).
         ExchangeReceipt::Evidence(outcome) => {
@@ -217,6 +220,9 @@ fn action_json(result: &sagittarius_orderbook::ActionResult) -> Value {
                 Reason::NotOwner => "not_owner",
                 Reason::Unauthorized => "unauthorized",
                 Reason::ZeroAmount => "zero_amount",
+                Reason::NotOperator => "not_operator",
+                Reason::InsufficientBond => "insufficient_bond",
+                Reason::KeyRemoved => "key_removed",
             },
         }),
         ActionResult::Placed {
@@ -309,7 +315,7 @@ async fn submit_entry(State(api): State<Api>, Json(body): Json<Value>) -> Respon
     if bad > 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "not a wallet action or agent transaction of this chain, or its signature does not verify",
+            "not a wallet action, agent transaction, evidence or registration of this chain, or its signature does not verify",
         );
     }
     let entry = entry.pop().unwrap_or_default();
@@ -609,6 +615,61 @@ async fn proof_agent(
     };
     let agent = sagittarius_types::PublicKeyBytes::new(agent);
     proof(&api, crate::proofs::Query::Agent { account, agent }).await
+}
+
+fn validator_param(text: &str) -> Result<sagittarius_types::ValidatorId, Box<Response>> {
+    unhex(text)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .map(|b| sagittarius_types::ValidatorId::new(Digest::new(b)))
+        .ok_or_else(|| {
+            Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "expected a 32-byte hex validator ID",
+            ))
+        })
+}
+
+/// D-222: a validator's stake, from the executed state.
+async fn validator(State(api): State<Api>, Path(id): Path<String>) -> Response {
+    match validator_param(&id) {
+        Ok(v) => read(&api, crate::reads::Read::Validator(v)).await,
+        Err(e) => *e,
+    }
+}
+
+/// D-222: a validator's stake elements, proven or proven absent, with the
+/// unbonding funds asked at each time in `?unbonding=T1,T2`.
+async fn proof_validator(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let validator = match validator_param(&id) {
+        Ok(v) => v,
+        Err(e) => return *e,
+    };
+    let unbonding: Result<Vec<u64>, _> = param(query.as_deref(), "unbonding")
+        .filter(|t| !t.is_empty())
+        .map_or(Ok(Vec::new()), |text| {
+            text.split(',').map(str::parse::<u64>).collect()
+        });
+    match unbonding {
+        Ok(times) if times.len() <= crate::proofs::MAX_UNBONDING_PROOFS => {
+            proof(
+                &api,
+                crate::proofs::Query::Validator {
+                    validator,
+                    unbonding: times,
+                },
+            )
+            .await
+        }
+        Ok(_) => error(StatusCode::BAD_REQUEST, "at most 16 unbonding times"),
+        Err(_) => error(
+            StatusCode::BAD_REQUEST,
+            "unbonding is a comma-separated list of times",
+        ),
+    }
 }
 
 async fn proof_order(
@@ -1108,6 +1169,8 @@ pub(crate) async fn serve(
         .route("/proof/account/{id}", get(proof_account))
         .route("/proof/order/{market}/{order}", get(proof_order))
         .route("/proof/agent/{account}/{agent}", get(proof_agent))
+        .route("/validator/{id}", get(validator))
+        .route("/proof/validator/{id}", get(proof_validator))
         .route("/epochs", get(epochs))
         .route("/account/{id}/orders", get(account_orders))
         .route("/account/{id}/trades", get(account_trades))

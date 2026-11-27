@@ -39,6 +39,8 @@ pub(crate) enum Read {
         after: Option<Cursor>,
         limit: usize,
     },
+    /// D-222: a validator's registration, bond, unbonding funds and offence.
+    Validator(sagittarius_types::ValidatorId),
 }
 
 /// What a read sees.
@@ -48,6 +50,73 @@ pub(crate) struct View<'a> {
     pub height: u64,
     pub state_root: Option<Digest>,
     pub certified: u64,
+    /// The executed epoch's set and the pending one (D-161), on version 2.
+    pub sets: Option<(
+        &'a [sagittarius_types::ValidatorEntry],
+        Option<&'a [sagittarius_types::ValidatorEntry]>,
+    )>,
+    /// The latest executed block's time.
+    pub time: u64,
+}
+
+/// D-222: `GET /validator/{id}`.
+fn validator_json(
+    view: &View<'_>,
+    x: &Exchange,
+    v: sagittarius_types::ValidatorId,
+) -> (u16, Value) {
+    let Some(bonding) = x.config().bonding() else {
+        return (
+            404,
+            json!({ "error": "bonds need protocol version 5 (D-220)" }),
+        );
+    };
+    let (current, pending) = view.sets.unwrap_or((&[], None));
+    let member = current.iter().any(|e| e.id == v);
+    let next = pending.is_some_and(|p| p.iter().any(|e| e.id == v));
+    let caught = x.caught(&v);
+    let frozen_until = caught.filter(|c| c.offence_time != 0).map(|c| {
+        c.offence_time
+            .saturating_add(2 * bonding.evidence_window_ms)
+    });
+    let unbonding: Vec<Value> = x
+        .unbonding_of(&v)
+        .iter()
+        .map(|&(at, amount)| {
+            let due = x.release_time(&v, at).max(frozen_until.unwrap_or(0));
+            json!({
+                "requested_at": at,
+                "amount": amount,
+                // Not before then; never while a member or frozen (D-220).
+                "releases_at": due,
+            })
+        })
+        .collect();
+    (
+        200,
+        json!({
+            "validator": hex(v.as_bytes()),
+            "operator": x.operator(&v).map(|o| hex(o.as_bytes())),
+            "bonded": x.bonded(&v),
+            "unbonding": unbonding,
+            "served_until": x.served_until(&v),
+            "member": member,
+            "pending": next,
+            "caught": caught.map(|c| json!({
+                "epoch": c.epoch,
+                "power": c.power,
+                "total": c.total,
+                "offence_time": c.offence_time,
+                "base": c.base,
+                "rate_ppb": c.rate_ppb,
+                "slashed": c.slashed,
+                "frozen_until": frozen_until,
+            })),
+            "bond_asset": bonding.asset.0,
+            "min_bond": bonding.min_bond,
+            "time": view.time,
+        }),
+    )
 }
 
 /// `h.t.a`, the form order IDs take in paths and cursors.
@@ -224,6 +293,7 @@ pub(crate) fn answer(view: &View<'_>, read: &Read) -> (u16, Value) {
                 (200, body)
             }
         }
+        Read::Validator(v) => validator_json(view, x, *v),
     };
     body["height"] = json!(view.height);
     body["state_root"] = json!(view.state_root.map(|r| hex(r.as_bytes())));

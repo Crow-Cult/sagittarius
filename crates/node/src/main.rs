@@ -6,10 +6,14 @@
 //!                  [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
 //!                  [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]...
 //!                  [--fund-amount N] [--faucet PUBKEY]
-//!                  [--protocol-version 0|1|2|3] [--epoch-length N]
+//!                  [--protocol-version 0|1|2|3|4|5] [--epoch-length N]
+//!                  [--bond N] [--min-bond N] [--evidence-window-ms N] [--unbonding-ms N]
+//!                  [--operator VALIDATOR_PUBKEY:ACCOUNT]...
 //! sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
 //!                  | (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:H:TX:ACTION
-//!                     | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
+//!                     | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT
+//!                     | --bond VALIDATOR_ID:AMOUNT | --unbond VALIDATOR_ID:AMOUNT)...
+//! sagittarius-node register --genesis FILE --key FILE --operator ACCOUNT
 //! sagittarius-node set-change propose --genesis FILE --api ADDR --validator PUBKEY[:POWER]... --out FILE
 //! sagittarius-node set-change sign --genesis FILE --change FILE --key FILE [--out FILE]
 //! sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE...
@@ -20,7 +24,7 @@
 //! sagittarius-node version
 //! ```
 //!
-//! `--validator`, `--fund`, `--fund-key`, `--signature` and the `tx` actions
+//! `--validator`, `--fund`, `--fund-key`, `--operator`, `--signature` and the `tx` actions
 //! may be repeated; any other flag given twice is bad usage (D-188).
 //!
 //! Exit status: 0 on success, 1 on a runtime error, 2 on bad usage.
@@ -44,17 +48,20 @@ const USAGE: &str = "usage:
   sagittarius-node keygen --out DIR
   sagittarius-node genesis --out FILE --validator PUBKEY[:POWER]... [--delta-ms N] [--base-ms N] [--cap-ms N] [--max-sync-blocks N]
                    [--app key-value|exchange] [--fund SEED:COUNT]... [--fund-key PUBKEY]... [--fund-amount N] [--faucet PUBKEY]
-                   [--protocol-version 0|1|2|3 (default 3 on the exchange, 2 on key-value; 3 needs --app exchange)] [--epoch-length N (version 2 and 3; a multiple of 1000; default 10000)]
+                   [--protocol-version 0|1|2|3|4|5 (default 4 on the exchange, 2 on key-value; 3 to 5 need --app exchange)] [--epoch-length N (version 2 and later; a multiple of 1000; default 10000)]
+                   [--bond N] [--min-bond N] [--evidence-window-ms N] [--unbonding-ms N] [--operator VALIDATOR_PUBKEY:ACCOUNT]... (version 5)
   sagittarius-node tx --genesis FILE --key FILE --nonce N (--put KEY=VALUE | --delete KEY)...
                    or, on an exchange: (--place MARKET:bid|ask:PRICE:LOTS:gtc|ioc|post | --cancel MARKET:HEIGHT:TX:ACTION
-                   | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT)...
+                   | --transfer ASSET:ACCOUNT:AMOUNT | --mint ASSET:ACCOUNT:AMOUNT
+                   | --bond VALIDATOR_ID:AMOUNT | --unbond VALIDATOR_ID:AMOUNT)...
+  sagittarius-node register --genesis FILE --key FILE --operator ACCOUNT
   sagittarius-node set-change propose --genesis FILE --api ADDR --validator PUBKEY[:POWER]... --out FILE
   sagittarius-node set-change sign --genesis FILE --change FILE --key FILE [--out FILE]
   sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE... --api ADDR[,ADDR...]
   sagittarius-node run --config FILE
   sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS [--accounts N] [--seed N] [--batch-ms N]
   sagittarius-node version
---validator, --fund, --fund-key, --signature and the tx actions may be repeated; any other flag at most once";
+--validator, --fund, --fund-key, --operator, --signature and the tx actions may be repeated; any other flag at most once";
 
 enum Failure {
     Usage(String),
@@ -161,8 +168,12 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
             "faucet",
             "protocol-version",
             "epoch-length",
+            "bond",
+            "min-bond",
+            "evidence-window-ms",
+            "unbonding-ms",
         ],
-        &["validator", "fund", "fund-key"],
+        &["validator", "fund", "fund-key", "operator"],
     )?;
     let out = PathBuf::from(one(&f, "out")?);
     let d = Timing::DEFAULT;
@@ -176,17 +187,11 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         limits.max_sync_blocks = n;
     }
     let mut builder = GenesisConfig::builder().timing(timing).limits(limits);
-    let mut count = 0;
-    for (_, v) in f.iter().filter(|(n, _)| n == "validator") {
-        let (key, power) = v.split_once(':').unwrap_or((v, "1"));
-        let key: [u8; 32] = unhex(key)
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| usage(format!("bad validator key {key:?}")))?;
-        let power: u64 = power
-            .parse()
-            .map_err(|_| usage(format!("bad power {power:?}")))?;
-        builder = builder.validator(PublicKeyBytes::new(key), power);
-        count += 1;
+    let validators = genesis_validators(&f)?;
+    let keys: Vec<PublicKeyBytes> = validators.iter().map(|(k, _)| *k).collect();
+    let count = validators.len();
+    for (key, power) in validators {
+        builder = builder.validator(key, power);
     }
     if count == 0 {
         return Err(usage("at least one --validator"));
@@ -205,11 +210,20 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
                 ));
             }
         }
-        "exchange" => builder = builder.exchange(exchange_genesis(&f)?),
+        "exchange" => {}
         other => return Err(usage(format!("unknown --app {other:?}"))),
     }
+    let version: Option<u16> = optional(&f, "protocol-version")?;
+    let v5 = stake_flags_allowed(&f, version)?;
+    if app == "exchange" {
+        let mut exchange = exchange_genesis(&f)?;
+        if v5 {
+            exchange = bonded(exchange, &f, &keys)?;
+        }
+        builder = builder.exchange(exchange);
+    }
     // D-174, D-216: version 4 on the exchange, 2 on key-value, unless asked.
-    if let Some(version) = optional(&f, "protocol-version")? {
+    if let Some(version) = version {
         builder = builder.protocol_version(version);
     }
     if let Some(length) = optional(&f, "epoch-length")? {
@@ -233,6 +247,41 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         })
     );
     Ok(())
+}
+
+/// Whether the genesis is version 5; the stake flags need it (D-222).
+fn stake_flags_allowed(f: &[(String, String)], version: Option<u16>) -> Result<bool, Failure> {
+    const STAKE_FLAGS: [&str; 5] = [
+        "bond",
+        "min-bond",
+        "evidence-window-ms",
+        "unbonding-ms",
+        "operator",
+    ];
+    let v5 = version.is_some_and(|v| v >= 5);
+    if !v5 && f.iter().any(|(n, _)| STAKE_FLAGS.contains(&n.as_str())) {
+        return Err(usage(
+            "--bond, --min-bond, --evidence-window-ms, --unbonding-ms and --operator need --protocol-version 5",
+        ));
+    }
+    Ok(v5)
+}
+
+/// Each `--validator PUBKEY[:POWER]`, power 1 unless given.
+fn genesis_validators(f: &[(String, String)]) -> Result<Vec<(PublicKeyBytes, u64)>, Failure> {
+    f.iter()
+        .filter(|(n, _)| n == "validator")
+        .map(|(_, v)| {
+            let (key, power) = v.split_once(':').unwrap_or((v, "1"));
+            let key: [u8; 32] = unhex(key)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| usage(format!("bad validator key {key:?}")))?;
+            let power: u64 = power
+                .parse()
+                .map_err(|_| usage(format!("bad power {power:?}")))?;
+            Ok((PublicKeyBytes::new(key), power))
+        })
+        .collect()
 }
 
 /// Funds each D-108 load account of `--fund SEED:COUNT` and each
@@ -270,6 +319,82 @@ fn exchange_genesis(f: &[(String, String)]) -> Result<ExchangeGenesis, Failure> 
     Ok(ExchangeGenesis::devnet(funded, amount, faucet))
 }
 
+/// The devnet's bond asset (D-217): `STAKE`, no decimals, no market.
+const STAKE: AssetId = AssetId(2);
+/// A day in milliseconds. Version 5's defaults (D-218): a 14-day evidence
+/// window, 15-day unbonding, and each genesis validator bonded 10,000
+/// against a minimum of 1,000.
+const DAY_MS: u64 = 86_400_000;
+
+/// D-222: version 5's bond section. Every funded account also holds
+/// `--fund-amount` of `STAKE`; each genesis validator is bonded `--bond`,
+/// with its operator named by `--operator KEY:ACCOUNT`, or else the account
+/// of its own consensus key.
+fn bonded(
+    mut exchange: ExchangeGenesis,
+    f: &[(String, String)],
+    keys: &[PublicKeyBytes],
+) -> Result<ExchangeGenesis, Failure> {
+    use sagittarius_orderbook::{BondGenesis, Bonding, GenesisBalance, GenesisStake};
+    let bond: u64 = optional(f, "bond")?.unwrap_or(10_000);
+    let min_bond: u64 = optional(f, "min-bond")?.unwrap_or(1_000);
+    let window: u64 = optional(f, "evidence-window-ms")?.unwrap_or(14 * DAY_MS);
+    let unbonding: u64 = optional(f, "unbonding-ms")?.unwrap_or(15 * DAY_MS);
+    let mut operators = std::collections::BTreeMap::new();
+    for (_, v) in f.iter().filter(|(n, _)| n == "operator") {
+        let (key, operator) = v
+            .split_once(':')
+            .ok_or_else(|| usage("--operator takes VALIDATOR_PUBKEY:ACCOUNT"))?;
+        let key = public_key(key)?;
+        if !keys.contains(&key) {
+            return Err(usage(format!(
+                "--operator names a key that is not a --validator: {}",
+                hex(key.as_bytes())
+            )));
+        }
+        operators.insert(key, account(operator)?);
+    }
+    exchange.assets.push(sagittarius_orderbook::Asset {
+        id: STAKE,
+        symbol: b"STAKE".to_vec(),
+        decimals: 0,
+    });
+    let funded: Vec<_> = exchange
+        .balances
+        .iter()
+        .filter(|b| b.asset == sagittarius_orderbook::DEVNET_BTC)
+        .map(|b| GenesisBalance {
+            account: b.account,
+            asset: STAKE,
+            amount: b.amount,
+        })
+        .collect();
+    exchange.balances.extend(funded);
+    exchange.balances.sort_by_key(|b| (b.account, b.asset));
+    let mut validators: Vec<GenesisStake> = keys
+        .iter()
+        .map(|key| GenesisStake {
+            validator: validator_id_of(key),
+            operator: operators
+                .get(key)
+                .copied()
+                .unwrap_or_else(|| account_id(&sagittarius_crypto::Blake3Hasher, key)),
+            bond,
+        })
+        .collect();
+    validators.sort_by_key(|s| s.validator);
+    exchange.bonding = Some(BondGenesis {
+        bonding: Bonding {
+            asset: STAKE,
+            min_bond,
+            evidence_window_ms: window,
+            unbonding_ms: unbonding,
+        },
+        validators,
+    });
+    Ok(exchange)
+}
+
 /// What each funded devnet account holds of each asset, in base units.
 const DEFAULT_FUNDS: u64 = 1_000_000_000_000_000;
 
@@ -285,6 +410,37 @@ fn account(text: &str) -> Result<sagittarius_types::AccountId, Failure> {
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
         .map(|b| sagittarius_types::AccountId::new(sagittarius_types::Digest::new(b)))
         .ok_or_else(|| usage(format!("bad account {text:?}")))
+}
+
+fn validator_param(text: &str) -> Result<ValidatorId, Failure> {
+    unhex(text)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .map(|b| ValidatorId::new(sagittarius_types::Digest::new(b)))
+        .ok_or_else(|| usage(format!("bad validator ID {text:?}")))
+}
+
+/// D-220, D-222: a registration entry signed by a validator's consensus
+/// key, naming its operator account once; printed for `POST /entry`.
+fn register(args: &[String]) -> Result<(), Failure> {
+    let f = flags(args)?;
+    only(&f, &["genesis", "key", "operator"], &[])?;
+    let genesis = load_genesis(Path::new(one(&f, "genesis")?)).map_err(run_err)?;
+    if !genesis.context().is_v5() {
+        return Err(usage("registrations need a protocol version 5 genesis"));
+    }
+    let signer = keys::consensus(Path::new(one(&f, "key")?)).map_err(run_err)?;
+    let operator = account(one(&f, "operator")?)?;
+    let r = sagittarius_types::Registration::sign(&signer, *genesis.context(), operator);
+    println!(
+        "{}",
+        serde_json::json!({
+            "id": hex(r.id(&sagittarius_crypto::Blake3Hasher, *genesis.context()).as_bytes()),
+            "entry": hex(&r.entry()),
+            "validator": hex(validator_id_of(&r.key).as_bytes()),
+            "operator": hex(operator.as_bytes()),
+        })
+    );
+    Ok(())
 }
 
 fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, Failure> {
@@ -330,7 +486,16 @@ fn action(name: &str, value: &str) -> Result<Option<Action>, Failure> {
             to: account(to)?,
             amount: number(amount, "amount")?,
         },
-        ("place" | "cancel" | "transfer" | "mint", _) => {
+        // D-220: version 5 bonds, by validator ID.
+        ("bond", [validator, amount]) => Action::Bond {
+            validator: validator_param(validator)?,
+            amount: number(amount, "amount")?,
+        },
+        ("unbond", [validator, amount]) => Action::Unbond {
+            validator: validator_param(validator)?,
+            amount: number(amount, "amount")?,
+        },
+        ("place" | "cancel" | "transfer" | "mint" | "bond" | "unbond", _) => {
             return Err(usage(format!("bad --{name} {value:?}")));
         }
         _ => return Ok(None),
@@ -343,7 +508,9 @@ fn tx(args: &[String]) -> Result<(), Failure> {
     only(
         &f,
         &["genesis", "key", "nonce"],
-        &["put", "delete", "place", "cancel", "transfer", "mint"],
+        &[
+            "put", "delete", "place", "cancel", "transfer", "mint", "bond", "unbond",
+        ],
     )?;
     let genesis = load_genesis(Path::new(one(&f, "genesis")?)).map_err(run_err)?;
     let signer = keys::consensus(Path::new(one(&f, "key")?)).map_err(run_err)?;
@@ -873,6 +1040,7 @@ fn main() -> ExitCode {
         Some("keygen") => keygen(&args[1..]),
         Some("genesis") => genesis(&args[1..]),
         Some("tx") => tx(&args[1..]),
+        Some("register") => register(&args[1..]),
         Some("load") => load(&args[1..]),
         Some("set-change") => set_change(&args[1..]),
         Some("run") => run(&args[1..]),

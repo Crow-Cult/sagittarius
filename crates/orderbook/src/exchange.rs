@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod stake;
-pub use stake::{Caught, EpochTimes, FLOOR_PPB, GenesisStake, MULTIPLIER, PPB};
+pub use stake::{
+    Caught, EpochTimes, FLOOR_PPB, GenesisStake, MULTIPLIER, PPB, RegistrationOutcome, StakeRefusal,
+};
 
 use sagittarius_execution::{LtHash16, StateTree};
 use sagittarius_types::{
@@ -115,7 +117,23 @@ pub struct Exchange {
     tree: StateTree,
     /// Items changed since the last commit, with the element each had then.
     dirty: BTreeMap<Key, Option<Vec<u8>>>,
+    /// The time of the block being executed (D-220: unbonding funds are
+    /// dated by it). Not state.
+    clock: Clock,
 }
+
+/// The block time execution runs at; not state, so it compares equal
+/// whatever it holds (a restored exchange equals the one it came from).
+#[derive(Clone, Copy, Debug, Default)]
+struct Clock(u64);
+
+impl PartialEq for Clock {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Clock {}
 
 impl Exchange {
     /// An empty exchange: no balances, no orders.
@@ -138,7 +156,13 @@ impl Exchange {
             acc: LtHash16::default(),
             tree: StateTree::new(),
             dirty: BTreeMap::new(),
+            clock: Clock::default(),
         }
+    }
+
+    /// Sets the time of the block about to execute (D-220).
+    pub fn set_time(&mut self, now: u64) {
+        self.clock = Clock(now);
     }
 
     /// The state after the genesis balances `(account, asset, amount)`,
@@ -426,6 +450,13 @@ impl Exchange {
             Action::Cancel { market, order } => self.cancel(sender, market, order),
             Action::Transfer { asset, to, amount } => self.transfer(sender, asset, to, amount),
             Action::Mint { asset, to, amount } => self.mint(sender, asset, to, amount),
+            Action::Bond { validator, amount } => {
+                stake_result(self.bond(sender, validator, amount))
+            }
+            Action::Unbond { validator, amount } => {
+                let now = self.clock.0;
+                stake_result(self.unbond(sender, validator, amount, now))
+            }
         }
     }
 
@@ -1285,6 +1316,20 @@ impl Exchange {
 }
 
 /// Every key `(account, _)` of the agents map.
+/// A Bond or Unbond action's result (D-220).
+fn stake_result(outcome: Result<(), StakeRefusal>) -> ActionResult {
+    match outcome {
+        Ok(()) => ActionResult::Done,
+        Err(refusal) => ActionResult::Rejected(match refusal {
+            StakeRefusal::NotOperator => Reason::NotOperator,
+            StakeRefusal::KeyRemoved => Reason::KeyRemoved,
+            StakeRefusal::ZeroAmount => Reason::ZeroAmount,
+            StakeRefusal::InsufficientBalance => Reason::InsufficientBalance,
+            StakeRefusal::InsufficientBond => Reason::InsufficientBond,
+        }),
+    }
+}
+
 fn agent_range(account: &AccountId) -> std::ops::RangeInclusive<(AccountId, PublicKeyBytes)> {
     (*account, PublicKeyBytes::new([0; 32]))..=(*account, PublicKeyBytes::new([0xff; 32]))
 }

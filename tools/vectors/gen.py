@@ -1840,9 +1840,8 @@ def check_stake_action(entry, context):
     tag = b[0]
     if tag not in (2, 3) or len(b) < 41:
         return "Malformed"
+    # An amount of 0 decodes; execution refuses it as ZeroAmount (D-222).
     validator, amount, b = b[1:33], int.from_bytes(b[33:41], "big"), b[41:]
-    if amount == 0:
-        return "Malformed"
     kind = "bond" if tag == 2 else "unbond"
     chain = context[:32]
     if len(b) != 65:

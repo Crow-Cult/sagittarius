@@ -23,6 +23,11 @@ export const DOMAINS = {
   "wallet-action": "sagittarius 2026-11-26 v0 wallet-action",
   "agent-transaction": "sagittarius 2026-11-26 v0 agent-transaction",
   "agent-signature": "sagittarius 2026-11-26 v0 agent-signature",
+  // Stake (M9, D-220): a validator key naming its operator, and IDs of
+  // registrations and evidence.
+  "operator-registration": "sagittarius 2026-11-27 v0 operator-registration",
+  registration: "sagittarius 2026-11-27 v0 registration",
+  evidence: "sagittarius 2026-11-27 v0 evidence",
 } as const
 
 export type Domain = keyof typeof DOMAINS

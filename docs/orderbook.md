@@ -381,7 +381,8 @@ D-149's signed set changes. A validator caught signing two conflicting statement
 slot loses part of its bond, which is burnt, and its key leaves the set for good. Version 5
 is version 4 with two more payload entry kinds, two more transaction actions, two more
 wallet actions, seven more state elements, two more receipts and a bond section in genesis.
-It needs the exchange. Specified in E9.2; nodes accept version 5 from E9.4.
+It needs the exchange. Specified in E9.2; nodes run it from E9.3 (D-221, evidence) and E9.4
+(D-222, registration, bonds and release).
 
 ### Genesis
 
@@ -452,7 +453,7 @@ action (wallet, v5) = … | 0x02 Bond ‖ validator [32] ‖ amount u64
 ```
 
 - **`validator` is a validator ID** (`BLAKE3(ValidatorId domain, key)`). Amounts are in the
-  bond asset's smallest units, and positive.
+  bond asset's smallest units. An amount of 0 decodes and is refused as `ZeroAmount` (D-222).
 - **Who sends them.** A key account sends them in a transaction (phase A, beside `Transfer`).
   A wallet account sends them as wallet actions (at admission, beside approvals). An agent
   may not: `NotPermitted`. Before version 5 they do not decode.

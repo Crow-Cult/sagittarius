@@ -200,6 +200,46 @@ export interface AgentProof extends CertifiedAnswer, ProvenEntry {
   } | null
 }
 
+/** D-222: `GET /validator/{id}`, from the executed state. */
+export interface ValidatorView {
+  readonly validator: string
+  readonly operator: string | null
+  readonly bonded: bigint
+  readonly unbonding: readonly { readonly requestedAt: bigint; readonly amount: bigint; readonly releasesAt: bigint }[]
+  readonly servedUntil: bigint
+  /** In the executed epoch's set, and in the pending one. */
+  readonly member: boolean
+  readonly pending: boolean
+  readonly caught: {
+    readonly epoch: bigint
+    readonly power: bigint
+    readonly total: bigint
+    readonly offenceTime: bigint
+    readonly base: bigint
+    readonly ratePpb: number
+    readonly slashed: bigint
+    readonly frozenUntil: bigint | null
+  } | null
+  readonly bondAsset: number
+  readonly minBond: bigint
+  /** The latest executed block's time. */
+  readonly time: bigint
+}
+
+/**
+ * D-222: a validator's registration, bond, offence and served-until, and
+ * the unbonding funds asked at each time asked about, each proven present
+ * or absent.
+ */
+export interface ValidatorProof extends CertifiedAnswer {
+  readonly validator: string
+  readonly registration: ProvenEntry & { readonly operator: string | null }
+  readonly bond: ProvenEntry & { readonly bonded: bigint }
+  readonly caught: ProvenEntry
+  readonly served: ProvenEntry & { readonly servedUntil: bigint }
+  readonly unbonding: readonly (ProvenEntry & { readonly requestedAt: bigint; readonly amount: bigint })[]
+}
+
 /** D-205: a page of D-171's epoch links, from `from`. */
 export interface EpochsPage {
   readonly from: bigint
@@ -485,6 +525,62 @@ export class NodeClient {
               nonce: int(record, "nonce"),
               name: str(record, "name"),
             },
+    }
+  }
+
+  /** D-222: a validator's stake, from the executed state. */
+  async validator(validator: Uint8Array | string): Promise<ValidatorView> {
+    const o = await this.get(`/validator/${hexOf(validator)}`)
+    const caught = o.caught === null ? null : obj(o.caught ?? null, "caught")
+    return {
+      validator: str(o, "validator"),
+      operator: strOrNull(o, "operator"),
+      bonded: int(o, "bonded"),
+      unbonding: arr(o.unbonding, "unbonding").map((v) => {
+        const u = obj(v, "unbonding funds")
+        return { requestedAt: int(u, "requested_at"), amount: int(u, "amount"), releasesAt: int(u, "releases_at") }
+      }),
+      servedUntil: int(o, "served_until"),
+      member: bool(o, "member"),
+      pending: bool(o, "pending"),
+      caught:
+        caught === null
+          ? null
+          : {
+              epoch: int(caught, "epoch"),
+              power: int(caught, "power"),
+              total: int(caught, "total"),
+              offenceTime: int(caught, "offence_time"),
+              base: int(caught, "base"),
+              ratePpb: small(caught, "rate_ppb"),
+              slashed: int(caught, "slashed"),
+              frozenUntil: intOrNull(caught, "frozen_until"),
+            },
+      bondAsset: small(o, "bond_asset"),
+      minBond: int(o, "min_bond"),
+      time: int(o, "time"),
+    }
+  }
+
+  /** D-222: a validator's stake elements, proven or proven absent, with the unbonding funds asked at `unbonding`. */
+  async validatorProof(validator: Uint8Array | string, unbonding: readonly bigint[] = []): Promise<ValidatorProof> {
+    const query = unbonding.length === 0 ? "" : `?unbonding=${unbonding.join(",")}`
+    const o = await this.get(`/proof/validator/${hexOf(validator)}${query}`)
+    const part = (key: string) => obj(o[key] ?? null, key)
+    const registration = part("registration")
+    const bond = part("bond")
+    const served = part("served")
+    return {
+      ...certified(o),
+      validator: str(o, "validator"),
+      registration: { ...entry(registration), operator: strOrNull(registration, "operator") },
+      bond: { ...entry(bond), bonded: int(bond, "bonded") },
+      caught: entry(part("caught")),
+      served: { ...entry(served), servedUntil: int(served, "served_until") },
+      unbonding: arr(o.unbonding, "unbonding").map((v) => {
+        const u = obj(v, "unbonding funds")
+        return { ...entry(u), requestedAt: int(u, "requested_at"), amount: int(u, "amount") }
+      }),
     }
   }
 

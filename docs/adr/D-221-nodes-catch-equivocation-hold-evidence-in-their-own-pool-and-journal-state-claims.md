@@ -14,7 +14,7 @@ enforced_by:
   - node/tests/accountability::a_node_refuses_a_state_claim_that_conflicts_with_one_it_signed
   - node::evidence::tests::the_detector_reports_a_second_different_statement_for_a_slot
   - node::evidence::tests::each_signer_keeps_only_its_share_and_old_epochs_are_pruned
-  - node::evidence::tests::the_pool_holds_one_per_offender_and_at_most_max
+  - node::evidence::tests::the_pool_holds_one_per_kind_and_subject_and_at_most_max
   - orderbook/tests/accountability::rust_matches_the_accountability_vectors
   - orderbook/tests/accountability::evidence_is_caught_slashed_at_the_correlated_rate_and_burnt
   - orderbook/tests/accountability::a_lone_small_offender_pays_the_floor

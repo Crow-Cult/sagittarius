@@ -1,7 +1,7 @@
 ---
 id: D-218
 title: Offences are two conflicting votes, proposals or state claims for one slot; evidence is a payload entry accepted for 14 days of block time, and unbonding takes 15
-status: proposed
+status: accepted
 date: 2026-11-27
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,10 @@ refines: [D-04, D-127, D-149, D-203]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - orderbook/tests/accountability::every_refusal_comes_in_order
+  - orderbook/tests/accountability::evidence_is_caught_slashed_at_the_correlated_rate_and_burnt
+  - node/tests/accountability::an_equivocating_validator_is_caught_slashed_and_removed_at_the_boundary
+  - orderbook/tests/accountability::a_member_that_unbonds_below_the_minimum_leaves_and_is_paid_after_its_epoch
 ---
 
 # D-218: Offences are two conflicting votes, proposals or state claims for one slot; evidence is a payload entry accepted for 14 days of block time, and unbonding takes 15

@@ -10,7 +10,10 @@ import { ed25519 } from "@noble/curves/ed25519.js"
 import {
   type AccountProof,
   type AgentProof,
+  type ValidatorProof,
   agentElement,
+  unbondingKey,
+  validatorKey,
   agentKey,
   COMMITMENT_LTHASH,
   COMMITMENT_TREE,
@@ -281,6 +284,8 @@ function proofHex(p: StateProof): string {
   return toHex(w.finish())
 }
 
+const staked = digest("validator-id", publicKeyOf(seed(50)))
+const cheat = digest("validator-id", publicKeyOf(seed(51)))
 const alice = digest("account-id", publicKeyOf(seed(40)))
 const bob = digest("account-id", publicKeyOf(seed(41)))
 const order1: OrderId = { height: 2005n, txIndex: 1, actionIndex: 0 }
@@ -291,6 +296,13 @@ const elements = [
   encode((w) => w.u8(4).u32(0).u64(order1.height).u32(order1.txIndex).u16(order1.actionIndex).raw(alice).u8(1).u64(6_500_000n).u64(1n)),
   // D-214: an agent of alice's (W4).
   agentElement(alice, publicKeyOf(seed(42)), { approval: 3n, expiresAt: 9_000n, nonce: 4n, name: "Laptop" }),
+  // D-222: a validator operated by alice, bonded, unbonding, served; and a
+  // caught one (M9).
+  encode((w) => w.u8(6).raw(staked).raw(alice)),
+  encode((w) => w.u8(7).raw(staked).u64(1_500n)),
+  encode((w) => w.u8(8).raw(staked).u64(7_000n).u64(500n)),
+  encode((w) => w.u8(10).raw(staked).u64(6_000n)),
+  encode((w) => w.u8(9).raw(cheat).u64(1n).u64(2n).u64(10n).u64(6_000n).u64(1_000n).u32(600_000_000).u64(600n)),
 ]
 const root = treeRoot(elements)
 const HEIGHT = 2010n
@@ -442,6 +454,50 @@ test("D-214: an agent's record, present or absent, verifies; a changed one is re
   expect(() => client.verifyAgent(answer(other, shown), alice, other)).toThrow(/agent shown/)
   expect(() => client.verifyAgent(answer(laptop, shown), alice, other)).toThrow(/another agent/)
   expect(() => client.verifyAgent(answer(laptop, shown), bob, laptop)).toThrow(/another agent/)
+})
+
+test("D-222: a validator's stake, present and absent, verifies; a changed one is refused", async () => {
+  const client = await synced()
+  const answer = (v: Uint8Array, shown: { operator: string | null; bonded: bigint; servedUntil: bigint }, times: bigint[], amounts: bigint[]): ValidatorProof => ({
+    height: HEIGHT,
+    blockId: "09".repeat(32),
+    epoch: 2n,
+    root: toHex(root),
+    certificate: certificateAt(),
+    validator: toHex(v),
+    registration: { ...entryOf(validatorKey(0x06, v)), operator: shown.operator },
+    bond: { ...entryOf(validatorKey(0x07, v)), bonded: shown.bonded },
+    caught: entryOf(validatorKey(0x09, v)),
+    served: { ...entryOf(validatorKey(0x0a, v)), servedUntil: shown.servedUntil },
+    unbonding: times.map((t, i) => ({ ...entryOf(unbondingKey(v, t)), requestedAt: t, amount: amounts[i] ?? 0n })),
+  })
+  const truth = { operator: toHex(alice), bonded: 1_500n, servedUntil: 6_000n }
+  const stake = client.verifyStake(answer(staked, truth, [7_000n, 7_001n], [500n, 0n]), staked, [7_000n, 7_001n])
+  expect(stake).toMatchObject({ height: HEIGHT, epoch: 2n, bonded: 1_500n, servedUntil: 6_000n, caught: null })
+  expect(toHex(stake.operator!)).toBe(toHex(alice))
+  expect(stake.unbonding).toEqual([
+    { requestedAt: 7_000n, amount: 500n },
+    { requestedAt: 7_001n, amount: 0n },
+  ])
+  const none = { operator: null, bonded: 0n, servedUntil: 0n }
+  const caught = client.verifyStake(answer(cheat, none, [], []), cheat).caught
+  expect(caught).toEqual({ epoch: 1n, power: 2n, total: 10n, offenceTime: 6_000n, base: 1_000n, ratePpb: 600_000_000, slashed: 600n })
+  for (const lie of [
+    { ...truth, operator: toHex(bob) },
+    { ...truth, operator: null },
+    { ...truth, bonded: 1_501n },
+    { ...truth, servedUntil: 0n },
+  ]) {
+    expect(() => client.verifyStake(answer(staked, lie, [], []), staked)).toThrow(Refused)
+  }
+  expect(() => client.verifyStake(answer(staked, truth, [7_000n], [499n]), staked, [7_000n])).toThrow(/unbonding funds shown/)
+  expect(() => client.verifyStake(answer(staked, truth, [7_000n], [500n]), staked, [7_001n])).toThrow(/times are not/)
+  expect(() => client.verifyStake(answer(staked, truth, [7_000n], [500n]), staked, [])).toThrow(/one answer per/)
+  expect(() => client.verifyStake(answer(staked, truth, [], []), cheat)).toThrow(/another validator/)
+  // Another validator's element under this one's key does not prove.
+  const swapped = answer(staked, truth, [], [])
+  const other = { ...swapped, bond: { ...entryOf(validatorKey(0x07, cheat)), bonded: 1_500n } }
+  expect(() => client.verifyStake(other, staked)).toThrow(Refused)
 })
 
 test("a leaf and a node are the definition's", () => {

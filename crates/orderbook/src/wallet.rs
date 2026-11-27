@@ -5,6 +5,8 @@
 //! ```text
 //! WalletAction     = scheme u8 ‖ address ‖ nonce u64 ‖ action ‖ proof
 //! action           = 0x00 Approve ‖ agent [32] ‖ name Bytes | 0x01 Revoke ‖ agent [32]
+//!                  | 0x02 Bond ‖ validator [32] ‖ amount u64          (version 5, D-220)
+//!                  | 0x03 Unbond ‖ validator [32] ‖ amount u64        (version 5)
 //! proof            = r [32] ‖ s [32] ‖ v u8                  (Ethereum)
 //!                  | format u8 ‖ signature [64]              (Solana)
 //! AgentTransaction = account [32] ‖ agent [32] ‖ approval u64 ‖ nonce u64 ‖ body Bytes ‖ signature [64]
@@ -14,8 +16,8 @@ use std::fmt::Write as _;
 
 use sagittarius_types::{
     AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, Encode, Hasher, ProtocolContext,
-    PublicKeyBytes, Reader, SignatureBytes, SignatureCheck, SignatureError, WalletVerifier,
-    decode_exact, encode_bytes,
+    PublicKeyBytes, Reader, SignatureBytes, SignatureCheck, SignatureError, ValidatorId,
+    WalletVerifier, decode_exact, encode_bytes,
 };
 
 /// An agent's approval lasts 30 days by block time (D-209).
@@ -33,6 +35,15 @@ const EIP712_DOMAIN_TYPE: &[u8] = b"EIP712Domain(string name,string version)";
 const APPROVE_TYPE: &[u8] =
     b"ApproveAgent(bytes32 chain,uint64 accountNonce,bytes32 agent,string agentName,string notice)";
 const REVOKE_TYPE: &[u8] = b"RevokeAgent(bytes32 chain,uint64 accountNonce,bytes32 agent)";
+/// EIP-712 `BondStake`'s type (D-220).
+pub const BOND_TYPE: &[u8] =
+    b"BondStake(bytes32 chain,uint64 accountNonce,bytes32 validator,uint64 amount,string notice)";
+/// EIP-712 `UnbondStake`'s type.
+pub const UNBOND_TYPE: &[u8] =
+    b"UnbondStake(bytes32 chain,uint64 accountNonce,bytes32 validator,uint64 amount)";
+/// What every bond states, in the typed data and the Solana text (D-220).
+pub const BOND_NOTICE: &str =
+    "Bonded funds back this validator. Some or all are burnt if it signs conflicting statements.";
 
 /// Whether `name` may name an agent: 1 to 32 bytes of `A-Z a-z 0-9`, space,
 /// `.`, `_` and `-`, so it cannot add a line to the text a wallet shows.
@@ -106,13 +117,31 @@ pub enum WalletOp {
     Revoke {
         agent: PublicKeyBytes,
     },
+    /// Version 5 (D-220): from the wallet account's available bond asset to
+    /// `validator`'s bond.
+    Bond {
+        validator: ValidatorId,
+        amount: u64,
+    },
+    /// Version 5: from `validator`'s bond to its unbonding funds.
+    Unbond {
+        validator: ValidatorId,
+        amount: u64,
+    },
 }
 
 impl WalletOp {
-    pub fn agent(&self) -> &PublicKeyBytes {
+    /// The agent an approval or revocation names.
+    pub fn agent(&self) -> Option<&PublicKeyBytes> {
         match self {
-            Self::Approve { agent, .. } | Self::Revoke { agent } => agent,
+            Self::Approve { agent, .. } | Self::Revoke { agent } => Some(agent),
+            Self::Bond { .. } | Self::Unbond { .. } => None,
         }
+    }
+
+    /// Bond or Unbond: version 5 only (D-220).
+    pub fn is_stake(&self) -> bool {
+        matches!(self, Self::Bond { .. } | Self::Unbond { .. })
     }
 }
 
@@ -127,6 +156,16 @@ impl Encode for WalletOp {
             Self::Revoke { agent } => {
                 out.push(0x01);
                 agent.encode(out);
+            }
+            Self::Bond { validator, amount } => {
+                out.push(0x02);
+                validator.encode(out);
+                amount.encode(out);
+            }
+            Self::Unbond { validator, amount } => {
+                out.push(0x03);
+                validator.encode(out);
+                amount.encode(out);
             }
         }
     }
@@ -145,6 +184,14 @@ impl Decode for WalletOp {
             }
             0x01 => Ok(Self::Revoke {
                 agent: PublicKeyBytes::decode(reader)?,
+            }),
+            0x02 => Ok(Self::Bond {
+                validator: ValidatorId::decode(reader)?,
+                amount: u64::decode(reader)?,
+            }),
+            0x03 => Ok(Self::Unbond {
+                validator: ValidatorId::decode(reader)?,
+                amount: u64::decode(reader)?,
             }),
             tag => Err(DecodeError::InvalidTag {
                 type_name: "WalletOp",
@@ -309,6 +356,21 @@ impl WalletAction {
                 message.extend(uint_word(self.nonce));
                 message.extend(agent.as_bytes());
             }
+            WalletOp::Bond { validator, amount } => {
+                message.extend(k(BOND_TYPE));
+                message.extend(context.chain_id().as_bytes());
+                message.extend(uint_word(self.nonce));
+                message.extend(validator.as_bytes());
+                message.extend(uint_word(*amount));
+                message.extend(k(BOND_NOTICE.as_bytes()));
+            }
+            WalletOp::Unbond { validator, amount } => {
+                message.extend(k(UNBOND_TYPE));
+                message.extend(context.chain_id().as_bytes());
+                message.extend(uint_word(self.nonce));
+                message.extend(validator.as_bytes());
+                message.extend(uint_word(*amount));
+            }
         }
         let mut signed = vec![0x19, 0x01];
         signed.extend(separator);
@@ -330,6 +392,16 @@ impl WalletAction {
                 "Sagittarius: revoke an agent key of this account\nChain: {chain}\nAccount nonce: {}\nAgent: {}",
                 self.nonce,
                 hex(agent.as_bytes()),
+            ),
+            WalletOp::Bond { validator, amount } => format!(
+                "Sagittarius: bond stake to a validator\nChain: {chain}\nAccount nonce: {}\nValidator: {}\nAmount: {amount}\n{BOND_NOTICE}",
+                self.nonce,
+                hex(validator.as_bytes()),
+            ),
+            WalletOp::Unbond { validator, amount } => format!(
+                "Sagittarius: unbond stake from a validator\nChain: {chain}\nAccount nonce: {}\nValidator: {}\nAmount: {amount}",
+                self.nonce,
+                hex(validator.as_bytes()),
             ),
         }
     }
@@ -529,7 +601,29 @@ pub enum WalletOutcome {
     Revoked,
     TooManyAgents,
     UnknownAgent,
+    /// Version 5 (D-220).
+    Bonded,
+    Unbonded,
+    NotOperator,
+    InsufficientBalance,
+    InsufficientBond,
+    KeyRemoved,
+    ZeroAmount,
 }
+
+const WALLET_OUTCOMES: [WalletOutcome; 11] = [
+    WalletOutcome::Approved,
+    WalletOutcome::Revoked,
+    WalletOutcome::TooManyAgents,
+    WalletOutcome::UnknownAgent,
+    WalletOutcome::Bonded,
+    WalletOutcome::Unbonded,
+    WalletOutcome::NotOperator,
+    WalletOutcome::InsufficientBalance,
+    WalletOutcome::InsufficientBond,
+    WalletOutcome::KeyRemoved,
+    WalletOutcome::ZeroAmount,
+];
 
 impl WalletOutcome {
     /// Its name in reads.
@@ -539,6 +633,13 @@ impl WalletOutcome {
             Self::Revoked => "revoked",
             Self::TooManyAgents => "too_many_agents",
             Self::UnknownAgent => "unknown_agent",
+            Self::Bonded => "bonded",
+            Self::Unbonded => "unbonded",
+            Self::NotOperator => "not_operator",
+            Self::InsufficientBalance => "insufficient_balance",
+            Self::InsufficientBond => "insufficient_bond",
+            Self::KeyRemoved => "key_removed",
+            Self::ZeroAmount => "zero_amount",
         }
     }
 
@@ -548,17 +649,18 @@ impl WalletOutcome {
             Self::Revoked => 1,
             Self::TooManyAgents => 2,
             Self::UnknownAgent => 3,
+            Self::Bonded => 4,
+            Self::Unbonded => 5,
+            Self::NotOperator => 6,
+            Self::InsufficientBalance => 7,
+            Self::InsufficientBond => 8,
+            Self::KeyRemoved => 9,
+            Self::ZeroAmount => 10,
         }
     }
 
     pub fn from_code(code: u8) -> Option<Self> {
-        Some(match code {
-            0 => Self::Approved,
-            1 => Self::Revoked,
-            2 => Self::TooManyAgents,
-            3 => Self::UnknownAgent,
-            _ => return None,
-        })
+        WALLET_OUTCOMES.get(usize::from(code)).copied()
     }
 }
 
@@ -603,6 +705,13 @@ mod tests {
             );
         }
         assert_eq!(AgentRefusal::from_code(4), None);
-        assert_eq!(WalletOutcome::from_code(4), None);
+        // Version 5 adds outcomes 4 to 10 (D-220).
+        for code in 4..=10 {
+            assert_eq!(
+                WalletOutcome::from_code(code).map(WalletOutcome::code),
+                Some(code)
+            );
+        }
+        assert_eq!(WalletOutcome::from_code(11), None);
     }
 }

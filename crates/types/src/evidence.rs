@@ -460,3 +460,98 @@ impl DecodeWith for Evidence {
         })
     }
 }
+
+/// A validator key naming its operator account, once (D-217, D-220): the
+/// body of a payload entry of kind [`ENTRY_REGISTRATION`].
+///
+/// ```text
+/// Registration     = validator_key [32] ‖ operator [32] ‖ signature [64]
+/// RegistrationStmt = context ‖ validator_key ‖ operator
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub key: PublicKeyBytes,
+    pub operator: crate::primitives::AccountId,
+    pub signature: SignatureBytes,
+}
+
+impl Registration {
+    /// `key` registers `operator` under `context`, signed by `signer`
+    /// (operators' tools and tests).
+    pub fn sign(
+        signer: &impl crate::scheme::Signer,
+        context: ProtocolContext,
+        operator: crate::primitives::AccountId,
+    ) -> Self {
+        let key = signer.public_key();
+        let statement = Self::statement_for(context, &key, &operator);
+        Self {
+            key,
+            operator,
+            signature: signer.sign(Domain::OperatorRegistration, &statement),
+        }
+    }
+
+    fn statement_for(
+        context: ProtocolContext,
+        key: &PublicKeyBytes,
+        operator: &crate::primitives::AccountId,
+    ) -> Vec<u8> {
+        let mut out = context.to_canonical_bytes();
+        key.encode(&mut out);
+        operator.encode(&mut out);
+        out
+    }
+
+    /// `context ‖ validator_key ‖ operator`: what the key signs.
+    pub fn statement(&self, context: ProtocolContext) -> Vec<u8> {
+        Self::statement_for(context, &self.key, &self.operator)
+    }
+
+    /// `BLAKE3(Registration domain, statement)`: its ID in `/tx/{id}`.
+    pub fn id(&self, hasher: &impl Hasher, context: ProtocolContext) -> TxId {
+        TxId::new(hasher.digest(Domain::Registration, &self.statement(context)))
+    }
+
+    /// The validator it registers.
+    pub fn validator(&self, ids: &impl ValidatorIdScheme) -> ValidatorId {
+        ids.validator_id(&self.key)
+    }
+
+    /// Whether the key signed it under `context`.
+    pub fn verify(&self, context: ProtocolContext, verifier: &impl Verifier) -> bool {
+        verifier
+            .verify(
+                &self.key,
+                Domain::OperatorRegistration,
+                &self.statement(context),
+                &self.signature,
+            )
+            .is_ok()
+    }
+
+    /// `ENTRY_REGISTRATION ‖ Registration`.
+    pub fn entry(&self) -> Vec<u8> {
+        let mut out = vec![ENTRY_REGISTRATION];
+        self.encode(&mut out);
+        out
+    }
+}
+
+impl Encode for Registration {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.key.encode(out);
+        self.operator.encode(out);
+        self.signature.encode(out);
+    }
+}
+
+impl Decode for Registration {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            key: PublicKeyBytes::decode(reader)?,
+            operator: crate::primitives::AccountId::decode(reader)?,
+            signature: SignatureBytes::decode(reader)?,
+        })
+    }
+}

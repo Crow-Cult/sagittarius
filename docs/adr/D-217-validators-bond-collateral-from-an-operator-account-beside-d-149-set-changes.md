@@ -1,7 +1,7 @@
 ---
 id: D-217
 title: Validators bond collateral in a genesis-named asset from an operator account their consensus key names; power stays as D-149's signed set changes decide
-status: proposed
+status: accepted
 date: 2026-11-27
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,11 @@ refines: [D-149, D-173, D-209]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - orderbook/tests/accountability::a_validator_registers_bonds_unbonds_and_is_paid_back_once_out_of_the_set
+  - orderbook/tests/accountability::a_member_that_unbonds_below_the_minimum_leaves_and_is_paid_after_its_epoch
+  - orderbook/tests/accountability::a_wallet_account_operates_a_validator
+  - node/tests/accountability::stake_is_registered_bonded_and_paid_back_through_any_node
+  - scripts/devnet.py
 ---
 
 # D-217: Validators bond collateral in a genesis-named asset from an operator account their consensus key names; power stays as D-149's signed set changes decide

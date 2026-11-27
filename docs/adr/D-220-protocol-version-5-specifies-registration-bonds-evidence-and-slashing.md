@@ -1,7 +1,7 @@
 ---
 id: D-220
 title: Protocol version 5 specifies registration, bonds and evidence; operators bond from either account kind and never change; a statement's time is its epoch's end; frozen 28 days; unbonded funds return by themselves once the validator has left the set
-status: proposed
+status: accepted
 date: 2026-11-27
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,11 @@ refines: [D-61, D-112, D-149, D-212, D-217, D-218, D-219]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - orderbook/tests/accountability::rust_matches_the_accountability_vectors
+  - orderbook/tests/accountability::rust_matches_the_stake_vectors
+  - orderbook/tests/accountability::slashing_takes_the_bond_then_unbonding_funds_oldest_first_and_they_stay_frozen
+  - orderbook/tests/accountability::before_version_5_stake_entries_and_actions_do_not_decode
+  - tools/vectors/gen.py
 ---
 
 # D-220: Protocol version 5 specifies registration, bonds and evidence; operators bond from either account kind and never change; a statement's time is its epoch's end; frozen 28 days; unbonded funds return by themselves once the validator has left the set

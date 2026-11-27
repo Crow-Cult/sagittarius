@@ -49,7 +49,7 @@ pub use entry::{EntryRules, Identified, Lane};
 pub use epoch::{EpochRecord, SetChange, SetChangeStatement, entries_hash};
 pub use evidence::{
     ClaimBody, ClaimOrBlock, ENTRY_EVIDENCE, ENTRY_REGISTRATION, Evidence, EvidenceError, Offence,
-    Slot,
+    Registration, Slot,
 };
 pub use interfaces::{
     BlockStore, CommitProof, ExecutionResult, Executor, ExecutorSnapshot, SafetyJournal,

@@ -11,6 +11,11 @@ use sagittarius_config::{Application, GenesisConfig};
 use sagittarius_crypto::{Blake3Hasher, Ed25519Verifier, WalletChecks};
 use sagittarius_execution::{ExecutionError, SetChangeOutcome, SystemState};
 use sagittarius_orderbook::element;
+use sagittarius_orderbook::wallet::{Proof, SolanaFormat};
+use sagittarius_orderbook::{
+    Action, ActionResult, BOND_TYPE, Body, Reason, RegistrationOutcome, UNBOND_TYPE, Wallet,
+    WalletAction, WalletOp, WalletOutcome,
+};
 use sagittarius_orderbook::{
     AssetId, BondGenesis, Bonding, EvidenceOutcome, ExchangeExecutor, ExchangeGenesis,
     ExchangeReceipt, FLOOR_PPB, GenesisStake, PPB, SNAPSHOT_VERSION_STAKE,
@@ -21,6 +26,9 @@ use sagittarius_types::{
     EpochNumber, Evidence, ExecutionResult, Executor, Hasher, Height, Millis, ParentCertificate,
     Payload, ProtocolLimits, Round, SetChange, SetChangeStatement, SignerBitmap, Slot, Statement,
     Timing, ValidatedBlock, ValidatorEntry, Wire, decode_exact_with, entries_hash,
+};
+use sagittarius_types::{
+    DecodeLimits, ENTRY_REGISTRATION, Registration, Transaction, decode_exact,
 };
 
 type Exec = ExchangeExecutor<Blake3Hasher, Ed25519Verifier, WalletChecks>;
@@ -213,19 +221,50 @@ fn rust_matches_the_accountability_vectors() {
 
 /// Four validators of powers 1 to 4, each bonded `BOND` STAKE from its
 /// operator account, a 5 s evidence window and 6 s unbonding.
+/// Validator key `seed`'s ID.
+fn validator_of(seed: u8) -> sagittarius_types::ValidatorId {
+    sagittarius_types::ValidatorIdScheme::validator_id(
+        &sagittarius_types::HashedIds(&Blake3Hasher),
+        &sagittarius_testkit::signer(seed).public_key(),
+    )
+}
+
+/// The operator key of validator key `seed` (genesis validators 1 to n,
+/// and keys outside the set that register later).
+fn operator_key(seed: u8) -> sagittarius_crypto::Ed25519Signer {
+    sagittarius_testkit::signer(40 + seed)
+}
+
+fn operator_of(seed: u8) -> AccountId {
+    sagittarius_types::account_id(&Blake3Hasher, &operator_key(seed).public_key())
+}
+
+/// Every operator holds this much of the bond asset, available, at genesis:
+/// those of validators 1 to 6.
+const OPERATOR_FUNDS: u64 = 5_000;
+
+/// A version 5 network of `powers`, each genesis validator `seed`
+/// registered to [`operator_of`]`(seed)` and bonded [`BOND`].
 fn network(powers: &[u64]) -> TestNetwork {
-    let ids: Vec<_> = (1..=powers.len())
+    let mut stakes: Vec<_> = (1..=powers.len())
         .map(|seed| {
-            let key = sagittarius_testkit::signer(u8::try_from(seed).unwrap()).public_key();
-            sagittarius_types::ValidatorIdScheme::validator_id(
-                &sagittarius_types::HashedIds(&Blake3Hasher),
-                &key,
-            )
+            let seed = u8::try_from(seed).unwrap();
+            (validator_of(seed), operator_of(seed))
         })
         .collect();
-    let mut sorted = ids.clone();
-    sorted.sort();
+    stakes.sort();
     let mut exchange = ExchangeGenesis::devnet([], 0, None);
+    let mut funded: Vec<AccountId> = (1..=6).map(operator_of).collect();
+    funded.push(sol_wallet().account(&Blake3Hasher));
+    funded.sort();
+    exchange.balances = funded
+        .into_iter()
+        .map(|account| sagittarius_orderbook::GenesisBalance {
+            account,
+            asset: STAKE,
+            amount: OPERATOR_FUNDS,
+        })
+        .collect();
     exchange.assets.push(sagittarius_orderbook::Asset {
         id: STAKE,
         symbol: b"STAKE".to_vec(),
@@ -238,11 +277,11 @@ fn network(powers: &[u64]) -> TestNetwork {
             evidence_window_ms: WINDOW,
             unbonding_ms: WINDOW + 1_000,
         },
-        validators: sorted
+        validators: stakes
             .iter()
-            .map(|&validator| GenesisStake {
+            .map(|&(validator, operator)| GenesisStake {
                 validator,
-                operator: AccountId::new(Digest::new([0x0B; 32])),
+                operator,
                 bond: BOND,
             })
             .collect(),
@@ -769,4 +808,605 @@ fn before_version_5_evidence_is_malformed_and_genesis_refuses_bonds() {
         e.bonding = None;
     }
     assert!(config.validate().is_err());
+}
+
+// ---- E9.4 (D-220, D-222): registration, Bond, Unbond, release ----
+
+fn sol_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[0x31; 32])
+}
+
+fn sol_wallet() -> Wallet {
+    Wallet::Solana(sagittarius_types::PublicKeyBytes::new(
+        sol_key().verifying_key().to_bytes(),
+    ))
+}
+
+/// A transaction of `actions` by `key` at `nonce`, as a payload entry.
+fn tx(
+    net: &TestNetwork,
+    key: &sagittarius_crypto::Ed25519Signer,
+    nonce: u64,
+    actions: Vec<Action>,
+) -> Vec<u8> {
+    let body = Body::new(actions).to_canonical_bytes();
+    let tx = Transaction::sign(key, net.context(), nonce, body);
+    Transaction::to_entry(&tx.to_canonical_bytes(), net.context())
+}
+
+/// The Solana test wallet's action `op` at `nonce`, signed over the raw text.
+fn sol_action(net: &TestNetwork, nonce: u64, op: WalletOp) -> Vec<u8> {
+    use ed25519_dalek::Signer as _;
+    let mut action = WalletAction {
+        wallet: sol_wallet(),
+        nonce,
+        op,
+        proof: Proof::Solana {
+            format: SolanaFormat::RawText,
+            signature: sagittarius_types::SignatureBytes::new([0; 64]),
+        },
+    };
+    let signature = sol_key().sign(&action.solana_message(net.context(), SolanaFormat::RawText));
+    action.proof = Proof::Solana {
+        format: SolanaFormat::RawText,
+        signature: sagittarius_types::SignatureBytes::new(signature.to_bytes()),
+    };
+    let mut entry = vec![sagittarius_types::ENTRY_WALLET_ACTION];
+    action.encode(&mut entry);
+    entry
+}
+
+fn applied(r: &ExchangeReceipt) -> Vec<ActionResult> {
+    match r {
+        ExchangeReceipt::Applied(results) => results.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one pass over the vector file
+fn rust_matches_the_stake_vectors() {
+    let v = vectors();
+    let genesis = GenesisConfig::from_bytes(&v["genesis_config"])
+        .unwrap()
+        .validate()
+        .unwrap();
+    let context = *genesis.context();
+    let ids = sagittarius_types::HashedIds(&Blake3Hasher);
+    // Registrations: the statement, its digest and ID, the signature.
+    let entry = &v["registration.entry"];
+    assert_eq!(entry[0], ENTRY_REGISTRATION);
+    let r: Registration = decode_exact(&entry[1..], DecodeLimits::new(0, 0)).unwrap();
+    assert_eq!(&r.entry(), entry);
+    assert_eq!(r.statement(context), v["registration.statement"]);
+    assert_eq!(
+        Blake3Hasher
+            .digest(Domain::OperatorRegistration, &r.statement(context))
+            .as_bytes(),
+        v["registration.digest"].as_slice()
+    );
+    assert_eq!(
+        r.id(&Blake3Hasher, context).as_bytes(),
+        v["registration.id"].as_slice()
+    );
+    assert_eq!(
+        r.validator(&ids).as_bytes(),
+        v["registration.validator"].as_slice()
+    );
+    assert!(r.verify(context, &Ed25519Verifier));
+    assert_eq!(
+        Registration::sign(&sagittarius_testkit::signer(5), context, r.operator),
+        r,
+        "seed 5 signs the same bytes"
+    );
+    let wallet_reg: Registration = decode_exact(
+        &v["registration.wallet.entry"][1..],
+        DecodeLimits::new(0, 0),
+    )
+    .unwrap();
+    assert!(wallet_reg.verify(context, &Ed25519Verifier));
+    let forged: Registration = decode_exact(
+        &v["refused.registration.operator"][1..],
+        DecodeLimits::new(0, 0),
+    )
+    .unwrap();
+    assert!(!forged.verify(context, &Ed25519Verifier));
+    // Bond and Unbond actions, in transactions.
+    let validator = r.validator(&ids);
+    let bond = Action::Bond {
+        validator,
+        amount: 700,
+    };
+    let unbond = Action::Unbond {
+        validator,
+        amount: 200,
+    };
+    assert_eq!(bond.to_canonical_bytes(), v["action.bond"]);
+    assert_eq!(unbond.to_canonical_bytes(), v["action.unbond"]);
+    assert_eq!(
+        decode_exact::<Action>(&v["action.unbond"], DecodeLimits::new(0, 0)).unwrap(),
+        unbond
+    );
+    let operator = sagittarius_testkit::signer(15);
+    for (name, nonce, action) in [("bond.tx_entry", 0, bond), ("unbond.tx_entry", 1, unbond)] {
+        let body = Body::new(vec![action]).to_canonical_bytes();
+        let tx = Transaction::sign(&operator, &context, nonce, body);
+        assert_eq!(
+            Transaction::to_entry(&tx.to_canonical_bytes(), &context),
+            v[name],
+            "{name}"
+        );
+    }
+    // Wallet bonds: EIP-712 types and digests, the Solana texts, and every
+    // signature; a changed amount is refused.
+    assert_eq!(BOND_TYPE, v["eip712.bond_type"].as_slice());
+    assert_eq!(UNBOND_TYPE, v["eip712.unbond_type"].as_slice());
+    let wallet_action = |name: &str| WalletAction::from_entry(&v[name][1..], 65_536).unwrap();
+    for (name, digest, op) in [
+        (
+            "eth.bond.entry",
+            "eth.bond.digest",
+            WalletOp::Bond {
+                validator,
+                amount: 700,
+            },
+        ),
+        (
+            "eth.unbond.entry",
+            "eth.unbond.digest",
+            WalletOp::Unbond {
+                validator,
+                amount: 200,
+            },
+        ),
+    ] {
+        let a = wallet_action(name);
+        assert_eq!(a.op, op, "{name}");
+        assert_eq!(
+            a.eip712_digest(&context, &WalletChecks).as_slice(),
+            v[digest].as_slice()
+        );
+        assert!(a.verify(&context, &WalletChecks).is_ok(), "{name}");
+        let mut again = vec![sagittarius_types::ENTRY_WALLET_ACTION];
+        a.encode(&mut again);
+        assert_eq!(again, v[name]);
+    }
+    for kind in ["bond", "unbond"] {
+        for format in ["ocms", "raw"] {
+            let name = format!("sol.{kind}.{format}.entry");
+            let a = wallet_action(&name);
+            assert_eq!(
+                a.solana_text(&context).as_bytes(),
+                v[format!("sol.{kind}.text").as_str()].as_slice()
+            );
+            assert!(a.verify(&context, &WalletChecks).is_ok(), "{name}");
+        }
+    }
+    for name in [
+        "refused.wallet.bond_amount",
+        "refused.wallet.eth_bond_amount",
+    ] {
+        assert!(
+            wallet_action(name).verify(&context, &WalletChecks).is_err(),
+            "{name}"
+        );
+    }
+    // Receipts and results.
+    assert_eq!(
+        ExchangeReceipt::Registration(RegistrationOutcome::Registered).to_canonical_bytes(),
+        v["receipt.registered"]
+    );
+    assert_eq!(
+        ActionResult::Rejected(Reason::NotOperator).to_canonical_bytes(),
+        v["result.not_operator"]
+    );
+    assert_eq!(
+        ExchangeReceipt::Wallet(WalletOutcome::Bonded).to_canonical_bytes(),
+        v["wallet_outcome.bonded"]
+    );
+    for code in 0..=10 {
+        let outcome = WalletOutcome::from_code(code).unwrap();
+        assert_eq!(outcome.code(), code);
+    }
+    assert!(WalletOutcome::from_code(11).is_none());
+    for code in 0..=2 {
+        assert_eq!(RegistrationOutcome::from_code(code).unwrap().code(), code);
+    }
+    assert!(ExchangeReceipt::from_bytes(&[8, 3]).is_err());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one validator's life, step by step
+fn a_validator_registers_bonds_unbonds_and_is_paid_back_once_out_of_the_set() {
+    let net = network(&[1, 1, 1, 1]);
+    let mut exec = executor(&net);
+    let mut chain = Chain::new(network(&[1, 1, 1, 1]));
+    let ctx = *net.context();
+    // Key 5, outside the set, names operator 5's account.
+    let new = validator_of(5);
+    let op = operator_key(5);
+    let registration = Registration::sign(&sagittarius_testkit::signer(5), ctx, operator_of(5));
+    let mut forged = registration;
+    forged.operator = operator_of(6);
+    // A key that may not be a validator's (D-142): the identity point.
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let weak = Registration {
+        key: sagittarius_types::PublicKeyBytes::new(identity),
+        operator: operator_of(6),
+        signature: sagittarius_types::SignatureBytes::new([0; 64]),
+    };
+    let r = chain.run(
+        &mut exec,
+        vec![
+            registration.entry(),
+            registration.entry(),
+            forged.entry(),
+            weak.entry(),
+        ],
+    );
+    assert_eq!(
+        r,
+        [
+            ExchangeReceipt::Registration(RegistrationOutcome::Registered),
+            ExchangeReceipt::Registration(RegistrationOutcome::AlreadyRegistered),
+            ExchangeReceipt::BadSignature,
+            ExchangeReceipt::Malformed,
+        ]
+    );
+    assert_eq!(exec.state().operator(&new), Some(operator_of(5)));
+    // Bond: another operator, nothing, too much, then 2,000.
+    let bond = |amount| Action::Bond {
+        validator: new,
+        amount,
+    };
+    let r = chain.run(
+        &mut exec,
+        vec![
+            tx(&net, &operator_key(6), 0, vec![bond(10)]),
+            tx(
+                &net,
+                &op,
+                0,
+                vec![bond(0), bond(OPERATOR_FUNDS + 1), bond(2_000)],
+            ),
+        ],
+    );
+    assert_eq!(
+        applied(&r[0]),
+        [ActionResult::Rejected(Reason::NotOperator)]
+    );
+    assert_eq!(
+        applied(&r[1]),
+        [
+            ActionResult::Rejected(Reason::ZeroAmount),
+            ActionResult::Rejected(Reason::InsufficientBalance),
+            ActionResult::Done
+        ]
+    );
+    let state = exec.state();
+    assert_eq!(state.bonded(&new), 2_000);
+    assert_eq!(
+        state.balance(&operator_of(5), STAKE).available,
+        OPERATOR_FUNDS - 2_000
+    );
+    // Unbond: too much, nothing, then 500 twice in one block (added up).
+    let unbond = |amount| Action::Unbond {
+        validator: new,
+        amount,
+    };
+    let r = chain.run(
+        &mut exec,
+        vec![
+            tx(&net, &op, 1, vec![unbond(2_001), unbond(0), unbond(500)]),
+            tx(&net, &operator_key(6), 1, vec![unbond(1)]),
+            tx(&net, &op, 2, vec![unbond(500)]),
+        ],
+    );
+    assert_eq!(
+        applied(&r[0]),
+        [
+            ActionResult::Rejected(Reason::InsufficientBond),
+            ActionResult::Rejected(Reason::ZeroAmount),
+            ActionResult::Done
+        ]
+    );
+    assert_eq!(
+        applied(&r[1]),
+        [ActionResult::Rejected(Reason::NotOperator)]
+    );
+    let asked = chain.time;
+    assert_eq!(exec.state().unbonding_of(&new), [(asked, 1_000)]);
+    assert_eq!(exec.state().bonded(&new), 1_000);
+    // Key 5 never served: its funds return U after they were asked, not a
+    // block sooner.
+    let due = asked + WINDOW + 1_000;
+    assert_eq!(exec.state().release_time(&new, asked), due);
+    chain.time = due - 20;
+    chain.run(&mut exec, vec![]);
+    assert_eq!(exec.state().unbonding_of(&new).len(), 1, "a block early");
+    chain.run(&mut exec, vec![]);
+    assert!(exec.state().unbonding_of(&new).is_empty());
+    assert_eq!(
+        exec.state().balance(&operator_of(5), STAKE).available,
+        OPERATOR_FUNDS - 1_000
+    );
+    // The whole bond, exactly, may be unbonded.
+    let r = chain.run(&mut exec, vec![tx(&net, &op, 3, vec![unbond(1_000)])]);
+    assert_eq!(applied(&r[0]), [ActionResult::Done]);
+    assert_eq!(exec.state().bonded(&new), 0);
+    // Snapshots carry registrations, bonds and unbonding funds.
+    let snapshot = exec.snapshot().unwrap();
+    let mut restored = executor(&net);
+    restored.restore(&snapshot).unwrap();
+    assert_eq!(restored.state(), exec.state());
+}
+
+#[test]
+fn a_member_that_unbonds_below_the_minimum_leaves_and_is_paid_after_its_epoch() {
+    let net = network(&[1, 1, 1, 1]);
+    let entries = net.genesis().config().validators.clone();
+    let mut exec = executor(&net);
+    let mut chain = Chain::new(network(&[1, 1, 1, 1]));
+    let (seed, member) = (1, validator_of(1));
+    let r = chain.run(
+        &mut exec,
+        vec![tx(
+            &net,
+            &operator_key(seed),
+            0,
+            vec![Action::Unbond {
+                validator: member,
+                amount: BOND - 999,
+            }],
+        )],
+    );
+    assert_eq!(applied(&r[0]), [ActionResult::Done]);
+    let asked = chain.time;
+    // A member's funds wait however long it stays.
+    chain.time += 10 * WINDOW;
+    chain.run(&mut exec, vec![]);
+    assert_eq!(
+        exec.state().unbonding_of(&member).len(),
+        1,
+        "still a member"
+    );
+    // 999 is below the minimum: it leaves at the boundary.
+    chain.up_to(&mut exec, 1_000).unwrap();
+    let end0 = chain.time;
+    let kept: Vec<_> = entries.iter().copied().filter(|e| e.id != member).collect();
+    assert_eq!(exec.system().unwrap().next_validators(), kept.as_slice());
+    assert_eq!(exec.state().served_until(&member), end0);
+    // Out of the set from epoch 1: paid U after the end of its last epoch.
+    assert_eq!(
+        exec.state().release_time(&member, asked),
+        end0 + WINDOW + 1_000
+    );
+    chain.time = end0 + WINDOW + 1_000 - 20;
+    chain.run(&mut exec, vec![]);
+    assert_eq!(exec.state().unbonding_of(&member).len(), 1, "a block early");
+    chain.run(&mut exec, vec![]);
+    assert!(exec.state().unbonding_of(&member).is_empty());
+    assert_eq!(
+        exec.state().balance(&operator_of(seed), STAKE).available,
+        OPERATOR_FUNDS + BOND - 999
+    );
+    assert_eq!(exec.system().unwrap().current(), kept.as_slice());
+}
+
+#[test]
+fn slashing_takes_the_bond_then_unbonding_funds_oldest_first_and_they_stay_frozen() {
+    let net = network(&[1, 1, 1, 1]);
+    let entries = net.genesis().config().validators.clone();
+    let mut exec = executor(&net);
+    let mut chain = Chain::new(network(&[1, 1, 1, 1]));
+    let (seed, v) = (1, validator_of(1));
+    let index = (0..net.len()).find(|&i| net.id(i) == v).unwrap();
+    let unbond = |nonce, amount| {
+        tx(
+            &net,
+            &operator_key(seed),
+            nonce,
+            vec![Action::Unbond {
+                validator: v,
+                amount,
+            }],
+        )
+    };
+    chain.run(&mut exec, vec![unbond(0, 3_000)]);
+    let t1 = chain.time;
+    chain.run(&mut exec, vec![unbond(1, 1_000)]);
+    let t2 = chain.time;
+    // A quarter of the power: 75% of 10,000 is 7,500: the bond's 6,000,
+    // then 1,500 of the oldest unbonding funds (E9.2's `rule.take`, ×10).
+    let r = chain.run(&mut exec, vec![double_vote(&net, index, 0, 4, entries)]);
+    assert_eq!(
+        r,
+        [ExchangeReceipt::Evidence(EvidenceOutcome::Slashed {
+            amount: 7_500,
+            rate_ppb: 750_000_000
+        })]
+    );
+    assert_eq!(exec.state().bonded(&v), 0);
+    assert_eq!(exec.state().unbonding_of(&v), [(t1, 1_500), (t2, 1_000)]);
+    let take = &vectors()["rule.take"];
+    assert_eq!(
+        &take[..8],
+        0u64.to_be_bytes(),
+        "the vector's bond is gone too"
+    );
+    // Unbonding a caught key's bond is allowed (here there is none left).
+    let r = chain.run(&mut exec, vec![unbond(2, 1)]);
+    assert_eq!(
+        applied(&r[0]),
+        [ActionResult::Rejected(Reason::InsufficientBond)]
+    );
+    // Removed at the boundary; its funds are due U after its epoch's end,
+    // but stay frozen until 2W after it.
+    chain.up_to(&mut exec, 1_000).unwrap();
+    let end0 = chain.time;
+    assert_eq!(exec.state().release_time(&v, t1), end0 + WINDOW + 1_000);
+    chain.time = end0 + 2 * WINDOW - 20;
+    chain.run(&mut exec, vec![]);
+    assert_eq!(exec.state().unbonding_of(&v).len(), 2, "frozen");
+    chain.run(&mut exec, vec![]);
+    assert!(exec.state().unbonding_of(&v).is_empty());
+    assert_eq!(
+        exec.state().balance(&operator_of(seed), STAKE).available,
+        OPERATOR_FUNDS + 2_500
+    );
+    // A caught key can't be bonded to or registered again.
+    let r = chain.run(
+        &mut exec,
+        vec![
+            tx(
+                &net,
+                &operator_key(seed),
+                3,
+                vec![Action::Bond {
+                    validator: v,
+                    amount: 1,
+                }],
+            ),
+            Registration::sign(net.signer(index), *net.context(), operator_of(seed)).entry(),
+        ],
+    );
+    assert_eq!(applied(&r[0]), [ActionResult::Rejected(Reason::KeyRemoved)]);
+    assert_eq!(
+        r[1],
+        ExchangeReceipt::Registration(RegistrationOutcome::Removed)
+    );
+}
+
+#[test]
+fn a_wallet_account_operates_a_validator() {
+    let net = network(&[1, 1, 1, 1]);
+    let mut exec = executor(&net);
+    let mut chain = Chain::new(network(&[1, 1, 1, 1]));
+    let ctx = *net.context();
+    let account = sol_wallet().account(&Blake3Hasher);
+    let new = validator_of(7);
+    let bond = |amount| WalletOp::Bond {
+        validator: new,
+        amount,
+    };
+    let r = chain.run(
+        &mut exec,
+        vec![
+            sol_action(&net, 0, bond(100)),
+            Registration::sign(&sagittarius_testkit::signer(7), ctx, account).entry(),
+            sol_action(&net, 1, bond(0)),
+            sol_action(&net, 2, bond(OPERATOR_FUNDS + 1)),
+            sol_action(&net, 3, bond(3_000)),
+            sol_action(
+                &net,
+                4,
+                WalletOp::Unbond {
+                    validator: new,
+                    amount: 3_001,
+                },
+            ),
+            sol_action(
+                &net,
+                5,
+                WalletOp::Unbond {
+                    validator: new,
+                    amount: 1_000,
+                },
+            ),
+        ],
+    );
+    let wallet = |o| ExchangeReceipt::Wallet(o);
+    assert_eq!(
+        r,
+        [
+            wallet(WalletOutcome::NotOperator),
+            ExchangeReceipt::Registration(RegistrationOutcome::Registered),
+            wallet(WalletOutcome::ZeroAmount),
+            wallet(WalletOutcome::InsufficientBalance),
+            wallet(WalletOutcome::Bonded),
+            wallet(WalletOutcome::InsufficientBond),
+            wallet(WalletOutcome::Unbonded),
+        ]
+    );
+    let state = exec.state();
+    assert_eq!(state.nonce(&account), 6, "every outcome takes its nonce");
+    assert_eq!(state.bonded(&new), 2_000);
+    assert_eq!(state.unbonding_of(&new), [(chain.time, 1_000)]);
+    assert_eq!(
+        state.balance(&account, STAKE).available,
+        OPERATOR_FUNDS - 3_000
+    );
+    // An agent may not bond for it (D-220): its scope is places and cancels.
+}
+
+#[test]
+fn before_version_5_stake_entries_and_actions_do_not_decode() {
+    let v4 = TestNetwork::with_version(
+        &[1, 1, 1, 1],
+        Timing::DEFAULT,
+        ProtocolLimits::DEFAULT,
+        Application::Exchange(ExchangeGenesis::devnet([operator_of(1)], 1_000, None)),
+        Some(4),
+    );
+    let mut exec = ExchangeExecutor::new(
+        Blake3Hasher,
+        Ed25519Verifier,
+        WalletChecks,
+        *v4.context(),
+        ProtocolLimits::DEFAULT,
+        &exchange_of(&v4),
+    )
+    .unwrap()
+    .with_system(SystemState::genesis(
+        &Blake3Hasher,
+        1_000,
+        v4.genesis().config().validators.clone(),
+    ));
+    let mut chain = Chain::new(TestNetwork::with_version(
+        &[1, 1, 1, 1],
+        Timing::DEFAULT,
+        ProtocolLimits::DEFAULT,
+        Application::Exchange(ExchangeGenesis::devnet([operator_of(1)], 1_000, None)),
+        Some(4),
+    ));
+    let validator = validator_of(1);
+    let block = chain.block(vec![
+        tx(
+            &v4,
+            &operator_key(1),
+            0,
+            vec![Action::Bond {
+                validator,
+                amount: 1,
+            }],
+        ),
+        sol_action(
+            &v4,
+            0,
+            WalletOp::Bond {
+                validator,
+                amount: 1,
+            },
+        ),
+        Registration::sign(
+            &sagittarius_testkit::signer(1),
+            *v4.context(),
+            operator_of(1),
+        )
+        .entry(),
+    ]);
+    assert_eq!(
+        receipts(&exec.apply_committed(&block).unwrap()),
+        [
+            ExchangeReceipt::Malformed,
+            ExchangeReceipt::Malformed,
+            ExchangeReceipt::Malformed
+        ]
+    );
+    assert_eq!(
+        exec.state().nonce(&operator_of(1)),
+        1,
+        "the nonce still advances"
+    );
 }

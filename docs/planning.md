@@ -40,7 +40,7 @@ decisions log.
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
 | W4 | Wallet connection: Ethereum and Solana first | Done (2026-11-27, D-209 to D-216) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided, E9.2 specified, E9.3 catches and slashes (2026-11-27, D-217 to D-221) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
+| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided, E9.2 specified, E9.3 catches and slashes, E9.4 manages stake (2026-11-27, D-217 to D-222) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
 | M10 | Token economics (after M9) | Planned (2026-11-26) | Supply, rewards and fees decided, documented with their assumptions and reviewed legally; rewards and fees distributed by rule and conserved, equal on every node |
 | M11 | Aggregate or threshold signatures (after M10) | Planned (2026-11-26) | Certificates of a new protocol version, verified by nodes and the browser, with golden vectors; certificate size and verification cost measured against the baseline |
@@ -190,7 +190,9 @@ In order, the work that unblocks the most:
     unbonding 15; correlated slashing with a 5% floor, burnt; offenders removed for good.
     E9.2 specified (D-220, protocol version 5, vectors). E9.3 done (D-221): version 5
     runs with genesis bonds; nodes catch, persist, gossip and propose evidence; execution
-    slashes, burns and removes. Next: E9.4, registration, bonding and unbonding.
+    slashes, burns and removes. E9.4 done (D-222): registration, Bond and Unbond from both
+    account kinds, automatic release, reads and proofs of stake verified by the SDK, and a
+    version 5 devnet in CI. Next: E9.5, the exit gate.
 
 ---
 
@@ -1763,12 +1765,22 @@ relay them.
 
 ### E9.4 Stake managed
 
-- [ ] Registration (an operator named once by the consensus key), Bond and Unbond from key
+- [x] Registration (an operator named once by the consensus key), Bond and Unbond from key
       and wallet accounts, release after the delay once the validator has left the set
       (D-220); the minimum bond at a boundary, reachable once Unbond exists.
-- [ ] Balances and the bond asset's supply conserved under bonding, unbonding, slashing and
+- [x] Balances and the bond asset's supply conserved under bonding, unbonding, slashing and
       release; the audit covers them.
-- [ ] Reads and proofs of registrations, bonds and offences; the SDK verifies them.
+- [x] Reads and proofs of registrations, bonds and offences; the SDK verifies them.
+
+Done (2026-11-27): [D-222](adr/D-222-registrations-share-the-evidence-pool-stake-is-read-and-proven-per-validator-version-5-runs-opt-in.md);
+D-217, D-218 and D-220 accepted (D-219 waits for E9.5's simulator scenarios).
+Registrations share D-221's pool; `GET /validator/{id}` and `/proof/validator/{id}`;
+`genesis --protocol-version 5`, `register`, `tx --bond`/`--unbond`; `scripts/devnet.py
+--protocol-version 5 --light-client` in CI; the SDK builds, signs, reads and verifies stake
+against `accountability.txt`. Found: the reference refused a zero-amount wallet bond at
+decoding while the spec named outcome `ZeroAmount`; the spec stands, `gen.py` follows (no
+vector changed). Proofs cover only the unbonding times asked for: a node can hide one
+entry from the read; range proofs would close it.
 
 ### E9.5 Verification and exit gate
 

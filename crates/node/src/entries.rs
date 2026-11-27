@@ -30,8 +30,10 @@ impl WalletEntry {
         }
         let (&kind, body) = entry.split_first()?;
         match kind {
+            // D-220: Bond and Unbond do not decode before version 5.
             ENTRY_WALLET_ACTION => WalletAction::from_entry(body, limits.max_tx_bytes)
                 .ok()
+                .filter(|a| context.is_v5() || !a.op.is_stake())
                 .map(Self::Action),
             ENTRY_AGENT_TRANSACTION => AgentTransaction::from_entry(body, limits.max_tx_bytes)
                 .ok()
@@ -131,7 +133,10 @@ impl EntryRules for ExchangeRules<'_> {
     fn verify(&self, entry: &[u8]) -> bool {
         match WalletEntry::decode(entry, &self.context, &self.limits) {
             Some(WalletEntry::Action(action)) => {
-                let keys_ok = self.verifier.check_key(action.op.agent()).is_ok()
+                let keys_ok = action
+                    .op
+                    .agent()
+                    .is_none_or(|a| self.verifier.check_key(a).is_ok())
                     && match &action.wallet {
                         Wallet::Solana(key) => self.verifier.check_key(key).is_ok(),
                         Wallet::Ethereum(_) => true,

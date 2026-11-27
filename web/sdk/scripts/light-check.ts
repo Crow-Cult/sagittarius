@@ -6,7 +6,11 @@
  * after a change of membership, with `--light-client`.
  *
  *   bun scripts/light-check.ts --genesis FILE --account HEX --nonce N
- *       --min-epoch E http://host:port [http://host:port ...]
+ *       --min-epoch E [--validator HEX:BONDED] http://host:port [http://host:port ...]
+ *
+ * With `--validator` (version 5, D-222) it also verifies that validator's
+ * stake: its registration, a bond of BONDED, no offence, and the unbonding
+ * funds the node lists.
  *
  * Waits (up to 60 s) for a certified answer whose proven nonce is N, so that
  * every order the account placed lies at or below the proven height. Prints
@@ -28,6 +32,7 @@ const account = argument("account")
 const accountBytes = fromHex(account)
 const nonce = BigInt(argument("nonce"))
 const minEpoch = BigInt(argument("min-epoch"))
+const staked = process.argv.includes("--validator") ? argument("validator").split(":") : undefined
 const apis = process.argv.slice(2).filter((a) => a.startsWith("http"))
 if (apis.length === 0) throw new Error("no node APIs given")
 
@@ -91,7 +96,9 @@ async function check(api: string): Promise<Record<string, unknown>> {
     proven++
   }
   if (proven === 0) throw new Error(`${api}: no order to prove`)
+  const stake = staked === undefined ? undefined : await checkStake(api, node, client)
   return {
+    ...(stake === undefined ? {} : { stake }),
     api,
     epoch: `${epoch}`,
     set_changed: changed,
@@ -102,6 +109,38 @@ async function check(api: string): Promise<Record<string, unknown>> {
     orders_proven: proven,
     unavailable,
     waited_ms: Date.now() - started,
+  }
+}
+
+/** D-222: the validator's stake, proven at a certified height; a changed bond refused. */
+async function checkStake(api: string, node: NodeClient, client: LightClient): Promise<Record<string, unknown>> {
+  const [validator, bonded] = staked as [string, string]
+  const v = fromHex(validator)
+  const listed = await node.validator(validator)
+  const times = listed.unbonding.map((u) => u.requestedAt)
+  const deadline = Date.now() + 60_000
+  for (;;) {
+    await client.sync((from) => node.epochs(from))
+    const answer = await node.validatorProof(validator, times)
+    const verified = client.verifyStake(answer, v, times)
+    if (verified.bonded === BigInt(bonded) && verified.operator !== null) {
+      if (verified.caught !== null) throw new Error(`${api}: the validator is proven caught`)
+      try {
+        client.verifyStake({ ...answer, bond: { ...answer.bond, bonded: verified.bonded + 1n } }, v, times)
+        throw new Error(`${api}: a changed bond verified`)
+      } catch (e) {
+        if (!(e instanceof Refused)) throw e
+      }
+      return {
+        validator,
+        operator: toHex(verified.operator),
+        bonded: `${verified.bonded}`,
+        unbonding: verified.unbonding.map((u) => `${u.amount}`),
+        height: `${verified.height}`,
+      }
+    }
+    if (Date.now() > deadline) throw new Error(`${api}: proven bond ${verified.bonded}, expected ${bonded}`)
+    await sleep(500)
   }
 }
 

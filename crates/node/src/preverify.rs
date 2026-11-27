@@ -174,21 +174,31 @@ impl Preverify {
         use crate::entries::WalletEntry;
         use sagittarius_orderbook::wallet::Wallet;
         use sagittarius_types::Verifier as _;
-        let (evidence, entries): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) = entries.iter().partition(|e| {
-            self.context.is_v5() && e.first() == Some(&sagittarius_types::ENTRY_EVIDENCE)
+        use sagittarius_types::{ENTRY_EVIDENCE, ENTRY_REGISTRATION};
+        let (pooled, entries): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) = entries.iter().partition(|e| {
+            self.context.is_v5()
+                && matches!(e.first(), Some(&(ENTRY_EVIDENCE | ENTRY_REGISTRATION)))
         });
         let ids = sagittarius_types::HashedIds(&Blake3Hasher);
-        let bad_evidence = evidence
+        let bad_evidence = pooled
             .iter()
-            .filter(|e| {
-                !sagittarius_types::decode_exact_with::<sagittarius_types::Evidence>(
-                    &e[1..],
-                    &self.wire,
-                )
+            .filter(|e| match e[0] {
+                ENTRY_EVIDENCE => !sagittarius_types::decode_exact_with::<
+                    sagittarius_types::Evidence,
+                >(&e[1..], &self.wire)
                 .is_ok_and(|ev| {
                     ev.check(&ids, &self.verifier).is_ok()
                         && ev.verify(self.context, &self.verifier)
-                })
+                }),
+                // D-222: a registration's key and signature.
+                _ => !sagittarius_types::decode_exact::<sagittarius_types::Registration>(
+                    &e[1..],
+                    sagittarius_types::DecodeLimits::new(0, 0),
+                )
+                .is_ok_and(|r| {
+                    self.verifier.check_key(&r.key).is_ok()
+                        && r.verify(self.context, &self.verifier)
+                }),
             })
             .count();
         let decoded: Vec<Option<WalletEntry>> = entries
@@ -219,7 +229,10 @@ impl Preverify {
             match entry {
                 None => bad += 1,
                 Some(WalletEntry::Action(action)) => {
-                    let keys = self.verifier.check_key(action.op.agent()).is_ok()
+                    let keys = action
+                        .op
+                        .agent()
+                        .is_none_or(|a| self.verifier.check_key(a).is_ok())
                         && match &action.wallet {
                             Wallet::Solana(key) => self.verifier.check_key(key).is_ok(),
                             Wallet::Ethereum(_) => true,

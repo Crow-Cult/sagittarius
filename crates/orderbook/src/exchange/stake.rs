@@ -3,8 +3,8 @@
 //!
 //! E9.3 runs what evidence needs: genesis bonds and registrations, epoch
 //! records, catching a key, the correlated rate, freezing and burning, and
-//! closing an epoch. Registration entries, Bond, Unbond and release come
-//! with E9.4.
+//! closing an epoch. E9.4 adds registration entries, Bond, Unbond and the
+//! release of unbonding funds (D-222).
 
 use std::collections::BTreeMap;
 
@@ -66,6 +66,53 @@ pub(super) struct Stake {
     pub(super) epochs: BTreeMap<u64, EpochTimes>,
 }
 
+/// What became of a registration (D-220), receipt code 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationOutcome {
+    Registered,
+    AlreadyRegistered,
+    /// The key was caught: it may never return (D-219).
+    Removed,
+}
+
+impl RegistrationOutcome {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Registered => 0,
+            Self::AlreadyRegistered => 1,
+            Self::Removed => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Self::Registered,
+            1 => Self::AlreadyRegistered,
+            2 => Self::Removed,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::AlreadyRegistered => "already-registered",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+/// Why a Bond or Unbond changed nothing (D-220), in the order they are
+/// checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StakeRefusal {
+    NotOperator,
+    KeyRemoved,
+    ZeroAmount,
+    InsufficientBalance,
+    InsufficientBond,
+}
+
 /// One genesis validator's registration and bond (D-217).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenesisStake {
@@ -117,6 +164,146 @@ impl Exchange {
         self.stake.bonds.get(validator).copied().unwrap_or(0)
     }
 
+    /// What a registration of `validator` naming `operator` would do now,
+    /// without doing it.
+    pub fn check_registration(&self, validator: &ValidatorId) -> RegistrationOutcome {
+        if self.is_caught(validator) {
+            RegistrationOutcome::Removed
+        } else if self.stake.registrations.contains_key(validator) {
+            RegistrationOutcome::AlreadyRegistered
+        } else {
+            RegistrationOutcome::Registered
+        }
+    }
+
+    /// Registers `validator` to `operator`, once (D-217, D-220).
+    pub fn register(&mut self, validator: ValidatorId, operator: AccountId) -> RegistrationOutcome {
+        let outcome = self.check_registration(&validator);
+        if outcome == RegistrationOutcome::Registered {
+            self.touch(Key::Registration(validator));
+            self.stake.registrations.insert(validator, operator);
+        }
+        outcome
+    }
+
+    /// Bond (D-220): `amount` of `sender`'s available bond asset to
+    /// `validator`'s bond. Checked in order: the sender operates it, the key
+    /// was not caught, a positive amount, the balance.
+    ///
+    /// # Panics
+    ///
+    /// Never: a bond is part of the bond asset's supply, which fits `u64`.
+    pub fn bond(
+        &mut self,
+        sender: AccountId,
+        validator: ValidatorId,
+        amount: u64,
+    ) -> Result<(), StakeRefusal> {
+        let Some(asset) = self.config.bonding().map(|b| b.asset) else {
+            return Err(StakeRefusal::NotOperator);
+        };
+        if self.operator(&validator) != Some(sender) {
+            return Err(StakeRefusal::NotOperator);
+        }
+        if self.is_caught(&validator) {
+            return Err(StakeRefusal::KeyRemoved);
+        }
+        if amount == 0 {
+            return Err(StakeRefusal::ZeroAmount);
+        }
+        if self.balance(&sender, asset).available < amount {
+            return Err(StakeRefusal::InsufficientBalance);
+        }
+        self.debit(sender, asset, amount);
+        let bonded = self
+            .bonded(&validator)
+            .checked_add(amount)
+            .expect("bonds stay within the asset's supply");
+        self.set_bond(validator, bonded);
+        Ok(())
+    }
+
+    /// Unbond (D-220) at block time `now`: `amount` of `validator`'s bond to
+    /// its unbonding funds asked at `now`, added to any asked in the same
+    /// block. Checked in order: the sender operates it, a positive amount,
+    /// the bond. Allowed while frozen; the funds stay frozen.
+    ///
+    /// # Panics
+    ///
+    /// Never: unbonding funds are part of the bond asset's supply.
+    pub fn unbond(
+        &mut self,
+        sender: AccountId,
+        validator: ValidatorId,
+        amount: u64,
+        now: u64,
+    ) -> Result<(), StakeRefusal> {
+        if self.operator(&validator) != Some(sender) {
+            return Err(StakeRefusal::NotOperator);
+        }
+        if amount == 0 {
+            return Err(StakeRefusal::ZeroAmount);
+        }
+        let bonded = self.bonded(&validator);
+        if bonded < amount {
+            return Err(StakeRefusal::InsufficientBond);
+        }
+        self.set_bond(validator, bonded - amount);
+        self.touch(Key::Unbonding(validator, now));
+        let funds = self.stake.unbonding.entry((validator, now)).or_insert(0);
+        *funds = funds
+            .checked_add(amount)
+            .expect("unbonding funds stay within the asset's supply");
+        Ok(())
+    }
+
+    /// When unbonding funds asked at `requested_at` may return:
+    /// `max(requested_at, served_until) + U` (D-220).
+    pub fn release_time(&self, validator: &ValidatorId, requested_at: u64) -> u64 {
+        let unbonding = self.config.bonding().map_or(u64::MAX, |b| b.unbonding_ms);
+        requested_at
+            .max(self.served_until(validator))
+            .saturating_add(unbonding)
+    }
+
+    /// Before a block's entries at time `now` (D-220): every unbonding entry,
+    /// in key order, whose validator is in neither `member`'s sets, is not
+    /// frozen, and whose release time has come returns to its operator's
+    /// available balance. Returns what was released.
+    ///
+    /// # Panics
+    ///
+    /// Never: only a registered validator's operator unbonds.
+    pub fn release_unbonded(
+        &mut self,
+        now: u64,
+        member: impl Fn(&ValidatorId) -> bool,
+    ) -> Vec<(ValidatorId, u64, u64)> {
+        let Some(asset) = self.config.bonding().map(|b| b.asset) else {
+            return Vec::new();
+        };
+        let due: Vec<(ValidatorId, u64, u64)> = self
+            .stake
+            .unbonding
+            .iter()
+            .filter(|&(&(v, at), _)| {
+                !member(&v)
+                    && !self.caught(&v).is_some_and(|c| self.frozen(c, now))
+                    && now >= self.release_time(&v, at)
+            })
+            .map(|(&(v, at), &amount)| (v, at, amount))
+            .collect();
+        for &(v, at, amount) in &due {
+            let operator = self
+                .operator(&v)
+                .expect("only a registered validator's operator unbonds");
+            self.touch(Key::Unbonding(v, at));
+            self.stake.unbonding.remove(&(v, at));
+            self.credit(operator, asset, amount);
+        }
+        due
+    }
+
     /// `validator`'s operator account, if registered.
     pub fn operator(&self, validator: &ValidatorId) -> Option<AccountId> {
         self.stake.registrations.get(validator).copied()
@@ -138,6 +325,15 @@ impl Exchange {
 
     pub fn caught(&self, validator: &ValidatorId) -> Option<&Caught> {
         self.stake.caught.get(validator)
+    }
+
+    /// Every registered validator and its operator, in key order.
+    pub fn registrations(&self) -> Vec<(ValidatorId, AccountId)> {
+        self.stake
+            .registrations
+            .iter()
+            .map(|(&v, &o)| (v, o))
+            .collect()
     }
 
     /// Every caught key, in key order.

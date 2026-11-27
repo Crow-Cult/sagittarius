@@ -30,15 +30,16 @@ use sagittarius_execution::ExecutionError;
 use sagittarius_execution::system::{SetChangeOutcome, SystemState, set_change_body};
 use sagittarius_types::{
     AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, ENTRY_AGENT_TRANSACTION,
-    ENTRY_EVIDENCE, ENTRY_WALLET_ACTION, Encode, EpochNumber, Evidence, ExecutionResult, Executor,
-    ExecutorSnapshot, HashedIds, Hasher, Height, ProtocolContext, ProtocolLimits, PublicKeyBytes,
-    Reader, SignatureError, Transaction, TransactionError, ValidatedBlock, VerifiedTransaction,
-    Verifier, WalletVerifier, Wire, account_id, decode_exact, decode_exact_with, entries_hash,
+    ENTRY_EVIDENCE, ENTRY_REGISTRATION, ENTRY_WALLET_ACTION, Encode, EpochNumber, Evidence,
+    ExecutionResult, Executor, ExecutorSnapshot, HashedIds, Hasher, Height, ProtocolContext,
+    ProtocolLimits, PublicKeyBytes, Reader, SignatureError, Transaction, TransactionError,
+    ValidatedBlock, VerifiedTransaction, Verifier, WalletVerifier, Wire, account_id, decode_exact,
+    decode_exact_with, entries_hash,
 };
 
 use crate::action::{Action, Body};
 use crate::config::Config;
-use crate::exchange::{Admitted, Exchange};
+use crate::exchange::{Admitted, Exchange, RegistrationOutcome, StakeRefusal};
 use crate::genesis::{ExchangeGenesis, GenesisError};
 use crate::receipt::ActionResult;
 use crate::wallet::{AgentRefusal, AgentTransaction, WalletAction, WalletOp, WalletOutcome};
@@ -67,6 +68,8 @@ pub enum ExchangeReceipt {
     AgentRefused(AgentRefusal),
     /// What a wallet action did (version 4, D-212).
     Wallet(WalletOutcome),
+    /// What a registration did (version 5, D-220).
+    Registration(RegistrationOutcome),
     /// What evidence did (version 5, D-220).
     Evidence(EvidenceOutcome),
 }
@@ -126,6 +129,7 @@ impl ExchangeReceipt {
             Self::SetChange(_) => "set-change",
             Self::AgentRefused(_) => "agent-refused",
             Self::Wallet(_) => "wallet",
+            Self::Registration(_) => "registration",
             Self::Evidence(_) => "evidence",
         }
     }
@@ -166,6 +170,10 @@ impl Encode for ExchangeReceipt {
                 out.push(7);
                 out.push(outcome.code());
             }
+            Self::Registration(outcome) => {
+                out.push(8);
+                out.push(outcome.code());
+            }
             Self::Evidence(outcome) => {
                 out.push(9);
                 out.push(outcome.code());
@@ -199,6 +207,9 @@ impl Decode for ExchangeReceipt {
             7 => WalletOutcome::from_code(u8::decode(reader)?)
                 .map(Self::Wallet)
                 .ok_or(DecodeError::Invalid("wallet outcome")),
+            8 => RegistrationOutcome::from_code(u8::decode(reader)?)
+                .map(Self::Registration)
+                .ok_or(DecodeError::Invalid("registration outcome")),
             9 => Ok(Self::Evidence(match u8::decode(reader)? {
                 0 => EvidenceOutcome::Slashed {
                     amount: u64::decode(reader)?,
@@ -356,9 +367,17 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
             });
         }
         self.state.advance_nonce(account);
-        Body::decode(&tx.body)
+        self.body(&tx.body)
             .map(|body| (account, body))
-            .map_err(|_| ExchangeReceipt::Malformed)
+            .ok_or(ExchangeReceipt::Malformed)
+    }
+
+    /// A signed body, decoded: before version 5 Bond and Unbond do not
+    /// decode (D-220).
+    fn body(&self, bytes: &[u8]) -> Option<Body> {
+        Body::decode(bytes)
+            .ok()
+            .filter(|b| self.context.is_v5() || !b.actions.iter().any(Action::is_stake))
     }
 
     /// Runs a wallet action (version 4, D-212): decode, the keys it names,
@@ -372,7 +391,12 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
             crate::wallet::Wallet::Solana(key) => self.verifier.check_key(key).is_ok(),
             crate::wallet::Wallet::Ethereum(_) => true,
         };
-        if !solana_ok || self.verifier.check_key(action.op.agent()).is_err() {
+        let agent_ok = action
+            .op
+            .agent()
+            .is_none_or(|agent| self.verifier.check_key(agent).is_ok());
+        // D-220: Bond and Unbond do not decode before version 5.
+        if !solana_ok || !agent_ok || (action.op.is_stake() && !self.context.is_v5()) {
             return ExchangeReceipt::Malformed;
         }
         if action.verify(&self.context, &self.wallets).is_err() {
@@ -390,7 +414,59 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
                     .approve_agent(account, agent, action.nonce, name, now)
             }
             WalletOp::Revoke { agent } => self.state.revoke_agent(account, agent),
+            WalletOp::Bond { validator, amount } => wallet_stake(
+                self.state.bond(account, validator, amount),
+                WalletOutcome::Bonded,
+            ),
+            WalletOp::Unbond { validator, amount } => wallet_stake(
+                self.state.unbond(account, validator, amount, now),
+                WalletOutcome::Unbonded,
+            ),
         })
+    }
+
+    /// A registration (version 5, D-220): decode, the key, its signature,
+    /// then what registering would do.
+    fn registration(&mut self, body: &[u8]) -> ExchangeReceipt {
+        match self.check_registration(body) {
+            Ok(r) => {
+                let validator = r.validator(&HashedIds(&self.hasher));
+                ExchangeReceipt::Registration(self.state.register(validator, r.operator))
+            }
+            Err(receipt) => receipt,
+        }
+    }
+
+    /// What executing registration `body` would do, without doing it
+    /// (D-222: the node's admission): `Ok` when it would register.
+    ///
+    /// # Errors
+    ///
+    /// The receipt it would get instead.
+    pub fn check_registration(
+        &self,
+        body: &[u8],
+    ) -> Result<sagittarius_types::Registration, ExchangeReceipt> {
+        if !self.context.is_v5() {
+            return Err(ExchangeReceipt::Malformed);
+        }
+        let Ok(r) = decode_exact::<sagittarius_types::Registration>(body, DecodeLimits::new(0, 0))
+        else {
+            return Err(ExchangeReceipt::Malformed);
+        };
+        if self.verifier.check_key(&r.key).is_err() {
+            return Err(ExchangeReceipt::Malformed);
+        }
+        if !r.verify(self.context, &self.verifier) {
+            return Err(ExchangeReceipt::BadSignature);
+        }
+        match self
+            .state
+            .check_registration(&r.validator(&HashedIds(&self.hasher)))
+        {
+            RegistrationOutcome::Registered => Ok(r),
+            other => Err(ExchangeReceipt::Registration(other)),
+        }
     }
 
     /// Admits an agent transaction (version 4, D-212) whose signature was
@@ -420,7 +496,7 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
             return Err(nonce_receipt(record.nonce, tx.nonce));
         }
         self.state.advance_agent_nonce(tx.account, tx.agent);
-        let body = Body::decode(&tx.body).map_err(|_| ExchangeReceipt::Malformed)?;
+        let body = self.body(&tx.body).ok_or(ExchangeReceipt::Malformed)?;
         if body
             .actions
             .iter()
@@ -469,6 +545,18 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
                 })
             })
             .collect()
+    }
+}
+
+/// A wallet Bond or Unbond's outcome (D-220).
+fn wallet_stake(outcome: Result<(), StakeRefusal>, done: WalletOutcome) -> WalletOutcome {
+    match outcome {
+        Ok(()) => done,
+        Err(StakeRefusal::NotOperator) => WalletOutcome::NotOperator,
+        Err(StakeRefusal::KeyRemoved) => WalletOutcome::KeyRemoved,
+        Err(StakeRefusal::ZeroAmount) => WalletOutcome::ZeroAmount,
+        Err(StakeRefusal::InsufficientBalance) => WalletOutcome::InsufficientBalance,
+        Err(StakeRefusal::InsufficientBond) => WalletOutcome::InsufficientBond,
     }
 }
 
@@ -668,6 +756,41 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
         }
     }
 
+    /// Before a block's entries at `now` (version 5, D-220): the block's
+    /// time for unbonding, and unbonding funds released whose validator is
+    /// in neither the current nor the pending set.
+    fn release(&mut self, now: u64) {
+        self.state.set_time(now);
+        let Some(system) = &self.system else {
+            return;
+        };
+        if !self.context.is_v5() {
+            return;
+        }
+        let current = system.current();
+        let pending = system.pending().unwrap_or_default();
+        let member =
+            |v: &sagittarius_types::ValidatorId| current.iter().chain(pending).any(|e| e.id == *v);
+        self.state.release_unbonded(now, member);
+    }
+
+    /// The receipt of an entry that runs whole at admission: a set change
+    /// (D-162), evidence and registrations (version 5, D-220) and wallet
+    /// actions (version 4, D-212); `None` for any other entry.
+    fn at_admission(&mut self, entry: &[u8], now: u64) -> Option<ExchangeReceipt> {
+        if let Some(body) = set_change_body(entry, &self.context)
+            && self.system.is_some()
+        {
+            return Some(self.set_change(body));
+        }
+        Some(match entry.split_first()? {
+            (&ENTRY_EVIDENCE, body) if self.context.is_v5() => self.evidence(body, now),
+            (&ENTRY_REGISTRATION, body) if self.context.is_v5() => self.registration(body),
+            (&ENTRY_WALLET_ACTION, body) if self.context.is_v4() => self.wallet_action(body, now),
+            _ => return None,
+        })
+    }
+
     /// A set-change entry's receipt (D-162); D-219: on version 5 a caught
     /// key may never return.
     fn set_change(&mut self, body: &[u8]) -> ExchangeReceipt {
@@ -709,6 +832,7 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H,
         }
         let now = block.timestamp().map_or(0, sagittarius_types::Millis::get);
         self.enter(block.height(), now);
+        self.release(now);
         let mut admitted = Vec::new();
         let mut slots = Vec::new();
         let entries = block.payload().transactions();
@@ -725,21 +849,11 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H,
         // (D-138, D-212, D-220).
         for (index, (entry, checked)) in entries.iter().zip(checked).enumerate() {
             let agent = agents.next().flatten();
-            if let Some(body) = set_change_body(entry, &self.context)
-                && self.system.is_some()
-            {
-                slots.push(Slot::Done(self.set_change(body)));
+            if let Some(receipt) = self.at_admission(entry, now) {
+                slots.push(Slot::Done(receipt));
                 continue;
             }
             let admitted_entry = match entry.split_first() {
-                Some((&ENTRY_EVIDENCE, body)) if self.context.is_v5() => {
-                    slots.push(Slot::Done(self.evidence(body, now)));
-                    continue;
-                }
-                Some((&ENTRY_WALLET_ACTION, body)) if self.context.is_v4() => {
-                    slots.push(Slot::Done(self.wallet_action(body, now)));
-                    continue;
-                }
                 Some((&ENTRY_AGENT_TRANSACTION, _)) if self.context.is_v4() => {
                     self.admit_agent(agent, now)
                 }

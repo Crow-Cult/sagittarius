@@ -12,6 +12,7 @@
 //! | --- | --- |
 //! | `GET /proof/account/{id}` | `200 {"height", "block_id", "epoch", "root", "certificate", "account", "nonce", "balances"}`: the nonce and a balance for every configured asset, each `{"key", "element", "proof", ...}`, absent ones proven absent |
 //! | `GET /proof/order/{market}/{h.t.a}` | `200 {..., "market", "order", "key", "element", "proof", "resting"}`: the order, or its absence |
+//! | `GET /proof/validator/{id}?unbonding=T1,T2` | `200 {..., "validator", "registration", "bond", "caught", "served", "unbonding"}` (D-222, version 5): each of the validator's stake elements, and its unbonding funds asked at each time given (at most 16), proven present or absent; which unbonding times exist is not proven (`GET /validator/{id}` lists them) |
 //! | `GET /epochs?from=E` | `200 {"from", "epoch", "links", "next"}`: at most [`LINKS_PER_PAGE`] links of D-171 from epoch `E`, each `{"epoch", "validators", "link"}`; `next` is the epoch to ask from next, or `null` |
 //!
 //! `certificate`, `element`, `proof` and `link` are hex of the canonical
@@ -112,7 +113,17 @@ pub(crate) enum Query {
     Epochs {
         from: EpochNumber,
     },
+    /// D-222: a validator's registration, bond, offence and served-until,
+    /// and the unbonding funds asked at each of `unbonding`, each proven
+    /// present or absent.
+    Validator {
+        validator: sagittarius_types::ValidatorId,
+        unbonding: Vec<u64>,
+    },
 }
+
+/// Unbonding times one `/proof/validator` may ask about.
+pub const MAX_UNBONDING_PROOFS: usize = 16;
 
 /// What answering sees.
 pub(crate) struct View<'a, H> {
@@ -148,7 +159,57 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     u64::decode(&mut reader).ok()
 }
 
+/// D-222: a validator's stake elements, each proven present or absent.
+fn stake<H: Hasher>(
+    view: &View<'_, H>,
+    tree: &StateTree,
+    validator: &sagittarius_types::ValidatorId,
+    unbonding: &[u64],
+) -> Value {
+    let at = |tag| proven(view, tree, &element::validator_key(tag, validator));
+    let value = |tag, offset| {
+        tree.get(view.hasher, &element::validator_key(tag, validator))
+            .and_then(|e| u64_at(e, offset))
+    };
+    let mut registration = at(element::REGISTRATION);
+    registration["operator"] = json!(
+        tree.get(
+            view.hasher,
+            &element::validator_key(element::REGISTRATION, validator)
+        )
+        .and_then(|e| e.get(33..65).map(hex))
+    );
+    let mut bond = at(element::BOND);
+    bond["bonded"] = json!(value(element::BOND, 33).unwrap_or(0));
+    let mut served = at(element::SERVED);
+    served["served_until"] = json!(value(element::SERVED, 33).unwrap_or(0));
+    let caught = at(element::CAUGHT);
+    let unbonding: Vec<Value> = unbonding
+        .iter()
+        .map(|t| {
+            let key = element::stake(element::UNBONDING, &[validator, t]);
+            let mut entry = proven(view, tree, &key);
+            entry["requested_at"] = json!(t);
+            entry["amount"] = json!(
+                tree.get(view.hasher, &key)
+                    .and_then(|e| u64_at(e, 41))
+                    .unwrap_or(0)
+            );
+            entry
+        })
+        .collect();
+    json!({
+        "validator": hex(validator.as_bytes()),
+        "registration": registration,
+        "bond": bond,
+        "caught": caught,
+        "served": served,
+        "unbonding": unbonding,
+    })
+}
+
 /// The answer to `query`: an HTTP status and a JSON body.
+#[allow(clippy::too_many_lines)] // one match over the proof kinds
 pub(crate) fn answer<H: Hasher>(view: &View<'_, H>, query: &Query) -> (u16, Value) {
     if let Query::Epochs { from } = query {
         return epochs(view, *from);
@@ -235,6 +296,18 @@ pub(crate) fn answer<H: Hasher>(view: &View<'_, H>, query: &Query) -> (u16, Valu
             body["agent"] = json!(hex(agent.as_bytes()));
             body["record"] = json!(record);
             body
+        }
+        Query::Validator {
+            validator,
+            unbonding,
+        } => {
+            if config.bonding().is_none() {
+                return (
+                    404,
+                    json!({ "error": "bonds need protocol version 5 (D-220)" }),
+                );
+            }
+            stake(view, tree, validator, unbonding)
         }
         Query::Epochs { .. } => unreachable!("answered above"),
     };

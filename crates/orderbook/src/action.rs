@@ -6,10 +6,15 @@
 //!        | 0x01 Cancel   ‖ market u32 ‖ order_id OrderId
 //!        | 0x02 Transfer ‖ asset u32 ‖ to [32] ‖ amount u64
 //!        | 0x03 Mint     ‖ asset u32 ‖ to [32] ‖ amount u64
+//!        | 0x04 Bond     ‖ validator [32] ‖ amount u64      (version 5, D-220)
+//!        | 0x05 Unbond   ‖ validator [32] ‖ amount u64      (version 5)
 //! ```
+//!
+//! Bond and Unbond decode here on any version; execution refuses a body
+//! holding one before version 5 as `Malformed`, as if it did not decode.
 
 use sagittarius_types::{
-    AccountId, Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact,
+    AccountId, Decode, DecodeError, DecodeLimits, Encode, Reader, ValidatorId, decode_exact,
 };
 
 use crate::types::{AssetId, MarketId, OrderId, Side, Tif};
@@ -42,6 +47,17 @@ pub enum Action {
         to: AccountId,
         amount: u64,
     },
+    /// From the sender's available bond asset to `validator`'s bond
+    /// (version 5, D-220).
+    Bond {
+        validator: ValidatorId,
+        amount: u64,
+    },
+    /// From `validator`'s bond to its unbonding funds (version 5).
+    Unbond {
+        validator: ValidatorId,
+        amount: u64,
+    },
 }
 
 /// The D-112 phase an action runs in.
@@ -62,8 +78,17 @@ impl Action {
                 tif: Tif::PostOnly, ..
             } => Phase::Makers,
             Self::Place { .. } => Phase::Takers,
-            Self::Cancel { .. } | Self::Transfer { .. } | Self::Mint { .. } => Phase::Funds,
+            Self::Cancel { .. }
+            | Self::Transfer { .. }
+            | Self::Mint { .. }
+            | Self::Bond { .. }
+            | Self::Unbond { .. } => Phase::Funds,
         }
+    }
+
+    /// Bond or Unbond: version 5 only (D-220).
+    pub fn is_stake(&self) -> bool {
+        matches!(self, Self::Bond { .. } | Self::Unbond { .. })
     }
 }
 
@@ -101,6 +126,16 @@ impl Encode for Action {
                 to.encode(out);
                 amount.encode(out);
             }
+            Self::Bond { validator, amount } => {
+                out.push(4);
+                validator.encode(out);
+                amount.encode(out);
+            }
+            Self::Unbond { validator, amount } => {
+                out.push(5);
+                validator.encode(out);
+                amount.encode(out);
+            }
         }
     }
 }
@@ -127,6 +162,14 @@ impl Decode for Action {
             3 => Ok(Self::Mint {
                 asset: AssetId::decode(reader)?,
                 to: AccountId::decode(reader)?,
+                amount: u64::decode(reader)?,
+            }),
+            4 => Ok(Self::Bond {
+                validator: ValidatorId::decode(reader)?,
+                amount: u64::decode(reader)?,
+            }),
+            5 => Ok(Self::Unbond {
+                validator: ValidatorId::decode(reader)?,
                 amount: u64::decode(reader)?,
             }),
             tag => Err(DecodeError::InvalidTag {

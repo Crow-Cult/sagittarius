@@ -6,6 +6,8 @@
  *            | 0x01 Cancel ‖ market u32 ‖ order OrderId
  *            | 0x02 Transfer ‖ asset u32 ‖ to [32] ‖ amount u64
  *            | 0x03 Mint ‖ asset u32 ‖ to [32] ‖ amount u64
+ *            | 0x04 Bond ‖ validator [32] ‖ amount u64      (version 5, D-220)
+ *            | 0x05 Unbond ‖ validator [32] ‖ amount u64    (version 5)
  *     OrderId = height u64 ‖ tx_index u32 ‖ action_index u16
  *     ActionResult = 0x00 Done
  *                  | 0x01 Placed ‖ order OrderId ‖ filled u64 ‖ rested u64 ‖ Vec<Fill> ‖ end u8
@@ -14,6 +16,8 @@
  *     Receipt = 0x00 Applied ‖ Vec<ActionResult> | 0x01 StaleNonce ‖ expected u64 ‖ got u64
  *             | 0x02 GappedNonce ‖ expected u64 ‖ got u64 | 0x03 BadSignature
  *             | 0x04 Malformed | 0x05 SetChange ‖ outcome
+ *             | 0x06 AgentRefused ‖ refusal u8 | 0x07 Wallet ‖ outcome u8
+ *             | 0x08 Registration ‖ outcome u8 | 0x09 Evidence ‖ outcome u8 [‖ slashed u64 ‖ rate_ppb u32]
  *
  * Prices are in ticks and sizes in lots of the market; amounts in an
  * asset's smallest unit.
@@ -39,6 +43,10 @@ export const REASONS = [
   "not-owner",
   "unauthorized",
   "zero-amount",
+  // Version 5's Bond and Unbond (D-220).
+  "not-operator",
+  "insufficient-bond",
+  "key-removed",
 ] as const
 export type Reason = (typeof REASONS)[number]
 
@@ -86,6 +94,10 @@ export type Action =
       readonly to: Uint8Array
       readonly amount: bigint
     }
+  /** Version 5 (D-220): the sender's bond asset to the validator's bond. */
+  | { readonly kind: "bond"; readonly validator: Uint8Array; readonly amount: bigint }
+  /** Version 5: the validator's bond to its unbonding funds. */
+  | { readonly kind: "unbond"; readonly validator: Uint8Array; readonly amount: bigint }
 
 export interface Fill {
   readonly makerOrder: OrderId
@@ -118,14 +130,42 @@ export type Receipt =
   | { readonly kind: "set-change"; readonly outcome: Uint8Array }
   /** An agent transaction refused by its agent's record or scope (D-212). */
   | { readonly kind: "agent-refused"; readonly refusal: AgentRefusal }
-  /** What a wallet action did (D-212). */
+  /** What a wallet action did (D-212, D-220). */
   | { readonly kind: "wallet"; readonly outcome: WalletOutcome }
+  /** What a registration did (D-220). */
+  | { readonly kind: "registration"; readonly outcome: RegistrationOutcome }
+  /** What evidence did (D-220): when it slashed, how much at what rate. */
+  | { readonly kind: "evidence"; readonly outcome: EvidenceOutcome; readonly slashed?: bigint; readonly ratePpb?: number }
 
-/** Receipt `0x06`'s refusals and `0x07`'s outcomes, by code (D-212). */
+/** Receipt `0x06`'s refusals and `0x07`'s outcomes, by code (D-212, D-220). */
 export const AGENT_REFUSALS = ["unknown-agent", "other-approval", "expired", "not-permitted"] as const
 export type AgentRefusal = (typeof AGENT_REFUSALS)[number]
-export const WALLET_OUTCOMES = ["approved", "revoked", "too-many-agents", "unknown-agent"] as const
+export const WALLET_OUTCOMES = [
+  "approved",
+  "revoked",
+  "too-many-agents",
+  "unknown-agent",
+  "bonded",
+  "unbonded",
+  "not-operator",
+  "insufficient-balance",
+  "insufficient-bond",
+  "key-removed",
+  "zero-amount",
+] as const
 export type WalletOutcome = (typeof WALLET_OUTCOMES)[number]
+/** Receipt `0x08`'s and `0x09`'s outcomes, by code (D-220). */
+export const REGISTRATION_OUTCOMES = ["registered", "already-registered", "removed"] as const
+export type RegistrationOutcome = (typeof REGISTRATION_OUTCOMES)[number]
+export const EVIDENCE_OUTCOMES = [
+  "slashed",
+  "already-caught",
+  "too-old",
+  "unknown-epoch",
+  "wrong-set",
+  "not-member",
+] as const
+export type EvidenceOutcome = (typeof EVIDENCE_OUTCOMES)[number]
 
 export interface Asset {
   readonly id: number
@@ -173,6 +213,10 @@ export function writeAction(w: Writer, a: Action): Writer {
       return w.u8(2).u32(a.asset).raw(a.to, 32).u64(a.amount)
     case "mint":
       return w.u8(3).u32(a.asset).raw(a.to, 32).u64(a.amount)
+    case "bond":
+      return w.u8(4).raw(a.validator, 32).u64(a.amount)
+    case "unbond":
+      return w.u8(5).raw(a.validator, 32).u64(a.amount)
   }
 }
 
@@ -194,6 +238,10 @@ export function readAction(r: Reader): Action {
       return { kind: "transfer", asset: r.u32(), to: r.raw(32), amount: r.u64() }
     case 3:
       return { kind: "mint", asset: r.u32(), to: r.raw(32), amount: r.u64() }
+    case 4:
+      return { kind: "bond", validator: r.raw(32), amount: r.u64() }
+    case 5:
+      return { kind: "unbond", validator: r.raw(32), amount: r.u64() }
     default:
       throw new DecodeError(`action tag ${kind}`)
   }
@@ -286,7 +334,14 @@ export function writeReceipt(w: Writer, receipt: Receipt): Writer {
     case "agent-refused":
       return w.u8(6).u8(AGENT_REFUSALS.indexOf(receipt.refusal))
     case "wallet":
-      return w.u8(7).u8(WALLET_OUTCOMES.indexOf(receipt.outcome))
+      return w.u8(7).u8(tag(WALLET_OUTCOMES, receipt.outcome, "wallet outcome"))
+    case "registration":
+      return w.u8(8).u8(tag(REGISTRATION_OUTCOMES, receipt.outcome, "registration outcome"))
+    case "evidence": {
+      w.u8(9).u8(tag(EVIDENCE_OUTCOMES, receipt.outcome, "evidence outcome"))
+      if (receipt.outcome === "slashed") w.u64(receipt.slashed ?? 0n).u32(receipt.ratePpb ?? 0)
+      return w
+    }
   }
 }
 
@@ -319,6 +374,13 @@ export function decodeReceipt(bytes: Uint8Array): Receipt {
         const outcome = WALLET_OUTCOMES[r.u8()]
         if (outcome === undefined) throw new DecodeError("wallet outcome")
         return { kind: "wallet", outcome }
+      }
+      case 8:
+        return { kind: "registration", outcome: pick(REGISTRATION_OUTCOMES, r.u8(), "registration outcome") }
+      case 9: {
+        const outcome = pick(EVIDENCE_OUTCOMES, r.u8(), "evidence outcome")
+        if (outcome !== "slashed") return { kind: "evidence", outcome }
+        return { kind: "evidence", outcome, slashed: r.u64(), ratePpb: r.u32() }
       }
       default:
         throw new DecodeError(`receipt tag ${kind}`)

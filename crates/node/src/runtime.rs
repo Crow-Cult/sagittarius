@@ -272,6 +272,11 @@ pub struct Status {
     pub evidence_admitted: u64,
     pub evidence_held: usize,
     pub evidence_refused: u64,
+    /// D-222: registrations admitted, held now, and refused by execution's
+    /// checks.
+    pub registrations_admitted: u64,
+    pub registrations_held: usize,
+    pub registrations_refused: u64,
     /// D-221: state claims this node refused to sign because it had
     /// signed a different one for the slot; after one it signs none.
     pub claims_refused: u64,
@@ -580,17 +585,29 @@ impl CommitIndex {
         receipt: &[u8],
         ids: &mut Vec<TxId>,
     ) -> bool {
-        let Some((&sagittarius_types::ENTRY_EVIDENCE, body)) = entry.split_first() else {
+        let Some((&kind, body)) = entry.split_first() else {
             return false;
         };
         if !genesis.context().is_v5() {
             return false;
         }
-        let Ok(evidence) = decode_exact_with::<sagittarius_types::Evidence>(body, &genesis.wire())
-        else {
+        // D-222: registrations too, by their IDs.
+        let id = match kind {
+            sagittarius_types::ENTRY_EVIDENCE => {
+                decode_exact_with::<sagittarius_types::Evidence>(body, &genesis.wire())
+                    .ok()
+                    .map(|e| e.id(&Blake3Hasher, genesis.context()))
+            }
+            sagittarius_types::ENTRY_REGISTRATION => {
+                decode_exact::<sagittarius_types::Registration>(body, DecodeLimits::new(0, 0))
+                    .ok()
+                    .map(|r| r.id(&Blake3Hasher, *genesis.context()))
+            }
+            _ => return false,
+        };
+        let Some(id) = id else {
             return true;
         };
-        let id = evidence.id(&Blake3Hasher, genesis.context());
         ids.push(id);
         if let std::collections::btree_map::Entry::Vacant(slot) = self.txs.entry(id) {
             let time = block.timestamp().map(Millis::get);
@@ -654,17 +671,16 @@ impl CommitIndex {
                 let body = match &wallet {
                     crate::entries::WalletEntry::Agent(t) => Some(t.body.clone()),
                     crate::entries::WalletEntry::Action(a) => {
-                        if matches!(
-                            sagittarius_orderbook::ExchangeReceipt::from_bytes(receipt),
-                            Ok(sagittarius_orderbook::ExchangeReceipt::Wallet(
-                                sagittarius_orderbook::WalletOutcome::Approved
-                                    | sagittarius_orderbook::WalletOutcome::Revoked
-                            ))
-                        ) {
-                            ended.insert(sagittarius_types::Lane::Agent(
-                                wallet.account(),
-                                *a.op.agent(),
-                            ));
+                        if let Some(agent) = a.op.agent()
+                            && matches!(
+                                sagittarius_orderbook::ExchangeReceipt::from_bytes(receipt),
+                                Ok(sagittarius_orderbook::ExchangeReceipt::Wallet(
+                                    sagittarius_orderbook::WalletOutcome::Approved
+                                        | sagittarius_orderbook::WalletOutcome::Revoked
+                                ))
+                            )
+                        {
+                            ended.insert(sagittarius_types::Lane::Agent(wallet.account(), *agent));
                         }
                         None
                     }
@@ -1242,7 +1258,8 @@ impl Runtime<'_> {
         s.gossip_mutes = gossip.mutes;
         s.gossip_dropped = gossip.dropped;
         s.mempool_bytes = self.mempool.bytes();
-        s.evidence_held = self.evidence.len();
+        s.evidence_held = self.evidence.count(sagittarius_types::ENTRY_EVIDENCE);
+        s.registrations_held = self.evidence.count(sagittarius_types::ENTRY_REGISTRATION);
         let connected = self.transport.connected();
         let dropped = connected
             .iter()
@@ -1363,10 +1380,12 @@ impl Runtime<'_> {
     /// Admits a wallet action or agent transaction (D-214), kind byte
     /// first; one from a client is queued for `Entries` gossip.
     fn admit_entry(&mut self, entry: &[u8], from_client: bool) -> Submitted {
-        if entry.first() == Some(&sagittarius_types::ENTRY_EVIDENCE)
-            && self.genesis.context().is_v5()
+        if matches!(
+            entry.first(),
+            Some(&(sagittarius_types::ENTRY_EVIDENCE | sagittarius_types::ENTRY_REGISTRATION))
+        ) && self.genesis.context().is_v5()
         {
-            return self.admit_evidence(entry, from_client);
+            return self.admit_pooled(entry, from_client);
         }
         let rules = crate::entries::ExchangeRules {
             executor: &self.executor,
@@ -1526,7 +1545,11 @@ impl Runtime<'_> {
         let Some(signed) = signed_statement(msg, &context) else {
             return;
         };
-        if signed.signer != *from || self.evidence.contains(&signed.signer) {
+        if signed.signer != *from
+            || self
+                .evidence
+                .contains(&(sagittarius_types::ENTRY_EVIDENCE, signed.signer))
+        {
             return;
         }
         if self
@@ -1594,69 +1617,61 @@ impl Runtime<'_> {
             slot = ?signed.slot,
             "caught a validator signing two conflicting statements (D-218)"
         );
-        let _ = self.admit_evidence(&evidence.entry(), true);
+        let _ = self.admit_pooled(&evidence.entry(), true);
     }
 
-    /// D-221: admits evidence (`ENTRY_EVIDENCE ‖ Evidence`) that executing
-    /// now would catch someone with, one per offender, persisting it before
-    /// holding it; `own` (detected here, or from a client) is re-sent until
-    /// committed. Gossiped evidence is never forwarded again.
-    fn admit_evidence(&mut self, entry: &[u8], own: bool) -> Submitted {
+    /// D-221, D-222: admits evidence or a registration that executing now
+    /// would take effect with, one per kind and validator, persisting it
+    /// before holding it; `own` (detected here, or from a client) is
+    /// re-sent until committed. Gossiped entries are never forwarded again.
+    fn admit_pooled(&mut self, entry: &[u8], own: bool) -> Submitted {
         let refuse = |reason: String, retry: bool| Submitted::Rejected { reason, retry };
-        let body = &entry[1..];
-        let offender = match self.executor.check_evidence(body, self.last_time) {
-            Some(Ok(offender)) => offender,
+        let kind = entry.first().copied().unwrap_or_default();
+        let what = if kind == sagittarius_types::ENTRY_EVIDENCE {
+            "evidence"
+        } else {
+            "registration"
+        };
+        let (subject, id) = match check_pooled(&self.executor, self.genesis, entry, self.last_time)
+        {
+            Some(Ok(checked)) => checked,
             Some(Err(reason)) => {
-                self.status.evidence_refused += 1;
-                return refuse(format!("evidence refused: {reason}"), false);
+                if kind == sagittarius_types::ENTRY_EVIDENCE {
+                    self.status.evidence_refused += 1;
+                } else {
+                    self.status.registrations_refused += 1;
+                }
+                return refuse(format!("{what} refused: {reason}"), false);
             }
             None => return refuse("this chain has no exchange".into(), false),
         };
-        let Ok(evidence) =
-            decode_exact_with::<sagittarius_types::Evidence>(body, &self.genesis.wire())
-        else {
-            return refuse("evidence refused: malformed".into(), false);
-        };
-        let id = evidence.id(&Blake3Hasher, self.genesis.context());
-        if self.evidence.contains(&offender) {
+        if self.evidence.contains(&subject) {
             return Submitted::Admitted { id, fresh: false };
         }
         if self.evidence.len() >= crate::evidence::Pool::MAX {
             return refuse("the evidence pool is full".into(), true);
         }
         // D-218: persisted before it is acted on.
-        if let Err(e) = self.store.put_evidence(offender.as_bytes(), entry) {
-            tracing::error!(error = %e, "could not persist evidence");
-            return refuse("could not persist the evidence".into(), true);
+        if let Err(e) = self.store.put_evidence(id.as_bytes(), entry) {
+            tracing::error!(error = %e, "could not persist {what}");
+            return refuse(format!("could not persist the {what}"), true);
         }
-        self.evidence.insert(offender, entry.to_vec(), own);
-        self.status.evidence_admitted += 1;
-        tracing::warn!(
-            offender = %offender,
-            epoch = evidence.epoch.get(),
-            own,
-            "evidence admitted (D-221)"
-        );
+        self.evidence.insert(subject, entry.to_vec(), id, own);
+        if kind == sagittarius_types::ENTRY_EVIDENCE {
+            self.status.evidence_admitted += 1;
+            tracing::warn!(offender = %subject.1, own, "evidence admitted (D-221)");
+        } else {
+            self.status.registrations_admitted += 1;
+            tracing::info!(validator = %subject.1, own, "registration admitted (D-222)");
+        }
         if own && self.evidence_gossip_at.is_none() {
             self.evidence_gossip_at = Some(Instant::now());
         }
         Submitted::Admitted { id, fresh: true }
     }
 
-    /// D-221: whether the pool holds evidence with ID `id`.
-    fn holds_evidence(&self, id: &TxId) -> bool {
-        let wire = self.genesis.wire();
-        self.evidence.entries().any(|(_, entry)| {
-            decode_exact_with::<sagittarius_types::Evidence>(
-                entry.get(1..).unwrap_or_default(),
-                &wire,
-            )
-            .is_ok_and(|e| e.id(&Blake3Hasher, self.genesis.context()) == *id)
-        })
-    }
-
-    /// D-221: sends this node's own evidence to every validator, now and
-    /// every [`EVIDENCE_REGOSSIP`] while it holds any.
+    /// D-221: sends this node's own evidence and registrations to every
+    /// validator, now and every [`EVIDENCE_REGOSSIP`] while it holds any.
     fn gossip_evidence(&mut self, now: Instant) {
         self.evidence_gossip_at = None;
         let own: Vec<Vec<u8>> = self.evidence.own().map(<[u8]>::to_vec).collect();
@@ -1667,40 +1682,41 @@ impl Runtime<'_> {
         self.evidence_gossip_at = Some(now + EVIDENCE_REGOSSIP);
     }
 
-    /// D-221: forgets evidence that executing now would refuse: committed
-    /// (its offender caught), or too old.
+    /// D-221, D-222: forgets pooled entries that executing now would not
+    /// take effect with: committed (the offender caught, the key
+    /// registered), or evidence too old.
     fn prune_evidence(&mut self) -> Result<(), NodeError> {
         if self.evidence.is_empty() {
             return Ok(());
         }
         let executor = &self.executor;
+        let genesis = self.genesis;
         let now = self.last_time;
-        let gone = self.evidence.retain(|_, entry| {
-            matches!(
-                executor.check_evidence(entry.get(1..).unwrap_or_default(), now),
-                Some(Ok(_))
-            )
-        });
-        for offender in gone {
-            self.store.delete_evidence(offender.as_bytes())?;
-            tracing::info!(
-                offender = %offender,
-                caught = executor.exchange().is_some_and(|e| e.is_caught(&offender)),
-                "evidence done (D-221)"
-            );
+        let gone = self
+            .evidence
+            .retain(|_, entry| matches!(check_pooled(executor, genesis, entry, now), Some(Ok(_))));
+        for ((kind, validator), id) in gone {
+            self.store.delete_evidence(id.as_bytes())?;
+            tracing::info!(kind, validator = %validator, "pooled entry done (D-221, D-222)");
         }
         Ok(())
     }
 
-    /// D-221: the evidence persisted before a restart, held again as this
-    /// node's own until committed.
+    /// D-221: what was pooled before a restart, held again as this node's
+    /// own until committed.
     fn reload_evidence(&mut self) -> Result<(), NodeError> {
-        for (offender, entry) in self.store.evidence()? {
-            self.evidence
-                .insert(ValidatorId::new(Digest::new(offender)), entry, true);
+        for (_, entry) in self.store.evidence()? {
+            if let Some(Ok((subject, id))) =
+                check_pooled(&self.executor, self.genesis, &entry, self.last_time)
+            {
+                self.evidence.insert(subject, entry, id, true);
+            }
         }
         if !self.evidence.is_empty() {
-            tracing::info!(held = self.evidence.len(), "evidence reloaded (D-221)");
+            tracing::info!(
+                held = self.evidence.len(),
+                "pooled entries reloaded (D-221)"
+            );
             self.evidence_gossip_at = Some(Instant::now());
         }
         self.prune_evidence()
@@ -1819,6 +1835,8 @@ impl Runtime<'_> {
                     height: self.executor.applied_height().get(),
                     state_root: self.executor.last_result().map(|r| r.state_root),
                     certified: self.status.certified,
+                    sets: self.executor.system().map(|s| (s.current(), s.pending())),
+                    time: self.last_time,
                 };
                 let _ = reply.send(crate::reads::answer(&view, &read));
             }
@@ -1861,7 +1879,7 @@ impl Runtime<'_> {
                     match self.mempool.state(&id) {
                         Some(TxState::Pending) => Lookup::Pending { in_flight: false },
                         Some(TxState::InFlight(_)) => Lookup::Pending { in_flight: true },
-                        None if self.holds_evidence(&id) => Lookup::Pending { in_flight: false },
+                        None if self.evidence.holds(&id) => Lookup::Pending { in_flight: false },
                         None => Lookup::Unknown,
                     }
                 };
@@ -2841,6 +2859,37 @@ impl Runtime<'_> {
             self.receive(inbound)?;
         }
         Ok(())
+    }
+}
+
+/// D-221, D-222: an evidence or registration entry's subject and ID when
+/// executing it at block time `now` would take effect, else why not;
+/// `None` when it is neither kind on a version 5 exchange.
+fn check_pooled(
+    executor: &Exec,
+    genesis: &ValidatedGenesis,
+    entry: &[u8],
+    now: u64,
+) -> Option<Result<(crate::evidence::Subject, TxId), &'static str>> {
+    use sagittarius_types::{ENTRY_EVIDENCE, ENTRY_REGISTRATION};
+    let (&kind, body) = entry.split_first()?;
+    if !genesis.context().is_v5() {
+        return None;
+    }
+    let context = genesis.context();
+    match kind {
+        ENTRY_EVIDENCE => Some(executor.check_evidence(body, now)?.and_then(|offender| {
+            decode_exact_with::<sagittarius_types::Evidence>(body, &genesis.wire())
+                .map(|e| ((kind, offender), e.id(&Blake3Hasher, context)))
+                .map_err(|_| "malformed")
+        })),
+        ENTRY_REGISTRATION => Some(executor.check_registration(body)?.map(|r| {
+            (
+                (kind, r.validator(&Blake3IdScheme)),
+                r.id(&Blake3Hasher, *context),
+            )
+        })),
+        _ => None,
     }
 }
 

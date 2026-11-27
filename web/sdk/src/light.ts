@@ -36,7 +36,9 @@ import type {
   EpochsPage,
   OrderProof,
   ProvenEntry,
+  ValidatorProof,
 } from "./client.ts"
+import { type CaughtRecord, readStakeElement } from "./stake.ts"
 import { type Genesis, parseGenesis } from "./genesis.ts"
 import { equalBytes, fromHex, toHex } from "./hex.ts"
 import type { OrderId, Side } from "./orderbook.ts"
@@ -47,6 +49,8 @@ import {
   decodeStateProof,
   nonceKey,
   orderKey,
+  unbondingKey,
+  validatorKey,
   verifyStateProof,
 } from "./tree.ts"
 import { type AgentRecord, readAgentElement } from "./wallet.ts"
@@ -128,6 +132,18 @@ export interface VerifiedAccount {
   readonly epoch: bigint
   readonly nonce: bigint
   readonly balances: readonly { readonly asset: number; readonly available: bigint; readonly locked: bigint }[]
+}
+
+/** D-222: a validator's stake at a certified height, from the proven elements. */
+export interface VerifiedStake {
+  readonly height: bigint
+  readonly epoch: bigint
+  readonly operator: Uint8Array | null
+  readonly bonded: bigint
+  readonly caught: CaughtRecord | null
+  readonly servedUntil: bigint
+  /** The unbonding funds asked at each time asked about; 0 where none. */
+  readonly unbonding: readonly { readonly requestedAt: bigint; readonly amount: bigint }[]
 }
 
 /** D-214: an agent's record, or its absence, at a certified height. */
@@ -413,6 +429,53 @@ export class LightClient {
       throw new Refused("the agent shown is not the one proven")
     }
     return { height: answer.height, epoch: answer.epoch, record }
+  }
+
+  /**
+   * D-222: a validator's registration, bond, offence, served-until and the
+   * unbonding funds asked at `unbonding`, verified; the values are the
+   * proven elements'. Throws [`Refused`].
+   */
+  verifyStake(answer: ValidatorProof, validator: Uint8Array, unbonding: readonly bigint[] = []): VerifiedStake {
+    const root = this.certified(answer)
+    if (answer.validator !== toHex(validator)) throw new Refused("another validator")
+    const read = (entry: ProvenEntry, key: Uint8Array, what: string, kind: string) => {
+      const element = this.proven(root, entry, key, what)
+      if (element === undefined) return undefined
+      let stake
+      try {
+        stake = readStakeElement(element)
+      } catch {
+        throw new Refused(`${what}: not a stake element`)
+      }
+      if (stake.kind !== kind || !equalBytes(stake.validator, validator)) {
+        throw new Refused(`${what}: another element`)
+      }
+      return stake
+    }
+    const registration = read(answer.registration, validatorKey(0x06, validator), "the registration", "registration")
+    const operator = registration?.kind === "registration" ? registration.operator : null
+    if (answer.registration.operator !== (operator === null ? null : toHex(operator))) {
+      throw new Refused("the operator shown is not the one proven")
+    }
+    const bond = read(answer.bond, validatorKey(0x07, validator), "the bond", "bond")
+    const bonded = bond?.kind === "bond" ? bond.bonded : 0n
+    if (answer.bond.bonded !== bonded) throw new Refused("the bond shown is not the one proven")
+    const caughtElement = read(answer.caught, validatorKey(0x09, validator), "the offence", "caught")
+    const caught = caughtElement?.kind === "caught" ? caughtElement.record : null
+    const served = read(answer.served, validatorKey(0x0a, validator), "served-until", "served")
+    const servedUntil = served?.kind === "served" ? served.servedUntil : 0n
+    if (answer.served.servedUntil !== servedUntil) throw new Refused("served-until shown is not the one proven")
+    if (answer.unbonding.length !== unbonding.length) throw new Refused("not one answer per unbonding time")
+    const funds = unbonding.map((at, i) => {
+      const entry = answer.unbonding[i] as ValidatorProof["unbonding"][number]
+      if (entry.requestedAt !== at) throw new Refused("the unbonding times are not the ones asked")
+      const element = read(entry, unbondingKey(validator, at), "unbonding funds", "unbonding")
+      const amount = element?.kind === "unbonding" ? element.amount : 0n
+      if (entry.amount !== amount) throw new Refused("the unbonding funds shown are not the ones proven")
+      return { requestedAt: at, amount }
+    })
+    return { height: answer.height, epoch: answer.epoch, operator, bonded, caught, servedUntil, unbonding: funds }
   }
 
   /** An order by its market and ID, verified present or absent. */

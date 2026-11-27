@@ -32,9 +32,15 @@ pub enum Reason {
     NotOwner,
     Unauthorized,
     ZeroAmount,
+    /// Bond or Unbond for a validator the sender does not operate (D-220).
+    NotOperator,
+    /// Unbond of more than is bonded.
+    InsufficientBond,
+    /// Bond to a caught key (D-219).
+    KeyRemoved,
 }
 
-const REASONS: [Reason; 12] = [
+const REASONS: [Reason; 15] = [
     Reason::UnknownMarket,
     Reason::UnknownAsset,
     Reason::TooSmall,
@@ -47,6 +53,9 @@ const REASONS: [Reason; 12] = [
     Reason::NotOwner,
     Reason::Unauthorized,
     Reason::ZeroAmount,
+    Reason::NotOperator,
+    Reason::InsufficientBond,
+    Reason::KeyRemoved,
 ];
 
 impl Reason {
@@ -65,6 +74,9 @@ impl Reason {
             Self::NotOwner => 9,
             Self::Unauthorized => 10,
             Self::ZeroAmount => 11,
+            Self::NotOperator => 12,
+            Self::InsufficientBond => 13,
+            Self::KeyRemoved => 14,
         }
     }
 }

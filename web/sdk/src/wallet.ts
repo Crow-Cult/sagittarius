@@ -5,6 +5,8 @@
  *
  *     WalletAction     = scheme u8 ‖ address ‖ nonce u64 ‖ action ‖ proof
  *     action           = 0x00 Approve ‖ agent [32] ‖ name Bytes | 0x01 Revoke ‖ agent [32]
+ *                      | 0x02 Bond ‖ validator [32] ‖ amount u64        (version 5, D-220)
+ *                      | 0x03 Unbond ‖ validator [32] ‖ amount u64      (version 5)
  *     proof            = r [32] ‖ s [32] ‖ v u8                  (Ethereum)
  *                      | format u8 ‖ signature [64]              (Solana)
  *     AgentTransaction = account [32] ‖ agent [32] ‖ approval u64 ‖ nonce u64 ‖ body Bytes ‖ signature [64]
@@ -37,6 +39,9 @@ export const MAX_AGENTS = 8
 export const MAX_NAME = 32
 /** What every approval states, in the typed data and the Solana text. */
 export const NOTICE = "This key can place and cancel orders for 30 days. It cannot move funds."
+/** What every bond states, in the typed data and the Solana text (D-220). */
+export const BOND_NOTICE =
+  "Bonded funds back this validator. Some or all are burnt if it signs conflicting statements."
 /** Solana's off-chain message signing domain: `0xff ‖ "solana offchain"` (16 bytes). */
 const OCMS_DOMAIN = new Uint8Array([0xff, ...new TextEncoder().encode("solana offchain")])
 
@@ -47,6 +52,10 @@ export type Wallet =
 export type WalletOp =
   | { readonly kind: "approve"; readonly agent: Uint8Array; readonly name: string }
   | { readonly kind: "revoke"; readonly agent: Uint8Array }
+  /** Version 5 (D-220): the wallet account's bond asset to the validator's bond. */
+  | { readonly kind: "bond"; readonly validator: Uint8Array; readonly amount: bigint }
+  /** Version 5: the validator's bond to its unbonding funds. */
+  | { readonly kind: "unbond"; readonly validator: Uint8Array; readonly amount: bigint }
 
 export type SolanaFormat = "offchain-v1" | "raw-text"
 
@@ -107,8 +116,16 @@ function writeWallet(w: Writer, wallet: Wallet): Writer {
 }
 
 function writeOp(w: Writer, op: WalletOp): Writer {
-  if (op.kind === "approve") return w.u8(0).raw(op.agent, 32).bytes(utf8.encode(op.name))
-  return w.u8(1).raw(op.agent, 32)
+  switch (op.kind) {
+    case "approve":
+      return w.u8(0).raw(op.agent, 32).bytes(utf8.encode(op.name))
+    case "revoke":
+      return w.u8(1).raw(op.agent, 32)
+    case "bond":
+      return w.u8(2).raw(op.validator, 32).u64(op.amount)
+    case "unbond":
+      return w.u8(3).raw(op.validator, 32).u64(op.amount)
+  }
 }
 
 export function writeWalletAction(w: Writer, a: WalletAction): Writer {
@@ -137,6 +154,10 @@ export function readWalletAction(r: Reader): WalletAction {
     op = { kind: "approve", agent, name }
   } else if (kind === 1) {
     op = { kind: "revoke", agent: r.raw(32) }
+  } else if (kind === 2) {
+    op = { kind: "bond", validator: r.raw(32), amount: r.u64() }
+  } else if (kind === 3) {
+    op = { kind: "unbond", validator: r.raw(32), amount: r.u64() }
   } else {
     throw new DecodeError(`wallet action ${kind}`)
   }
@@ -186,6 +207,19 @@ const EIP712_TYPES = {
     { name: "accountNonce", type: "uint64" },
     { name: "agent", type: "bytes32" },
   ],
+  BondStake: [
+    { name: "chain", type: "bytes32" },
+    { name: "accountNonce", type: "uint64" },
+    { name: "validator", type: "bytes32" },
+    { name: "amount", type: "uint64" },
+    { name: "notice", type: "string" },
+  ],
+  UnbondStake: [
+    { name: "chain", type: "bytes32" },
+    { name: "accountNonce", type: "uint64" },
+    { name: "validator", type: "bytes32" },
+    { name: "amount", type: "uint64" },
+  ],
 } as const
 
 /** An EIP-712 type's encoding, e.g. `RevokeAgent(bytes32 chain,uint64 accountNonce,bytes32 agent)`. */
@@ -221,21 +255,37 @@ const concat = (...parts: Uint8Array[]) => {
  */
 export function walletTypedData(context: ProtocolContext, nonce: bigint, op: WalletOp) {
   const domain = { name: "Sagittarius", version: "1" } as const
-  const base = { chain: `0x${toHex(context.chainId)}`, accountNonce: nonce, agent: `0x${toHex(op.agent)}` }
-  if (op.kind === "approve") {
-    return {
-      domain,
-      types: { ApproveAgent: EIP712_TYPES.ApproveAgent },
-      primaryType: "ApproveAgent",
-      message: { ...base, agentName: op.name, notice: NOTICE },
-    } as const
+  const chain = `0x${toHex(context.chainId)}`
+  switch (op.kind) {
+    case "approve":
+      return {
+        domain,
+        types: { ApproveAgent: EIP712_TYPES.ApproveAgent },
+        primaryType: "ApproveAgent",
+        message: { chain, accountNonce: nonce, agent: `0x${toHex(op.agent)}`, agentName: op.name, notice: NOTICE },
+      } as const
+    case "revoke":
+      return {
+        domain,
+        types: { RevokeAgent: EIP712_TYPES.RevokeAgent },
+        primaryType: "RevokeAgent",
+        message: { chain, accountNonce: nonce, agent: `0x${toHex(op.agent)}` },
+      } as const
+    case "bond":
+      return {
+        domain,
+        types: { BondStake: EIP712_TYPES.BondStake },
+        primaryType: "BondStake",
+        message: { chain, accountNonce: nonce, validator: `0x${toHex(op.validator)}`, amount: op.amount, notice: BOND_NOTICE },
+      } as const
+    case "unbond":
+      return {
+        domain,
+        types: { UnbondStake: EIP712_TYPES.UnbondStake },
+        primaryType: "UnbondStake",
+        message: { chain, accountNonce: nonce, validator: `0x${toHex(op.validator)}`, amount: op.amount },
+      } as const
   }
-  return {
-    domain,
-    types: { RevokeAgent: EIP712_TYPES.RevokeAgent },
-    primaryType: "RevokeAgent",
-    message: base,
-  } as const
 }
 
 /**
@@ -244,27 +294,53 @@ export function walletTypedData(context: ProtocolContext, nonce: bigint, op: Wal
  */
 export function eip712Json(context: ProtocolContext, nonce: bigint, op: WalletOp): string {
   const data = walletTypedData(context, nonce, op)
+  const message: Record<string, unknown> = { ...data.message, accountNonce: nonce.toString() }
+  if (op.kind === "bond" || op.kind === "unbond") message.amount = op.amount.toString()
   return JSON.stringify({
     ...data,
     types: { EIP712Domain: EIP712_TYPES.EIP712Domain, ...data.types },
-    message: { ...data.message, accountNonce: nonce.toString() },
+    message,
   })
 }
 
 /** The EIP-712 digest of [`walletTypedData`], as the node computes it. */
 export function eip712Digest(context: ProtocolContext, nonce: bigint, op: WalletOp): Uint8Array {
   const separator = eip712DomainSeparator()
-  const message =
-    op.kind === "approve"
-      ? concat(
-          k(utf8.encode(typeString("ApproveAgent"))),
-          context.chainId,
-          word(nonce),
-          op.agent,
-          k(utf8.encode(op.name)),
-          k(utf8.encode(NOTICE))
-        )
-      : concat(k(utf8.encode(typeString("RevokeAgent"))), context.chainId, word(nonce), op.agent)
+  let message: Uint8Array
+  switch (op.kind) {
+    case "approve":
+      message = concat(
+        k(utf8.encode(typeString("ApproveAgent"))),
+        context.chainId,
+        word(nonce),
+        op.agent,
+        k(utf8.encode(op.name)),
+        k(utf8.encode(NOTICE))
+      )
+      break
+    case "revoke":
+      message = concat(k(utf8.encode(typeString("RevokeAgent"))), context.chainId, word(nonce), op.agent)
+      break
+    case "bond":
+      message = concat(
+        k(utf8.encode(typeString("BondStake"))),
+        context.chainId,
+        word(nonce),
+        op.validator,
+        word(op.amount),
+        k(utf8.encode(BOND_NOTICE))
+      )
+      break
+    case "unbond":
+      message = concat(
+        k(utf8.encode(typeString("UnbondStake"))),
+        context.chainId,
+        word(nonce),
+        op.validator,
+        word(op.amount)
+      )
+      break
+  }
   return k(concat(new Uint8Array([0x19, 0x01]), separator, k(message)))
 }
 
@@ -299,16 +375,34 @@ export function ethereumSignature(hex: string): Uint8Array {
 
 /** The canonical text a Solana wallet shows and signs. */
 export function solanaText(context: ProtocolContext, nonce: bigint, op: WalletOp): string {
-  const lines = [
-    op.kind === "approve"
-      ? "Sagittarius: approve an agent key for this account"
-      : "Sagittarius: revoke an agent key of this account",
-    `Chain: ${toHex(context.chainId)}`,
-    `Account nonce: ${nonce}`,
-    `Agent: ${toHex(op.agent)}`,
-  ]
-  if (op.kind === "approve") lines.push(`Agent name: ${op.name}`, NOTICE)
-  return lines.join("\n")
+  const head = [`Chain: ${toHex(context.chainId)}`, `Account nonce: ${nonce}`]
+  switch (op.kind) {
+    case "approve":
+      return [
+        "Sagittarius: approve an agent key for this account",
+        ...head,
+        `Agent: ${toHex(op.agent)}`,
+        `Agent name: ${op.name}`,
+        NOTICE,
+      ].join("\n")
+    case "revoke":
+      return ["Sagittarius: revoke an agent key of this account", ...head, `Agent: ${toHex(op.agent)}`].join("\n")
+    case "bond":
+      return [
+        "Sagittarius: bond stake to a validator",
+        ...head,
+        `Validator: ${toHex(op.validator)}`,
+        `Amount: ${op.amount}`,
+        BOND_NOTICE,
+      ].join("\n")
+    case "unbond":
+      return [
+        "Sagittarius: unbond stake from a validator",
+        ...head,
+        `Validator: ${toHex(op.validator)}`,
+        `Amount: ${op.amount}`,
+      ].join("\n")
+  }
 }
 
 /** The bytes a Solana wallet signs in `format`: the off-chain message v1 envelope, or the text. */
@@ -326,7 +420,7 @@ export function solanaMessage(
 
 /** Whether the wallet signed `a` for `context`, as the node checks it. */
 export function verifyWalletAction(context: ProtocolContext, a: WalletAction): boolean {
-  if (!usableKey(a.op.agent)) return false
+  if ((a.op.kind === "approve" || a.op.kind === "revoke") && !usableKey(a.op.agent)) return false
   if (a.op.kind === "approve" && !validAgentName(a.op.name)) return false
   if (a.wallet.scheme === "ethereum" && a.proof.scheme === "ethereum") {
     const signer = recoverEthereumAddress(eip712Digest(context, a.nonce, a.op), a.proof.signature)

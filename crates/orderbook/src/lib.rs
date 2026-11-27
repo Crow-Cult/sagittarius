@@ -32,8 +32,8 @@ pub use book::Resting;
 pub use config::{Asset, Bonding, Config, ConfigError, MAX_FEE_BPS, Market, fee};
 pub use exchange::{
     Admitted, Balance, Caught, EpochTimes, Exchange, FLOOR_PPB, GenesisStake, MULTIPLIER,
-    OrderView, PPB, SNAPSHOT_VERSION, SNAPSHOT_VERSION_AGENTS, SNAPSHOT_VERSION_STAKE,
-    SNAPSHOT_VERSION_SYSTEM,
+    OrderView, PPB, RegistrationOutcome, SNAPSHOT_VERSION, SNAPSHOT_VERSION_AGENTS,
+    SNAPSHOT_VERSION_STAKE, SNAPSHOT_VERSION_SYSTEM, StakeRefusal,
 };
 pub use executor::{EvidenceOutcome, ExchangeExecutor, ExchangeReceipt};
 pub use genesis::{
@@ -44,6 +44,6 @@ pub use receipt::{ActionResult, End, Fill, Reason};
 pub use trades::{Cursor, PER_ACCOUNT, PER_MARKET, Page, Trade, TradeLog};
 pub use types::{AssetId, Limits, MarketId, OrderId, Side, Tif};
 pub use wallet::{
-    AGENT_LIFETIME_MS, AgentRecord, AgentRefusal, AgentTransaction, MAX_AGENTS, Wallet,
-    WalletAction, WalletOp, WalletOutcome,
+    AGENT_LIFETIME_MS, AgentRecord, AgentRefusal, AgentTransaction, BOND_NOTICE, BOND_TYPE,
+    MAX_AGENTS, UNBOND_TYPE, Wallet, WalletAction, WalletOp, WalletOutcome,
 };

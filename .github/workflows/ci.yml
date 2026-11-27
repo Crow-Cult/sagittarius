@@ -55,6 +55,10 @@ jobs:
       # certified and wallet accounts; D-198, D-214: the SDK's light client
       # then checks every node from genesis, and its wallet flow runs on each.
       - run: python3 scripts/devnet.py --light-client
+      # D-222: version 5, opt-in: the joiner registers and bonds before the
+      # set change, the leaver's bond is paid back after its last epoch, and
+      # the light client proves the joiner's stake.
+      - run: python3 scripts/devnet.py --protocol-version 5 --light-client
       # Version 3 and 2 chains stay valid: no wallet accounts (D-207), and
       # commitment 1 alone (D-174).
       - run: python3 scripts/devnet.py --protocol-version 3 --light-client

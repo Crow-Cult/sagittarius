@@ -506,15 +506,15 @@ rate, its funds are burnt, and its key leaves the set at the next boundary, for 
 - **Where it is specified.** The encodings, the rules and the rates are in
   [orderbook.md](orderbook.md#stake-evidence-and-slashing-m9-d-217-to-d-220). Version 5
   needs the exchange. It is specified (E9.2). Nodes run it from E9.3 with bonds from
-  genesis: evidence is caught, slashed and burnt, and its offender removed. Registration,
-  Bond and Unbond are refused as malformed until E9.4.
+  genesis: evidence is caught, slashed and burnt, and its offender removed. From E9.4
+  (D-222) validators register, bond and unbond, and unbonded funds return by themselves.
 - **Nodes (D-221).** Not consensus rules, but every honest node's:
   - each node remembers the first proposal, vote and state claim each member sent it per
     slot, in the current and previous epoch, and turns a second, different one into
     evidence when both verify;
-  - evidence is admitted by execution's own checks, at most 64, one per offender, written
-    durably before it is held, gossiped in `Entries` until committed, and proposed first
-    after a set change;
+  - evidence and registrations (D-222) are admitted by execution's own checks, at most 64,
+    one per kind and validator, written durably before they are held, gossiped in
+    `Entries` until committed, and proposed first after a set change;
   - before signing a state claim a node journals it durably, and refuses to sign a
     different claim for a slot it signed.
 

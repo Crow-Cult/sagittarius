@@ -400,3 +400,169 @@ fn other_commands_refuse_repeats(genesis: &Path, k: &Path, key: &str) {
     let body = sagittarius_execution::Body::decode(&tx.body, &limits).unwrap();
     assert_eq!(body.ops.len(), 3);
 }
+
+/// D-222: a version 5 genesis with bonds, a registration and Bond/Unbond
+/// transactions, offline.
+#[test]
+#[allow(clippy::too_many_lines)] // one offline flow, command by command
+fn a_version_5_genesis_registrations_and_bonds() {
+    use sagittarius_config::{Application, GenesisConfig};
+    use sagittarius_node::api::unhex;
+    let d = tmp("v5");
+    let mut keys = Vec::new();
+    for i in 0..5 {
+        let out = json(&node(&["keygen", "--out", s(&d.join(format!("v{i}")))]));
+        keys.push(out);
+    }
+    let client = json(&node(&["keygen", "--out", s(&d.join("client"))]));
+    let genesis = d.join("genesis.hex");
+    let operator = sagittarius_types::account_id(
+        &sagittarius_crypto::Blake3Hasher,
+        &sagittarius_types::PublicKeyBytes::new(
+            unhex(client["consensus_public_key"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+    );
+    let operator_hex = sagittarius_node::api::hex(operator.as_bytes());
+    let specs: Vec<String> = keys[..4]
+        .iter()
+        .map(|k| format!("{}:1", k["consensus_public_key"].as_str().unwrap()))
+        .collect();
+    let named = format!(
+        "{}:{operator_hex}",
+        keys[0]["consensus_public_key"].as_str().unwrap()
+    );
+    let mut args = vec![
+        "genesis",
+        "--out",
+        s(&genesis),
+        "--app",
+        "exchange",
+        "--protocol-version",
+        "5",
+        "--fund-key",
+        client["consensus_public_key"].as_str().unwrap(),
+        "--bond",
+        "7000",
+        "--min-bond",
+        "700",
+        "--evidence-window-ms",
+        "20000",
+        "--unbonding-ms",
+        "30000",
+        "--operator",
+        &named,
+    ];
+    for spec in &specs {
+        args.extend(["--validator", spec.as_str()]);
+    }
+    let g = json(&node(&args));
+    assert_eq!(g["protocol_version"], 5);
+    let text = std::fs::read_to_string(&genesis).unwrap();
+    let config = GenesisConfig::from_bytes(&unhex(text.trim()).unwrap()).unwrap();
+    let validated = config.validate().unwrap();
+    let Application::Exchange(exchange) = validated.application() else {
+        panic!("the exchange");
+    };
+    let bonds = exchange.bonding.as_ref().expect("a bond section");
+    assert_eq!(bonds.bonding.min_bond, 700);
+    assert_eq!(
+        (bonds.bonding.evidence_window_ms, bonds.bonding.unbonding_ms),
+        (20_000, 30_000)
+    );
+    assert_eq!(bonds.validators.len(), 4);
+    assert!(bonds.validators.iter().all(|s| s.bond == 7_000));
+    let v0 = keys[0]["validator_id"].as_str().unwrap();
+    let named_stake = bonds
+        .validators
+        .iter()
+        .find(|s| sagittarius_node::api::hex(s.validator.as_bytes()) == v0)
+        .unwrap();
+    assert_eq!(named_stake.operator, operator, "--operator names it");
+    assert!(
+        exchange
+            .balances
+            .iter()
+            .any(|b| b.account == operator && b.asset == sagittarius_orderbook::AssetId(2)),
+        "funded accounts hold STAKE too"
+    );
+    // A registration for the fifth key, and a bond to it.
+    let v4 = keys[4]["validator_id"].as_str().unwrap();
+    let r = json(&node(&[
+        "register",
+        "--genesis",
+        s(&genesis),
+        "--key",
+        s(&d.join("v4").join("consensus.key")),
+        "--operator",
+        &operator_hex,
+    ]));
+    assert_eq!(r["validator"], v4);
+    let entry = unhex(r["entry"].as_str().unwrap()).unwrap();
+    assert_eq!(entry[0], sagittarius_types::ENTRY_REGISTRATION);
+    let reg: sagittarius_types::Registration =
+        sagittarius_types::decode_exact(&entry[1..], sagittarius_types::DecodeLimits::new(0, 0))
+            .unwrap();
+    assert!(reg.verify(*validated.context(), &sagittarius_crypto::Ed25519Verifier));
+    assert_eq!(reg.operator, operator);
+    let bond = format!("{v4}:2000");
+    let unbond = format!("{v4}:500");
+    let tx = json(&node(&[
+        "tx",
+        "--genesis",
+        s(&genesis),
+        "--key",
+        s(&d.join("client").join("consensus.key")),
+        "--nonce",
+        "0",
+        "--bond",
+        &bond,
+        "--unbond",
+        &unbond,
+    ]));
+    let tx: sagittarius_types::Transaction = sagittarius_types::decode_exact(
+        &unhex(tx["tx"].as_str().unwrap()).unwrap(),
+        sagittarius_types::DecodeLimits::new(u32::MAX, 0),
+    )
+    .unwrap();
+    let body = sagittarius_orderbook::Body::decode(&tx.body).unwrap();
+    assert!(matches!(
+        body.actions.as_slice(),
+        [
+            sagittarius_orderbook::Action::Bond { amount: 2_000, .. },
+            sagittarius_orderbook::Action::Unbond { amount: 500, .. }
+        ]
+    ));
+    // Stake flags need version 5; a registration needs a version 5 chain.
+    let mut v4_args = args.clone();
+    let at = v4_args.iter().position(|a| *a == "5").unwrap();
+    v4_args[at] = "4";
+    assert_eq!(node(&v4_args).status.code(), Some(2));
+    let old = d.join("v4genesis.hex");
+    let out = node(&[
+        "genesis",
+        "--out",
+        s(&old),
+        "--app",
+        "exchange",
+        "--validator",
+        &specs[0],
+    ]);
+    assert!(out.status.success());
+    assert_eq!(
+        node(&[
+            "register",
+            "--genesis",
+            s(&old),
+            "--key",
+            s(&d.join("v4").join("consensus.key")),
+            "--operator",
+            &operator_hex
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+}
