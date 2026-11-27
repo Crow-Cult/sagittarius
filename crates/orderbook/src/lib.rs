@@ -29,15 +29,16 @@ pub mod wallet;
 
 pub use action::{Action, Body, MAX_ACTIONS, Phase};
 pub use book::Resting;
-pub use config::{Asset, Config, ConfigError, MAX_FEE_BPS, Market, fee};
+pub use config::{Asset, Bonding, Config, ConfigError, MAX_FEE_BPS, Market, fee};
 pub use exchange::{
-    Admitted, Balance, Exchange, OrderView, SNAPSHOT_VERSION, SNAPSHOT_VERSION_AGENTS,
+    Admitted, Balance, Caught, EpochTimes, Exchange, FLOOR_PPB, GenesisStake, MULTIPLIER,
+    OrderView, PPB, SNAPSHOT_VERSION, SNAPSHOT_VERSION_AGENTS, SNAPSHOT_VERSION_STAKE,
     SNAPSHOT_VERSION_SYSTEM,
 };
-pub use executor::{ExchangeExecutor, ExchangeReceipt};
+pub use executor::{EvidenceOutcome, ExchangeExecutor, ExchangeReceipt};
 pub use genesis::{
-    DEVNET_BTC, DEVNET_MARKET, DEVNET_USDC, ExchangeGenesis, GENESIS_MAX_BYTES, GenesisBalance,
-    GenesisError,
+    BondGenesis, DEVNET_BTC, DEVNET_MARKET, DEVNET_USDC, ExchangeGenesis, GENESIS_MAX_BYTES,
+    GenesisBalance, GenesisError,
 };
 pub use receipt::{ActionResult, End, Fill, Reason};
 pub use trades::{Cursor, PER_ACCOUNT, PER_MARKET, Page, Trade, TradeLog};

@@ -22,6 +22,7 @@
 //!         | 0x05 SetChange ‖ outcome u8              (version 2, D-162)
 //!         | 0x06 AgentRefused ‖ refusal u8           (version 4, D-212)
 //!         | 0x07 Wallet ‖ outcome u8                 (version 4, D-212)
+//!         | 0x09 Evidence ‖ outcome u8 [‖ slashed u64 ‖ rate_ppb u32]  (version 5, D-220)
 //! state_root = BLAKE3(StateRoot domain, height u64 ‖ block_id [32] ‖ accumulator)
 //! ```
 
@@ -29,10 +30,10 @@ use sagittarius_execution::ExecutionError;
 use sagittarius_execution::system::{SetChangeOutcome, SystemState, set_change_body};
 use sagittarius_types::{
     AccountId, Decode, DecodeError, DecodeLimits, Digest, Domain, ENTRY_AGENT_TRANSACTION,
-    ENTRY_WALLET_ACTION, Encode, ExecutionResult, Executor, ExecutorSnapshot, Hasher, Height,
-    ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, SignatureError, Transaction,
-    TransactionError, ValidatedBlock, VerifiedTransaction, Verifier, WalletVerifier, account_id,
-    decode_exact,
+    ENTRY_EVIDENCE, ENTRY_WALLET_ACTION, Encode, EpochNumber, Evidence, ExecutionResult, Executor,
+    ExecutorSnapshot, HashedIds, Hasher, Height, ProtocolContext, ProtocolLimits, PublicKeyBytes,
+    Reader, SignatureError, Transaction, TransactionError, ValidatedBlock, VerifiedTransaction,
+    Verifier, WalletVerifier, Wire, account_id, decode_exact, decode_exact_with, entries_hash,
 };
 
 use crate::action::{Action, Body};
@@ -66,6 +67,51 @@ pub enum ExchangeReceipt {
     AgentRefused(AgentRefusal),
     /// What a wallet action did (version 4, D-212).
     Wallet(WalletOutcome),
+    /// What evidence did (version 5, D-220).
+    Evidence(EvidenceOutcome),
+}
+
+/// What became of evidence (D-220), code 9.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceOutcome {
+    /// Caught: removed for good, with the amount slashed now and the rate.
+    Slashed {
+        amount: u64,
+        rate_ppb: u32,
+    },
+    AlreadyCaught,
+    /// Its epoch ended more than the evidence window ago.
+    TooOld,
+    /// Its epoch has not begun.
+    UnknownEpoch,
+    /// The set it carries is not its epoch's.
+    WrongSet,
+    /// The offender is not in the set.
+    NotMember,
+}
+
+impl EvidenceOutcome {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Slashed { .. } => 0,
+            Self::AlreadyCaught => 1,
+            Self::TooOld => 2,
+            Self::UnknownEpoch => 3,
+            Self::WrongSet => 4,
+            Self::NotMember => 5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Slashed { .. } => "slashed",
+            Self::AlreadyCaught => "already-caught",
+            Self::TooOld => "too-old",
+            Self::UnknownEpoch => "unknown-epoch",
+            Self::WrongSet => "wrong-set",
+            Self::NotMember => "not-member",
+        }
+    }
 }
 
 impl ExchangeReceipt {
@@ -80,6 +126,7 @@ impl ExchangeReceipt {
             Self::SetChange(_) => "set-change",
             Self::AgentRefused(_) => "agent-refused",
             Self::Wallet(_) => "wallet",
+            Self::Evidence(_) => "evidence",
         }
     }
 
@@ -119,6 +166,14 @@ impl Encode for ExchangeReceipt {
                 out.push(7);
                 out.push(outcome.code());
             }
+            Self::Evidence(outcome) => {
+                out.push(9);
+                out.push(outcome.code());
+                if let EvidenceOutcome::Slashed { amount, rate_ppb } = outcome {
+                    amount.encode(out);
+                    rate_ppb.encode(out);
+                }
+            }
         }
     }
 }
@@ -144,6 +199,18 @@ impl Decode for ExchangeReceipt {
             7 => WalletOutcome::from_code(u8::decode(reader)?)
                 .map(Self::Wallet)
                 .ok_or(DecodeError::Invalid("wallet outcome")),
+            9 => Ok(Self::Evidence(match u8::decode(reader)? {
+                0 => EvidenceOutcome::Slashed {
+                    amount: u64::decode(reader)?,
+                    rate_ppb: u32::decode(reader)?,
+                },
+                1 => EvidenceOutcome::AlreadyCaught,
+                2 => EvidenceOutcome::TooOld,
+                3 => EvidenceOutcome::UnknownEpoch,
+                4 => EvidenceOutcome::WrongSet,
+                5 => EvidenceOutcome::NotMember,
+                _ => return Err(DecodeError::Invalid("evidence outcome")),
+            })),
             tag => Err(DecodeError::InvalidTag {
                 type_name: "ExchangeReceipt",
                 tag,
@@ -204,6 +271,13 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
     /// `system` at genesis.
     #[must_use]
     pub fn with_system(mut self, system: SystemState) -> Self {
+        // D-220: epoch 0's record, on version 5 chains.
+        if self.context.is_v5() {
+            let hash = entries_hash(&self.hasher, system.epoch(), system.current());
+            self.state
+                .open_epoch(system.epoch(), hash, total_power(system.current()));
+            self.state.commit(&self.hasher);
+        }
         self.system = Some(system);
         self
     }
@@ -398,6 +472,121 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
     }
 }
 
+/// A set's total power for an epoch record; a set's powers sum within `u64`
+/// on any chain genesis and set changes can make (D-220).
+fn total_power(entries: &[sagittarius_types::ValidatorEntry]) -> u64 {
+    entries
+        .iter()
+        .map(|v| v.voting_power.get())
+        .fold(0u64, u64::saturating_add)
+}
+
+impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
+    /// Evidence (version 5, D-218, D-220), cheapest checks first (D-110):
+    /// decode, its epoch, the epoch's record and set, membership, a key
+    /// already caught, then both signatures as one batch.
+    fn evidence(&mut self, body: &[u8], now: u64) -> ExchangeReceipt {
+        let (evidence, member, total) = match self.check_evidence(body, now) {
+            Ok(checked) => checked,
+            Err(receipt) => return receipt,
+        };
+        let (amount, rate_ppb) = self.state.catch(
+            member.id,
+            evidence.epoch,
+            member.voting_power.get(),
+            total,
+            now,
+        );
+        ExchangeReceipt::Evidence(EvidenceOutcome::Slashed { amount, rate_ppb })
+    }
+
+    /// What executing evidence `body` at block time `now` would refuse it
+    /// for, without executing it (D-221: the node's admission): `Ok` with
+    /// the evidence, the offender's entry and its epoch's total power when
+    /// it would catch someone.
+    ///
+    /// # Errors
+    ///
+    /// The receipt it would get instead.
+    pub fn check_evidence(
+        &self,
+        body: &[u8],
+        now: u64,
+    ) -> Result<(Evidence, sagittarius_types::ValidatorEntry, u64), ExchangeReceipt> {
+        if !self.context.is_v5() {
+            return Err(ExchangeReceipt::Malformed);
+        }
+        let Some(system) = &self.system else {
+            return Err(ExchangeReceipt::Malformed);
+        };
+        let wire = Wire::with_epochs(
+            self.context.protocol_version(),
+            self.limits,
+            system.epoch_length(),
+        );
+        if body.len() > usize::try_from(self.limits.max_tx_bytes).unwrap_or(usize::MAX) {
+            return Err(ExchangeReceipt::Malformed);
+        }
+        let Ok(evidence) = decode_exact_with::<Evidence>(body, &wire) else {
+            return Err(ExchangeReceipt::Malformed);
+        };
+        let ids = HashedIds(&self.hasher);
+        if evidence.check(&ids, &self.verifier).is_err() {
+            return Err(ExchangeReceipt::Malformed);
+        }
+        let refuse = |o| Err(ExchangeReceipt::Evidence(o));
+        if evidence.epoch > system.epoch() {
+            return refuse(EvidenceOutcome::UnknownEpoch);
+        }
+        let window = self.config.bonding().map_or(0, |b| b.evidence_window_ms);
+        let Some(times) = self.state.epoch_times(evidence.epoch).copied() else {
+            return refuse(EvidenceOutcome::TooOld);
+        };
+        if times.ended_at != 0 && now.saturating_sub(times.ended_at) > window {
+            return refuse(EvidenceOutcome::TooOld);
+        }
+        if evidence.set_hash(&self.hasher) != times.set_hash {
+            return refuse(EvidenceOutcome::WrongSet);
+        }
+        let Some(member) = evidence.member().copied() else {
+            return refuse(EvidenceOutcome::NotMember);
+        };
+        if self.state.is_caught(&member.id) {
+            return refuse(EvidenceOutcome::AlreadyCaught);
+        }
+        if !evidence.verify(self.context, &self.verifier) {
+            return Err(ExchangeReceipt::BadSignature);
+        }
+        Ok((evidence, member, times.total_power))
+    }
+
+    /// After the boundary block of `epoch` (version 5, D-219, D-220): the
+    /// epoch ends, and the set that takes over drops caught keys and members
+    /// below the minimum bond.
+    fn close_epoch(&mut self, epoch: EpochNumber, now: u64) -> Result<(), ExecutionError> {
+        let Some(system) = &mut self.system else {
+            return Ok(());
+        };
+        let members: Vec<_> = system.current().iter().map(|v| v.id).collect();
+        self.state.close_epoch(epoch, now, &members);
+        let min_bond = self.config.bonding().map_or(0, |b| b.min_bond);
+        let next = system.next_validators().to_vec();
+        let kept: Vec<_> = next
+            .iter()
+            .filter(|v| !self.state.is_caught(&v.id) && self.state.bonded(&v.id) >= min_bond)
+            .copied()
+            .collect();
+        if kept.is_empty() {
+            return Err(ExecutionError::NoValidators { epoch: epoch.get() });
+        }
+        if kept.len() != next.len() {
+            system.set_next(&self.hasher, kept);
+        }
+        self.state.commit(&self.hasher);
+        Ok(())
+    }
+}
+
 fn nonce_receipt(expected: u64, got: u64) -> ExchangeReceipt {
     if got < expected {
         ExchangeReceipt::StaleNonce { expected, got }
@@ -423,7 +612,9 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
             .state
             .split_first()
             .ok_or(ExecutionError::BadSnapshot("empty snapshot"))?;
-        let expected = if self.context.is_v4() {
+        let expected = if self.context.is_v5() {
+            crate::exchange::SNAPSHOT_VERSION_STAKE
+        } else if self.context.is_v4() {
             crate::exchange::SNAPSHOT_VERSION_AGENTS
         } else {
             crate::exchange::SNAPSHOT_VERSION_SYSTEM
@@ -436,7 +627,9 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
         // Agent names are the snapshot's only byte strings (D-212).
         let max_bytes = u32::try_from(crate::wallet::MAX_NAME).expect("a short name");
         let mut reader = Reader::new(rest, DecodeLimits::new(max_bytes, u32::MAX));
-        let state = if self.context.is_v4() {
+        let state = if self.context.is_v5() {
+            Exchange::decode_with_stake(self.config.clone(), &self.hasher, &mut reader)
+        } else if self.context.is_v4() {
             Exchange::decode_with_agents(self.config.clone(), &self.hasher, &mut reader)
         } else {
             Exchange::decode_contents(self.config.clone(), &self.hasher, &mut reader)
@@ -452,6 +645,41 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
             ));
         }
         Ok((state, Some(restored)))
+    }
+}
+
+impl<H: Hasher, V: Verifier, W: WalletVerifier> ExchangeExecutor<H, V, W> {
+    /// Enters the epoch of the block at `height`, at block time `now`;
+    /// D-220: on version 5 a new epoch's record is written, and records
+    /// past the evidence window go.
+    fn enter(&mut self, height: Height, now: u64) {
+        let Some(system) = &mut self.system else {
+            return;
+        };
+        let before = system.epoch();
+        system.enter(&self.hasher, height);
+        if self.context.is_v5() {
+            if system.epoch() != before {
+                let hash = entries_hash(&self.hasher, system.epoch(), system.current());
+                self.state
+                    .open_epoch(system.epoch(), hash, total_power(system.current()));
+            }
+            self.state.prune_epochs(now);
+        }
+    }
+
+    /// A set-change entry's receipt (D-162); D-219: on version 5 a caught
+    /// key may never return.
+    fn set_change(&mut self, body: &[u8]) -> ExchangeReceipt {
+        let Some(system) = &mut self.system else {
+            return ExchangeReceipt::Malformed;
+        };
+        let state = &self.state;
+        let v5 = self.context.is_v5();
+        let removed = |id: &sagittarius_types::ValidatorId| v5 && state.is_caught(id);
+        system
+            .apply_set_change_removing(body, &self.context, &self.hasher, &self.verifier, &removed)
+            .map_or(ExchangeReceipt::Malformed, ExchangeReceipt::SetChange)
     }
 }
 
@@ -479,9 +707,8 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H,
                 found: block.height(),
             });
         }
-        if let Some(system) = &mut self.system {
-            system.enter(&self.hasher, block.height());
-        }
+        let now = block.timestamp().map_or(0, sagittarius_types::Millis::get);
+        self.enter(block.height(), now);
         let mut admitted = Vec::new();
         let mut slots = Vec::new();
         let entries = block.payload().transactions();
@@ -494,20 +721,21 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H,
             &self.verifier,
         );
         let mut agents = self.check_agents(entries).into_iter();
-        // Version 4 expiry runs on the block's own time (D-138, D-212).
-        let now = block.timestamp().map_or(0, sagittarius_types::Millis::get);
+        // Version 4 expiry and version 5 evidence run on the block's own time
+        // (D-138, D-212, D-220).
         for (index, (entry, checked)) in entries.iter().zip(checked).enumerate() {
             let agent = agents.next().flatten();
-            if let (Some(body), Some(system)) =
-                (set_change_body(entry, &self.context), &mut self.system)
+            if let Some(body) = set_change_body(entry, &self.context)
+                && self.system.is_some()
             {
-                let receipt = system
-                    .apply_set_change(body, &self.context, &self.hasher, &self.verifier)
-                    .map_or(ExchangeReceipt::Malformed, ExchangeReceipt::SetChange);
-                slots.push(Slot::Done(receipt));
+                slots.push(Slot::Done(self.set_change(body)));
                 continue;
             }
             let admitted_entry = match entry.split_first() {
+                Some((&ENTRY_EVIDENCE, body)) if self.context.is_v5() => {
+                    slots.push(Slot::Done(self.evidence(body, now)));
+                    continue;
+                }
                 Some((&ENTRY_WALLET_ACTION, body)) if self.context.is_v4() => {
                     slots.push(Slot::Done(self.wallet_action(body, now)));
                     continue;
@@ -535,6 +763,16 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H,
             .into_iter()
             .map(Some)
             .collect();
+        // D-220: the boundary block closes its epoch.
+        if self.context.is_v5()
+            && let Some(system) = &self.system
+            && system
+                .boundary_set_hash(&self.hasher, block.height())
+                .is_some()
+        {
+            let epoch = system.epoch();
+            self.close_epoch(epoch, now)?;
+        }
         let receipts = slots
             .into_iter()
             .map(|slot| {
@@ -572,6 +810,16 @@ impl<H: Hasher, V: Verifier, W: WalletVerifier> Executor for ExchangeExecutor<H,
                 Some(system) if !self.context.is_v4() => {
                     let mut out = vec![crate::exchange::SNAPSHOT_VERSION_SYSTEM];
                     self.state.encode_contents(&mut out);
+                    system.encode_section(&mut out);
+                    out
+                }
+                // D-220: the contents, the agents, the stake, then the system
+                // section.
+                Some(system) if self.context.is_v5() => {
+                    let mut out = vec![crate::exchange::SNAPSHOT_VERSION_STAKE];
+                    self.state.encode_contents(&mut out);
+                    self.state.encode_agents(&mut out);
+                    self.state.encode_stake(&mut out);
                     system.encode_section(&mut out);
                     out
                 }

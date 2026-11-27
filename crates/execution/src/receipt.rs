@@ -138,7 +138,7 @@ mod tests {
             [5, 4]
         );
         assert!(Receipt::from_bytes(&[5]).is_err());
-        assert!(Receipt::from_bytes(&[5, 6]).is_err());
+        assert!(Receipt::from_bytes(&[5, 7]).is_err());
         assert!(Receipt::from_bytes(&[6]).is_err());
         assert!(Receipt::from_bytes(&[0, 0]).is_err());
         assert!(Receipt::from_bytes(&[1, 0]).is_err());

@@ -73,6 +73,7 @@ fn exchange() -> ExchangeGenesis {
         ],
         fee_account: account(0x0F),
         faucet: None,
+        bonding: None,
     }
 }
 

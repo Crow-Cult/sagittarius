@@ -22,6 +22,8 @@ pub const FAST: Timing = Timing {
     cap_ms: 2_000,
 };
 pub const WAIT: Duration = Duration::from_secs(60);
+/// The bond asset of [`Cluster::exchange_v5`].
+pub const STAKE: sagittarius_orderbook::AssetId = sagittarius_orderbook::AssetId(2);
 
 pub struct TempDir(pub PathBuf);
 
@@ -129,6 +131,61 @@ impl Cluster {
             Some(4),
         );
         Self::with_network(net, n, tag)
+    }
+
+    /// E9.3 (D-220): `n` validators of a protocol version 5 exchange, each
+    /// bonded `bond` of [`STAKE`] in genesis, with an evidence window of a
+    /// minute of block time.
+    pub fn exchange_v5(n: usize, tag: &str, bond: u64) -> Self {
+        use sagittarius_crypto::Blake3Hasher;
+        use sagittarius_orderbook::{BondGenesis, Bonding, GenesisStake};
+        use sagittarius_types::{AccountId, Digest, HashedIds, ValidatorIdScheme};
+        let mut ids: Vec<_> = (1..=n)
+            .map(|seed| {
+                let key = sagittarius_testkit::signer(u8::try_from(seed).unwrap()).public_key();
+                HashedIds(&Blake3Hasher).validator_id(&key)
+            })
+            .collect();
+        ids.sort();
+        let mut exchange = sagittarius_orderbook::ExchangeGenesis::devnet([], 0, None);
+        exchange.assets.push(sagittarius_orderbook::Asset {
+            id: STAKE,
+            symbol: b"STAKE".to_vec(),
+            decimals: 0,
+        });
+        exchange.bonding = Some(BondGenesis {
+            bonding: Bonding {
+                asset: STAKE,
+                min_bond: 1_000,
+                evidence_window_ms: 60_000,
+                unbonding_ms: 120_000,
+            },
+            validators: ids
+                .iter()
+                .map(|&validator| GenesisStake {
+                    validator,
+                    operator: AccountId::new(Digest::new([0x0B; 32])),
+                    bond,
+                })
+                .collect(),
+        });
+        let net = TestNetwork::with_version(
+            &vec![1; n],
+            FAST,
+            ProtocolLimits::DEFAULT,
+            sagittarius_config::Application::Exchange(exchange),
+            Some(5),
+        );
+        Self::with_network(net, n, tag)
+    }
+
+    /// The stopped node `i`'s block store.
+    pub fn store(
+        &self,
+        i: usize,
+    ) -> BlockDb<sagittarius_crypto::Blake3Hasher, sagittarius_crypto::Ed25519Verifier> {
+        let dir = DataDir::open(&self.dirs[i].0, self.net.context()).unwrap();
+        BlockDb::open(&dir.blocks_path(), self.net.block_validator()).unwrap()
     }
 
     /// `n` key-value validators on a protocol version 2 chain with epoch

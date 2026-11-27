@@ -4,6 +4,9 @@
 //! ExchangeGenesis = Vec<Asset> ‖ Vec<Market>
 //!                 ‖ Vec<account [32] ‖ asset u32 ‖ amount u64>   (strictly ascending)
 //!                 ‖ fee_account [32] ‖ faucet Option<public key [32]>
+//! ExchangeGenesis v5 = ExchangeGenesis ‖ BondGenesis                    (D-220)
+//! BondGenesis     = bond_asset u32 ‖ min_bond u64 ‖ evidence_window_ms u64 ‖ unbonding_ms u64
+//!                 ‖ Vec<validator [32] ‖ operator [32] ‖ bond u64>   (IDs strictly ascending)
 //! ```
 //!
 //! It is carried by a protocol version 1 genesis config after the tag
@@ -12,11 +15,12 @@
 use std::fmt;
 
 use sagittarius_types::{
-    AccountId, Decode, DecodeError, Encode, Hasher, PublicKeyBytes, Reader, account_id,
+    AccountId, Decode, DecodeError, Encode, Hasher, PROTOCOL_V5, PublicKeyBytes, Reader,
+    ValidatorId, account_id,
 };
 
-use crate::config::{Asset, Config, ConfigError, MAX_SYMBOL, Market};
-use crate::exchange::Exchange;
+use crate::config::{Asset, Bonding, Config, ConfigError, MAX_SYMBOL, Market};
+use crate::exchange::{Exchange, GenesisStake};
 use crate::types::{AssetId, Limits, MarketId};
 
 /// The devnet assets and market (D-125).
@@ -59,6 +63,77 @@ pub struct ExchangeGenesis {
     pub fee_account: AccountId,
     /// The key whose account may mint (D-116); `None` disables minting.
     pub faucet: Option<PublicKeyBytes>,
+    /// Protocol version 5's bonds (D-217, D-220); `None` before.
+    pub bonding: Option<BondGenesis>,
+}
+
+/// Genesis's bond section (D-220).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BondGenesis {
+    pub bonding: Bonding,
+    /// Every genesis validator, registered and bonded, IDs ascending.
+    pub validators: Vec<GenesisStake>,
+}
+
+impl Encode for GenesisStake {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.validator.encode(out);
+        self.operator.encode(out);
+        self.bond.encode(out);
+    }
+}
+
+impl Decode for GenesisStake {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            validator: ValidatorId::decode(reader)?,
+            operator: AccountId::decode(reader)?,
+            bond: u64::decode(reader)?,
+        })
+    }
+}
+
+impl Encode for BondGenesis {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.bonding.asset.encode(out);
+        self.bonding.min_bond.encode(out);
+        self.bonding.evidence_window_ms.encode(out);
+        self.bonding.unbonding_ms.encode(out);
+        self.validators.encode(out);
+    }
+}
+
+impl Decode for BondGenesis {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            bonding: Bonding {
+                asset: AssetId::decode(reader)?,
+                min_bond: u64::decode(reader)?,
+                evidence_window_ms: u64::decode(reader)?,
+                unbonding_ms: u64::decode(reader)?,
+            },
+            validators: Vec::decode(reader)?,
+        })
+    }
+}
+
+impl BondGenesis {
+    /// Exactly `genesis_validators` (IDs ascending), each bonded at least the
+    /// minimum (D-217).
+    pub fn check(&self, genesis_validators: &[ValidatorId]) -> Result<(), GenesisError> {
+        let ids: Vec<ValidatorId> = self.validators.iter().map(|s| s.validator).collect();
+        if ids != genesis_validators {
+            return Err(GenesisError::Bonds("not exactly the genesis validators"));
+        }
+        if self
+            .validators
+            .iter()
+            .any(|s| s.bond < self.bonding.min_bond)
+        {
+            return Err(GenesisError::Bonds("a bond below the minimum"));
+        }
+        Ok(())
+    }
 }
 
 /// The longest byte string an exchange genesis holds: an asset symbol.
@@ -69,6 +144,8 @@ const _: () = assert!(GENESIS_MAX_BYTES as usize == MAX_SYMBOL);
 pub enum GenesisError {
     Config(ConfigError),
     Balances(&'static str),
+    /// Version 5's bond section (D-220).
+    Bonds(&'static str),
 }
 
 impl fmt::Display for GenesisError {
@@ -76,6 +153,7 @@ impl fmt::Display for GenesisError {
         match self {
             Self::Config(e) => write!(f, "exchange config: {e}"),
             Self::Balances(why) => write!(f, "exchange genesis balances: {why}"),
+            Self::Bonds(why) => write!(f, "exchange genesis bonds: {why}"),
         }
     }
 }
@@ -132,19 +210,24 @@ impl ExchangeGenesis {
             balances,
             fee_account: AccountId::new(sagittarius_types::Digest::new([0xFE; 32])),
             faucet,
+            bonding: None,
         }
     }
 
     /// The engine's configuration, with the D-118 limits.
     pub fn config(&self, hasher: &impl Hasher) -> Result<Config, GenesisError> {
-        Config::new(
+        let config = Config::new(
             self.assets.clone(),
             self.markets.clone(),
             self.fee_account,
             self.faucet.map(|key| account_id(hasher, &key)),
             Limits::D118,
         )
-        .map_err(GenesisError::Config)
+        .map_err(GenesisError::Config)?;
+        match &self.bonding {
+            None => Ok(config),
+            Some(b) => config.with_bonding(b.bonding).map_err(GenesisError::Config),
+        }
     }
 
     /// The state at height 0: the genesis balances, nothing else.
@@ -154,10 +237,39 @@ impl ExchangeGenesis {
             .iter()
             .map(|b| (b.account, b.asset, b.amount))
             .collect();
-        Exchange::genesis(self.config(hasher)?, hasher, &balances).map_err(|e| match e {
-            DecodeError::Invalid(why) => GenesisError::Balances(why),
-            _ => GenesisError::Balances("not canonical"),
-        })
+        let mut exchange =
+            Exchange::genesis(self.config(hasher)?, hasher, &balances).map_err(|e| match e {
+                DecodeError::Invalid(why) => GenesisError::Balances(why),
+                _ => GenesisError::Balances("not canonical"),
+            })?;
+        if let Some(b) = &self.bonding {
+            if !b
+                .validators
+                .windows(2)
+                .all(|w| w[0].validator < w[1].validator)
+            {
+                return Err(GenesisError::Bonds("validators not strictly ascending"));
+            }
+            exchange
+                .genesis_stake(&b.validators)
+                .map_err(|_| GenesisError::Bonds("supply exceeds u64"))?;
+            exchange.commit(hasher);
+        }
+        Ok(exchange)
+    }
+
+    /// Decodes the section of a genesis of `protocol_version`: from version
+    /// 5 it ends with the bond section (D-220).
+    ///
+    /// # Errors
+    ///
+    /// As [`Decode`].
+    pub fn decode_for(reader: &mut Reader<'_>, protocol_version: u16) -> Result<Self, DecodeError> {
+        let mut genesis = Self::decode(reader)?;
+        if protocol_version >= PROTOCOL_V5 {
+            genesis.bonding = Some(BondGenesis::decode(reader)?);
+        }
+        Ok(genesis)
     }
 }
 
@@ -168,6 +280,9 @@ impl Encode for ExchangeGenesis {
         self.balances.encode(out);
         self.fee_account.encode(out);
         self.faucet.encode(out);
+        if let Some(b) = &self.bonding {
+            b.encode(out);
+        }
     }
 }
 
@@ -179,6 +294,7 @@ impl Decode for ExchangeGenesis {
             balances: Vec::decode(reader)?,
             fee_account: AccountId::decode(reader)?,
             faucet: Option::decode(reader)?,
+            bonding: None,
         })
     }
 }

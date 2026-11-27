@@ -14,6 +14,7 @@ pub mod context;
 pub mod domain;
 pub mod entry;
 pub mod epoch;
+pub mod evidence;
 pub mod interfaces;
 pub mod message;
 pub mod params;
@@ -40,10 +41,16 @@ pub use cert::{
     Vote,
 };
 pub use codec::{Decode, DecodeError, DecodeLimits, Encode, Reader, decode_exact, encode_bytes};
-pub use context::{PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_V4, PROTOCOL_VERSION, ProtocolContext};
+pub use context::{
+    PROTOCOL_V2, PROTOCOL_V3, PROTOCOL_V4, PROTOCOL_V5, PROTOCOL_VERSION, ProtocolContext,
+};
 pub use domain::Domain;
 pub use entry::{EntryRules, Identified, Lane};
 pub use epoch::{EpochRecord, SetChange, SetChangeStatement, entries_hash};
+pub use evidence::{
+    ClaimBody, ClaimOrBlock, ENTRY_EVIDENCE, ENTRY_REGISTRATION, Evidence, EvidenceError, Offence,
+    Slot,
+};
 pub use interfaces::{
     BlockStore, CommitProof, ExecutionResult, Executor, ExecutorSnapshot, SafetyJournal,
 };

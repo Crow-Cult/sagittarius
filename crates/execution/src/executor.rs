@@ -22,6 +22,9 @@ pub enum ExecutionError {
     Conflict { height: Height },
     /// A snapshot that does not decode or whose root does not recompute.
     BadSnapshot(&'static str),
+    /// Version 5 (D-219): at the boundary of `epoch` every member was caught
+    /// or under-bonded, so no set can take over. The chain halts there.
+    NoValidators { epoch: u64 },
 }
 
 impl fmt::Display for ExecutionError {
@@ -34,6 +37,10 @@ impl fmt::Display for ExecutionError {
                 write!(f, "a different block is already applied at {height}")
             }
             Self::BadSnapshot(why) => write!(f, "executor snapshot refused: {why}"),
+            Self::NoValidators { epoch } => write!(
+                f,
+                "no validator is left for the epoch after {epoch}: every member was caught or under-bonded"
+            ),
         }
     }
 }

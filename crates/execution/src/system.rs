@@ -50,16 +50,20 @@ pub enum SetChangeOutcome {
     NoQuorum,
     /// A signature does not verify.
     BadSignature,
+    /// It names a key caught by evidence, removed for good (version 5,
+    /// D-219); checked after `InvalidSet`.
+    RemovedKey,
 }
 
 impl SetChangeOutcome {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Pending,
         Self::WrongEpoch,
         Self::AlreadyPending,
         Self::InvalidSet,
         Self::NoQuorum,
         Self::BadSignature,
+        Self::RemovedKey,
     ];
 
     pub fn name(self) -> &'static str {
@@ -70,6 +74,7 @@ impl SetChangeOutcome {
             Self::InvalidSet => "invalid-set",
             Self::NoQuorum => "no-quorum",
             Self::BadSignature => "bad-signature",
+            Self::RemovedKey => "removed-key",
         }
     }
 }
@@ -255,9 +260,27 @@ impl SystemState {
         hasher: &impl Hasher,
         verifier: &impl Verifier,
     ) -> Result<SetChangeOutcome, DecodeError> {
+        self.apply_set_change_removing(body, context, hasher, verifier, &|_| false)
+    }
+
+    /// [`SystemState::apply_set_change`] on a version 5 chain, where a set
+    /// naming a key `removed` says was caught is refused (`RemovedKey`,
+    /// D-219).
+    ///
+    /// # Errors
+    ///
+    /// If `body` is not one canonical [`SetChange`].
+    pub fn apply_set_change_removing(
+        &mut self,
+        body: &[u8],
+        context: &ProtocolContext,
+        hasher: &impl Hasher,
+        verifier: &impl Verifier,
+        removed: &dyn Fn(&sagittarius_types::ValidatorId) -> bool,
+    ) -> Result<SetChangeOutcome, DecodeError> {
         let change: SetChange = decode_exact(body, DecodeLimits::new(0, 0))?;
         Ok(self
-            .check(&change, context, hasher, verifier)
+            .check(&change, context, hasher, verifier, removed)
             .unwrap_or_else(|| {
                 let next = self.next_epoch();
                 self.acc
@@ -280,8 +303,38 @@ impl SystemState {
         hasher: &impl Hasher,
         verifier: &impl Verifier,
     ) -> Result<Option<SetChangeOutcome>, DecodeError> {
+        self.check_set_change_removing(body, context, hasher, verifier, &|_| false)
+    }
+
+    /// [`SystemState::check_set_change`] on a version 5 chain (D-219).
+    ///
+    /// # Errors
+    ///
+    /// If `body` is not one canonical [`SetChange`].
+    pub fn check_set_change_removing(
+        &self,
+        body: &[u8],
+        context: &ProtocolContext,
+        hasher: &impl Hasher,
+        verifier: &impl Verifier,
+        removed: &dyn Fn(&sagittarius_types::ValidatorId) -> bool,
+    ) -> Result<Option<SetChangeOutcome>, DecodeError> {
         let change: SetChange = decode_exact(body, DecodeLimits::new(0, 0))?;
-        Ok(self.check(&change, context, hasher, verifier))
+        Ok(self.check(&change, context, hasher, verifier, removed))
+    }
+
+    /// At the boundary block (version 5, D-219, D-220): the set that takes
+    /// over becomes `validators`, which the caller filtered from
+    /// [`SystemState::next_validators`].
+    pub fn set_next(&mut self, hasher: &impl Hasher, validators: Vec<ValidatorEntry>) {
+        let next = self.next_epoch();
+        if let Some(pending) = &self.pending {
+            self.acc
+                .remove(hasher, &set_element(PENDING_SET, next, pending));
+        }
+        self.acc
+            .add(hasher, &set_element(PENDING_SET, next, &validators));
+        self.pending = Some(validators);
     }
 
     /// The refusal for `change`, if any.
@@ -291,6 +344,7 @@ impl SystemState {
         context: &ProtocolContext,
         hasher: &impl Hasher,
         verifier: &impl Verifier,
+        removed: &dyn Fn(&sagittarius_types::ValidatorId) -> bool,
     ) -> Option<SetChangeOutcome> {
         if change.next_epoch != self.next_epoch() {
             return Some(SetChangeOutcome::WrongEpoch);
@@ -306,6 +360,9 @@ impl SystemState {
                 .any(|v| verifier.check_key(&v.public_key).is_err())
         {
             return Some(SetChangeOutcome::InvalidSet);
+        }
+        if change.validators.iter().any(|v| removed(&v.id)) {
+            return Some(SetChangeOutcome::RemovedKey);
         }
         let Ok(current) = ValidatorSet::try_new(self.epoch, self.current.clone(), &ids) else {
             return Some(SetChangeOutcome::NoQuorum);
@@ -408,6 +465,6 @@ mod tests {
                 Ok(*outcome)
             );
         }
-        assert!(decode_exact::<SetChangeOutcome>(&[6], DecodeLimits::new(0, 0)).is_err());
+        assert!(decode_exact::<SetChangeOutcome>(&[7], DecodeLimits::new(0, 0)).is_err());
     }
 }

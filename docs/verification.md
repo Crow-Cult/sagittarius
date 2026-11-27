@@ -1157,7 +1157,7 @@ survived the first run, when no test showed a cut history; the "≥" test was ad
 | Agents trade only, for their account, for 30 days by block time | `orderbook/tests/wallets::agents_expire_by_block_time_and_trade_only_for_their_account`: the order is the wallet account's and another agent of it cancels it; a mint `NotPermitted`; valid at `t + 30 days − 1 ms`, `Expired` at `t + 30 days`, nothing advanced. |
 | Re-approval starts fresh; replays stay dead | `orderbook/tests/wallets::re_approval_starts_fresh_and_old_transactions_stay_dead`: a transaction under a revoked approval is `OtherApproval` after re-approval; a used wallet action is `StaleNonce`; revoking an unknown agent `UnknownAgent`; a gapped agent nonce `GappedNonce`; a live, used agent re-approved gets a fresh record (nonce 0, a new expiry) and its next transaction under the old approval is `OtherApproval`. |
 | At most 8 live agents; expired ones make room | `orderbook/tests/wallets::an_account_holds_at_most_8_live_agents_and_expired_ones_make_room` (a ninth `TooManyAgents`, re-approving one already there allowed; after expiry a new one prunes them; both commitments recompute; the audit passes). |
-| Keys that cannot verify, and wallet entries before version 4, do not decode | `orderbook/tests/wallets::keys_that_cannot_verify_do_not_decode` (a small-order agent key, a truncated entry: `Malformed`, nothing advances); `orderbook/tests/wallets::before_version_4_wallet_entries_are_malformed`; `config::genesis::tests::rejects_each_class_of_invalid_genesis` (version 4 needs the exchange; 5 is unsupported). |
+| Keys that cannot verify, and wallet entries before version 4, do not decode | `orderbook/tests/wallets::keys_that_cannot_verify_do_not_decode` (a small-order agent key, a truncated entry: `Malformed`, nothing advances); `orderbook/tests/wallets::before_version_4_wallet_entries_are_malformed`; `config::genesis::tests::rejects_each_class_of_invalid_genesis` (version 4 needs the exchange; the version after the newest is unsupported). |
 | Version 4 snapshots carry the agents | `orderbook/tests/wallets::snapshots_carry_the_agents_and_restore_the_same_root`: format `0x05`, restored root and agents equal, the version 3 format and a tampered agent refused. Found by this test: the snapshot reader capped byte strings at 0 bytes, so a snapshot with agent names did not restore; it now allows the 32-byte names. |
 
 Mutants, 16, each caught: expired agents never pruned, a ninth agent allowed, an agent acting
@@ -1255,6 +1255,37 @@ epoch boundary, and did not advance. Its logs were not kept. Two later full runs
 passed, as did a probe that restarted a validator and approved agents just before three
 boundaries (each crossed in about 0.4 s). Recorded as open, unexplained.
 
+
+## M9 coverage
+
+### Evidence caught and slashed (E9.3)
+
+| Requirement | Evidence |
+| --- | --- |
+| Rust agrees with the independent reference on every accountability vector (D-220) | `orderbook/tests/accountability::rust_matches_the_accountability_vectors`: the version 5 genesis, its chain ID and bond section; the four kinds of evidence decoded, re-encoded, checked and verified against epoch 3's set, and rebuilt from their two statements in either order; every refusal where the spec puts it; receipts `0x09` and set-change outcome 6; every state element's key and two leaves. |
+| Evidence is caught at the correlated rate, raised by later evidence, and burnt (D-219) | `orderbook/tests/accountability::evidence_is_caught_slashed_at_the_correlated_rate_and_burnt` on a version 5 chain: one offender at the floor, then accomplices whose evidence raises every frozen rate, the supply falling by exactly what is slashed; a second offence by a caught key `AlreadyCaught`. |
+| The floor, freezing across epochs, and rates that never fall (D-219, D-220) | `orderbook/tests/accountability::a_lone_small_offender_pays_the_floor` (power 1 of 100: 5%, not 3%); `orderbook/tests/accountability::frozen_offenders_are_raised_across_epochs_and_rates_never_fall`: an offender of epoch 0, removed at the boundary with its bond above the minimum (so for being caught); one of epoch 1 caught exactly the window after the first's offence, both counted and the first, still frozen, raised to the same rate; when epoch 1 ends the second's offence dates from that end, more than the window after the first's, and its rate stays. |
+| Every refusal, in order (D-220) | `orderbook/tests/accountability::every_refusal_comes_in_order`: a future epoch, another set, a non-member, a forged signature, malformed; evidence exactly the window after its epoch's end accepted, a millisecond later too old. |
+| Caught keys leave the next set for good; with none left the chain halts (D-219) | `orderbook/tests/accountability::a_caught_key_leaves_the_next_set_for_good` (the boundary claim names the set without it; a set change naming it `RemovedKey`); `orderbook/tests/accountability::with_every_member_caught_the_chain_halts_at_the_boundary`; `orderbook/tests/accountability::before_version_5_evidence_is_malformed_and_genesis_refuses_bonds`. |
+| A node catches a double vote, persists the evidence before acting on it, and the offender is slashed and removed on every node (D-218, D-221: the verification review's required case) | `node/tests/accountability::an_equivocating_validator_is_caught_slashed_and_removed_at_the_boundary`, five validators on a version 5 chain, one a bare transport: alone (no quorum), node 0 receives a vote in the rogue's name it never signed, then the rogue's two conflicting votes, and validator 1's conflicting votes relayed by the rogue; it catches the rogue only, once, and writes the evidence to its store; restarted, it holds it again; two more validators get it by gossip alone; `POST /entry` knows it, `GET /tx/{id}` says pending, a forgery is refused off the loop and another epoch's set by execution's checks; with a quorum it commits on every node as `slashed`, 6,000 of 10,000 at 600,000,000 ppb; the store forgets it; at height 1,010 every node's replay shows the key caught, its bond cut, 6,000 burnt and epoch 1's set without it. |
+| The detector and the pool are bounded | `node::evidence::tests::the_detector_reports_a_second_different_statement_for_a_slot`; `node::evidence::tests::each_signer_keeps_only_its_share_and_old_epochs_are_pruned`; `node::evidence::tests::the_pool_holds_one_per_offender_and_at_most_max`. |
+| No honest node signs two state claims for one slot (D-221) | `node/tests/accountability::a_node_refuses_a_state_claim_that_conflicts_with_one_it_signed`: a node whose journal holds another claim for height 20 refuses to sign there and signs nothing after, while the chain certifies on; its journal holds height 10's claims and none from 30. |
+
+Mutants, 28, each caught. In the node, 17: detected evidence never admitted, not persisted,
+not reloaded, own evidence never gossiped, evidence entries not routed to the pool, evidence
+never proposed, committed evidence never pruned, a forged remembered statement not
+replaced, statements relayed by another member counted, gossiped evidence refused or
+unchecked off the loop, a second state claim signed, claims not journaled, signing going on
+after a refusal, a conflict not reported, a signer keeping one more than its share, and a
+65th entry in the pool. In execution, 11: rates allowed to fall, no 5% floor, the window's
+edge exclusive in the rate or in evidence's age, nothing staying frozen, the set hash, a
+caught key or the signatures not checked, a caught key kept in the next set or named by a
+set change, and a chain with no member left running on. Six survived the first run, all in
+execution: the Rust tests had no offender at the floor, none at either window edge, none
+caught across an epoch boundary, and their removed offender had lost its whole bond, so the
+minimum bond removed it anyway. Three tests were added or extended for them. One rule is
+not reachable yet: slashing unbonding funds after the bond, oldest first, needs Unbond
+(E9.4); E9.2's vectors cover it in Python.
 
 ## Simulator contract
 

@@ -8,6 +8,14 @@
 //! 0x04 ‖ market u32 ‖ OrderId ‖ owner [32] ‖ side u8 ‖ price u64 ‖ remaining u64
 //! 0x05 ‖ account [32] ‖ agent [32] ‖ approval u64 ‖ expires_at u64 ‖ nonce u64 ‖ name Bytes
 //!                                                                  (an agent, version 4)
+//! 0x06 ‖ validator [32] ‖ operator [32]                            (version 5, D-220)
+//! 0x07 ‖ validator [32] ‖ bonded u64
+//! 0x08 ‖ validator [32] ‖ requested_at u64 ‖ amount u64
+//! 0x09 ‖ validator [32] ‖ epoch u64 ‖ power u64 ‖ total u64 ‖ offence_time u64
+//!      ‖ base u64 ‖ rate_ppb u32 ‖ slashed u64
+//! 0x0A ‖ validator [32] ‖ served_until u64
+//! 0x0B ‖ asset u32 ‖ burnt u64
+//! 0x0C ‖ epoch u64 ‖ set_hash [32] ‖ total_power u64 ‖ ended_at u64
 //! ```
 
 use sagittarius_types::{AccountId, Encode, PublicKeyBytes, encode_bytes};
@@ -19,6 +27,13 @@ pub const BALANCE: u8 = 0x02;
 pub const SUPPLY: u8 = 0x03;
 pub const ORDER: u8 = 0x04;
 pub const AGENT: u8 = 0x05;
+pub const REGISTRATION: u8 = 0x06;
+pub const BOND: u8 = 0x07;
+pub const UNBONDING: u8 = 0x08;
+pub const CAUGHT: u8 = 0x09;
+pub const SERVED: u8 = 0x0A;
+pub const BURNT: u8 = 0x0B;
+pub const EPOCH: u8 = 0x0C;
 
 /// The identity prefix of an element, its key in the commitment version 2
 /// tree (D-202): the tag and what names the item, not what it holds.
@@ -34,11 +49,13 @@ pub const AGENT: u8 = 0x05;
 /// `None` if `element` is not one: an unknown tag, or nothing after the key.
 pub fn key(element: &[u8]) -> Option<&[u8]> {
     let len = match *element.first()? {
-        NONCE => 1 + 32,
+        NONCE | REGISTRATION | BOND | CAUGHT | SERVED => 1 + 32,
         BALANCE => 1 + 32 + 4,
-        SUPPLY => 1 + 4,
+        SUPPLY | BURNT => 1 + 4,
         ORDER => 1 + 4 + 14,
         AGENT => 1 + 32 + 32,
+        UNBONDING => 1 + 32 + 8,
+        EPOCH => 1 + 8,
         _ => return None,
     };
     (element.len() > len).then(|| &element[..len])
@@ -129,6 +146,24 @@ pub fn order(
     side.encode(&mut out);
     price.encode(&mut out);
     remaining.encode(&mut out);
+    out
+}
+
+/// Version 5 (D-220): the elements of stake, evidence and slashing, each
+/// `tag ‖ fields`.
+pub fn stake(tag: u8, fields: &[&dyn Encode]) -> Vec<u8> {
+    let mut out = vec![tag];
+    for f in fields {
+        f.encode(&mut out);
+    }
+    out
+}
+
+/// The key of a validator's element of kind `tag` (registration, bond,
+/// caught, served), whether or not it exists.
+pub fn validator_key(tag: u8, validator: &sagittarius_types::ValidatorId) -> Vec<u8> {
+    let mut out = vec![tag];
+    validator.encode(&mut out);
     out
 }
 

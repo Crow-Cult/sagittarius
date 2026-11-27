@@ -14,6 +14,7 @@ mod checkpoint_sync;
 pub mod client;
 pub mod config;
 pub mod entries;
+pub mod evidence;
 pub mod fetch;
 pub mod keys;
 pub mod preverify;

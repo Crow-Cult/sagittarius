@@ -310,6 +310,11 @@ impl Wire {
         self.protocol_version >= crate::context::PROTOCOL_V4
     }
 
+    /// Version 5 and later: evidence and registrations (D-220).
+    pub const fn is_v5(&self) -> bool {
+        self.protocol_version >= crate::context::PROTOCOL_V5
+    }
+
     pub fn decode_limits(&self) -> DecodeLimits {
         self.limits.decode_limits()
     }

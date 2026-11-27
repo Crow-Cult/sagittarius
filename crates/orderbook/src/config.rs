@@ -115,6 +115,9 @@ pub enum ConfigError {
     ZeroParameter(MarketId),
     FeeTooHigh(MarketId),
     ZeroLimit,
+    /// An unknown bond asset, a zero minimum or window, or unbonding no
+    /// longer than the evidence window (D-217, D-218).
+    Bonding,
 }
 
 impl fmt::Display for ConfigError {
@@ -128,6 +131,10 @@ impl fmt::Display for ConfigError {
             Self::ZeroParameter(m) => write!(f, "market {} has a zero lot, tick or minimum", m.0),
             Self::FeeTooHigh(m) => write!(f, "market {} fee above {MAX_FEE_BPS} bps", m.0),
             Self::ZeroLimit => write!(f, "a book limit is zero"),
+            Self::Bonding => write!(
+                f,
+                "bonding: an unknown asset, a zero minimum or window, or unbonding not longer than the evidence window"
+            ),
         }
     }
 }
@@ -142,6 +149,21 @@ pub struct Config {
     fee_account: AccountId,
     faucet: Option<AccountId>,
     limits: Limits,
+    /// Protocol version 5's bond parameters (D-217, D-218), from genesis.
+    bonding: Option<Bonding>,
+}
+
+/// What genesis fixes for bonds and slashing (D-217, D-218, D-220).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bonding {
+    /// The asset bonds are held in.
+    pub asset: AssetId,
+    /// A member with less bonded leaves the set at a boundary (D-217).
+    pub min_bond: u64,
+    /// W: how long, by block time, evidence is accepted (D-218).
+    pub evidence_window_ms: u64,
+    /// U: how long unbonding takes; more than W (D-218, D-220).
+    pub unbonding_ms: u64,
 }
 
 impl Config {
@@ -194,7 +216,28 @@ impl Config {
             fee_account,
             faucet,
             limits,
+            bonding: None,
         })
+    }
+
+    /// With protocol version 5's bonds (D-217): the asset must exist, the
+    /// minimum and the evidence window be positive, and unbonding take
+    /// longer than the window.
+    pub fn with_bonding(mut self, bonding: Bonding) -> Result<Self, ConfigError> {
+        if !self.assets.contains_key(&bonding.asset)
+            || bonding.min_bond == 0
+            || bonding.evidence_window_ms == 0
+            || bonding.unbonding_ms <= bonding.evidence_window_ms
+        {
+            return Err(ConfigError::Bonding);
+        }
+        self.bonding = Some(bonding);
+        Ok(self)
+    }
+
+    /// Version 5's bond parameters; `None` before version 5.
+    pub fn bonding(&self) -> Option<&Bonding> {
+        self.bonding.as_ref()
     }
 
     pub fn asset(&self, id: AssetId) -> Option<&Asset> {

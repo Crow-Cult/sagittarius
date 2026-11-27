@@ -183,6 +183,7 @@ fn compute() -> Vec<(&'static str, Vec<u8>)> {
         ],
         fee_account: fees,
         faucet: None,
+        bonding: None,
     };
     emit("ob_exchange_genesis", exchange.to_canonical_bytes());
     let net = TestNetwork::with_application(

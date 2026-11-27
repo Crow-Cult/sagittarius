@@ -98,6 +98,27 @@ impl<H: Hasher, V: Verifier> AppExecutor<H, V> {
         }
     }
 
+    /// D-221: what executing evidence `body` now would do, without doing it:
+    /// `Ok` with the offender's ID when it would catch someone, else why
+    /// not. `None` on the key-value application.
+    pub fn check_evidence(
+        &self,
+        body: &[u8],
+        now: u64,
+    ) -> Option<Result<sagittarius_types::ValidatorId, &'static str>> {
+        match self {
+            Self::KeyValue(_) => None,
+            Self::Exchange(e) => Some(
+                e.check_evidence(body, now)
+                    .map(|(_, member, _)| member.id)
+                    .map_err(|r| match r {
+                        sagittarius_orderbook::ExchangeReceipt::Evidence(o) => o.name(),
+                        other => other.kind(),
+                    }),
+            ),
+        }
+    }
+
     /// The order book, if this chain runs the exchange.
     pub fn exchange(&self) -> Option<&sagittarius_orderbook::Exchange> {
         match self {

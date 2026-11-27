@@ -168,11 +168,29 @@ impl Preverify {
 
     /// D-214: checks wallet actions and agent transactions on this thread,
     /// agent signatures as one batch into the cache (D-137), wallet
-    /// signatures one by one; returns how many do not decode or verify.
+    /// signatures one by one; D-221: evidence too, both its signatures as
+    /// a batch. Returns how many do not decode or verify.
     pub fn warm_entries(&self, entries: &[Vec<u8>]) -> usize {
         use crate::entries::WalletEntry;
         use sagittarius_orderbook::wallet::Wallet;
         use sagittarius_types::Verifier as _;
+        let (evidence, entries): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) = entries.iter().partition(|e| {
+            self.context.is_v5() && e.first() == Some(&sagittarius_types::ENTRY_EVIDENCE)
+        });
+        let ids = sagittarius_types::HashedIds(&Blake3Hasher);
+        let bad_evidence = evidence
+            .iter()
+            .filter(|e| {
+                !sagittarius_types::decode_exact_with::<sagittarius_types::Evidence>(
+                    &e[1..],
+                    &self.wire,
+                )
+                .is_ok_and(|ev| {
+                    ev.check(&ids, &self.verifier).is_ok()
+                        && ev.verify(self.context, &self.verifier)
+                })
+            })
+            .count();
         let decoded: Vec<Option<WalletEntry>> = entries
             .iter()
             .map(|e| WalletEntry::decode(e, &self.context, &self.limits))
@@ -190,12 +208,13 @@ impl Preverify {
             .zip(&preimages)
             .map(|(t, p)| t.check(p))
             .collect();
-        let mut bad = self
-            .verifier
-            .verify_batch(&checks)
-            .iter()
-            .filter(|a| a.is_err())
-            .count();
+        let mut bad = bad_evidence
+            + self
+                .verifier
+                .verify_batch(&checks)
+                .iter()
+                .filter(|a| a.is_err())
+                .count();
         for entry in &decoded {
             match entry {
                 None => bad += 1,

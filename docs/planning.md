@@ -40,7 +40,7 @@ decisions log.
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
 | W4 | Wallet connection: Ethereum and Solana first | Done (2026-11-27, D-209 to D-216) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided, E9.2 specified (2026-11-27, D-217 to D-220) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
+| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided, E9.2 specified, E9.3 catches and slashes (2026-11-27, D-217 to D-221) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
 | M10 | Token economics (after M9) | Planned (2026-11-26) | Supply, rewards and fees decided, documented with their assumptions and reviewed legally; rewards and fees distributed by rule and conserved, equal on every node |
 | M11 | Aggregate or threshold signatures (after M10) | Planned (2026-11-26) | Certificates of a new protocol version, verified by nodes and the browser, with golden vectors; certificate size and verification cost measured against the baseline |
@@ -188,7 +188,9 @@ In order, the work that unblocks the most:
     genesis-named asset from an operator account, beside D-149's set changes; conflicting
     votes, proposals and state claims are offences; evidence for 14 days of block time,
     unbonding 15; correlated slashing with a 5% floor, burnt; offenders removed for good.
-    E9.2 specified (D-220, protocol version 5, vectors). Next: E9.3, evidence in the node.
+    E9.2 specified (D-220, protocol version 5, vectors). E9.3 done (D-221): version 5
+    runs with genesis bonds; nodes catch, persist, gossip and propose evidence; execution
+    slashes, burns and removes. Next: E9.4, registration, bonding and unbonding.
 
 ---
 
@@ -1732,25 +1734,41 @@ whose checks give every vector the receipt its name claims and work each rule th
 eleven mutants of those checks, each caught. The Rust checks of the file come with E9.3
 and E9.4.
 
-### E9.3 Evidence in the node
+### E9.3 Evidence caught and slashed
 
-- [ ] The verification review's required case (2026-11-10): evidence that one validator
+Split on 2026-11-27 (D-221): E9.3 catches and slashes with bonds from genesis; E9.4 manages
+stake.
+
+- [x] The verification review's required case (2026-11-10): evidence that one validator
       signed two conflicting votes or proposals in one slot keeps both signed statements,
       verifies both signatures against that epoch's set, refuses identical statements and
       different slots, and is persisted before it is acted on; state claims likewise.
-- [ ] Nodes detect conflicting statements in what they receive, persist them, gossip the
-      evidence and propose it; submission by anyone; checks off the loop (D-107).
-- [ ] The honest side: the signing journal (D-04) covers every offence, state claims
-      included, across crashes and restarts.
+- [x] Nodes detect conflicting statements in what they receive (the current and previous
+      epoch, capped), persist the evidence, gossip it and propose it first; anyone may
+      submit it; gossiped evidence is checked off the loop (D-107, D-146).
+- [x] Execution: version 5 chains with genesis bonds; evidence caught at the correlated
+      rate, raised by later evidence, frozen and burnt; caught keys leave the set that
+      takes over and are refused for good; with no member left the chain halts; snapshots
+      carry the stake (format 6).
+- [x] The honest side: the signing journal (D-04) covers proposals and votes; a state-claim
+      journal, written before each claim is signed, refuses a second claim for one slot.
 
-### E9.4 Stake and slashing in execution
+Done (2026-11-27): [D-221](adr/D-221-nodes-catch-equivocation-hold-evidence-in-their-own-pool-and-journal-state-claims.md).
+`orderbook/tests/accountability` checks E9.2's vectors in Rust and runs the rules on
+version 5 chains; `node/tests/accountability` catches a double-voting validator end to end,
+through a restart, gossip, submission and commit, to its removal at the boundary, and
+shows the claim journal refusing. Found: a leader that sends different blocks to different
+validators is caught only where one node receives both proposals; E9.5 decides whether to
+relay them.
 
-- [ ] Registration, bond and unbond with the delay; the minimum bond at a boundary.
-- [ ] Slashing applied deterministically from committed evidence, at the correlated rate,
-      raised by later evidence, burnt; balances and the bond asset's supply conserved under
-      the rule; offenders and lapsed members leave the set that takes over; removed keys
-      refused for good.
-- [ ] Reads and proofs of bonds and offences; the SDK verifies them.
+### E9.4 Stake managed
+
+- [ ] Registration (an operator named once by the consensus key), Bond and Unbond from key
+      and wallet accounts, release after the delay once the validator has left the set
+      (D-220); the minimum bond at a boundary, reachable once Unbond exists.
+- [ ] Balances and the bond asset's supply conserved under bonding, unbonding, slashing and
+      release; the audit covers them.
+- [ ] Reads and proofs of registrations, bonds and offences; the SDK verifies them.
 
 ### E9.5 Verification and exit gate
 

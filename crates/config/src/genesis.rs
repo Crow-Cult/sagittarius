@@ -9,8 +9,8 @@ use sagittarius_orderbook::{
 use sagittarius_types::{
     BlockId, BlockValidator, CertVerifier, ChainId, Decode, DecodeError, DecodeLimits, Digest,
     Domain, Encode, EpochNumber, Height, LimitsError, MAX_VALIDATORS, PROTOCOL_V2, PROTOCOL_V3,
-    PROTOCOL_V4, PROTOCOL_VERSION, ProtocolContext, ProtocolLimits, PublicKeyBytes, Reader, Round,
-    Timing, TimingError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet,
+    PROTOCOL_V4, PROTOCOL_V5, PROTOCOL_VERSION, ProtocolContext, ProtocolLimits, PublicKeyBytes,
+    Reader, Round, Timing, TimingError, Validator, ValidatorEntry, ValidatorIdScheme, ValidatorSet,
     ValidatorSetError, Verifier, VotingPower, Wire, decode_exact, entries_hash, genesis_id,
 };
 
@@ -18,7 +18,7 @@ use sagittarius_types::{
 /// adds the application section (D-123), version 2 the epoch length, block
 /// timestamps and payload entry kinds (D-154), version 3 certificates of
 /// the state tree (D-203), on the exchange only.
-pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V4;
+pub const MAX_PROTOCOL_VERSION: u16 = PROTOCOL_V5;
 
 /// The default epoch length in blocks (D-150).
 pub const DEFAULT_EPOCH_LENGTH: u64 = 10_000;
@@ -97,6 +97,26 @@ impl GenesisConfig {
                 return Err(GenesisError::ApplicationNeedsVersion1);
             }
             Application::Exchange(exchange) => {
+                // D-220: version 5 exactly has the bond section, naming every
+                // genesis validator.
+                match &exchange.bonding {
+                    None if self.protocol_version >= PROTOCOL_V5 => {
+                        return Err(GenesisError::Exchange(ExchangeGenesisError::Bonds(
+                            "version 5 needs the bond section",
+                        )));
+                    }
+                    Some(_) if self.protocol_version < PROTOCOL_V5 => {
+                        return Err(GenesisError::Exchange(ExchangeGenesisError::Bonds(
+                            "bonds need version 5",
+                        )));
+                    }
+                    Some(bonds) => {
+                        let mut ids: Vec<_> = self.validators.iter().map(|v| v.id).collect();
+                        ids.sort();
+                        bonds.check(&ids).map_err(GenesisError::Exchange)?;
+                    }
+                    None => {}
+                }
                 exchange
                     .exchange(&Blake3Hasher)
                     .map_err(GenesisError::Exchange)?;
@@ -162,7 +182,7 @@ impl Decode for GenesisConfig {
         let application = if protocol_version > PROTOCOL_VERSION {
             match u8::decode(reader)? {
                 0 => Application::KeyValue,
-                1 => Application::Exchange(ExchangeGenesis::decode(reader)?),
+                1 => Application::Exchange(ExchangeGenesis::decode_for(reader, protocol_version)?),
                 tag => {
                     return Err(DecodeError::InvalidTag {
                         type_name: "Application",
@@ -520,8 +540,8 @@ mod tests {
     #[test]
     fn rejects_each_class_of_invalid_genesis() {
         let mut version = config();
-        version.protocol_version = 5;
-        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(5)));
+        version.protocol_version = 6;
+        assert_eq!(version.validate(), Err(GenesisError::UnsupportedVersion(6)));
         // D-203: version 3 certifies the exchange's state tree; version 4
         // adds wallet accounts to the exchange (D-212).
         for v in [PROTOCOL_V3, PROTOCOL_V4] {
@@ -660,6 +680,7 @@ mod tests {
             }],
             fee_account: account(9),
             faucet: Some(key(7)),
+            bonding: None,
         }
     }
 

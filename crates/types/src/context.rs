@@ -18,6 +18,10 @@ pub const PROTOCOL_V3: u16 = 3;
 /// D-209, D-212): payload entries of kinds `0x02` and `0x03`.
 pub const PROTOCOL_V4: u16 = 4;
 
+/// Version 4 with accountability (M9, D-217 to D-220): payload entries of
+/// kinds `0x04` (evidence) and `0x05` (registration), bonds and slashing.
+pub const PROTOCOL_V5: u16 = 5;
+
 /// `chain_id ‖ protocol_version`, prefixed to every signed statement and to
 /// every block-ID preimage, so nothing signed on one chain or version is valid
 /// on another.
@@ -56,6 +60,11 @@ impl ProtocolContext {
     /// Version 4 and later: wallet actions and agent transactions (D-212).
     pub const fn is_v4(&self) -> bool {
         self.protocol_version >= PROTOCOL_V4
+    }
+
+    /// Version 5 and later: evidence, registrations and bonds (D-220).
+    pub const fn is_v5(&self) -> bool {
+        self.protocol_version >= PROTOCOL_V5
     }
 }
 

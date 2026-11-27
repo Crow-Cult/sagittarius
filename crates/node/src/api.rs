@@ -181,6 +181,15 @@ pub fn receipt_json(exchange: bool, receipt: &[u8]) -> Value {
         // D-212: an agent transaction refused, or what a wallet action did.
         ExchangeReceipt::AgentRefused(refusal) => out["refusal"] = json!(refusal.name()),
         ExchangeReceipt::Wallet(outcome) => out["outcome"] = json!(outcome.name()),
+        // D-220: what evidence did, and when it slashed, how much at what
+        // rate (parts per billion).
+        ExchangeReceipt::Evidence(outcome) => {
+            out["outcome"] = json!(outcome.name());
+            if let sagittarius_orderbook::EvidenceOutcome::Slashed { amount, rate_ppb } = outcome {
+                out["slashed"] = json!(amount);
+                out["rate_ppb"] = json!(rate_ppb);
+            }
+        }
     }
     out
 }

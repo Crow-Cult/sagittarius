@@ -57,6 +57,10 @@ use crate::set_change::Admission;
 /// D-176: how often a node re-sends its own held set-change entries.
 const SET_CHANGE_REGOSSIP: Duration = Duration::from_secs(2);
 
+/// D-221: how often a node re-sends the evidence it holds, until each is
+/// committed.
+const EVIDENCE_REGOSSIP: Duration = Duration::from_secs(2);
+
 /// D-177: how far below a range's first block its certificates reach.
 const CERT_LOOKBACK: u64 = 50;
 
@@ -261,6 +265,16 @@ pub struct Status {
     /// D-130: the certified checkpoint height this node synced from at
     /// start-up, 0 if none.
     pub synced_from: u64,
+    /// D-221: equivocations this node caught itself, evidence admitted
+    /// (its own, an operator's or gossiped), evidence held now, and
+    /// evidence refused by execution's checks.
+    pub evidence_detected: u64,
+    pub evidence_admitted: u64,
+    pub evidence_held: usize,
+    pub evidence_refused: u64,
+    /// D-221: state claims this node refused to sign because it had
+    /// signed a different one for the slot; after one it signs none.
+    pub claims_refused: u64,
 }
 
 /// A running node.
@@ -556,6 +570,36 @@ struct CommitIndex {
 }
 
 impl CommitIndex {
+    /// D-221: indexes `entry` of `block` by its ID, the first copy's
+    /// receipt kept, if it is evidence (which has no lane); whether it is.
+    fn add_evidence(
+        &mut self,
+        entry: &[u8],
+        genesis: &ValidatedGenesis,
+        block: &ValidatedBlock,
+        receipt: &[u8],
+        ids: &mut Vec<TxId>,
+    ) -> bool {
+        let Some((&sagittarius_types::ENTRY_EVIDENCE, body)) = entry.split_first() else {
+            return false;
+        };
+        if !genesis.context().is_v5() {
+            return false;
+        }
+        let Ok(evidence) = decode_exact_with::<sagittarius_types::Evidence>(body, &genesis.wire())
+        else {
+            return true;
+        };
+        let id = evidence.id(&Blake3Hasher, genesis.context());
+        ids.push(id);
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.txs.entry(id) {
+            let time = block.timestamp().map(Millis::get);
+            slot.insert((block.height().get(), time, receipt.to_vec()));
+            self.order.push_back(id);
+        }
+        true
+    }
+
     /// Indexes `block`'s transactions with their receipts; returns their
     /// senders.
     fn add(
@@ -586,6 +630,9 @@ impl CommitIndex {
             .enumerate()
         {
             if receipt.first() == Some(&RECEIPT_BAD_SIGNATURE) {
+                continue;
+            }
+            if self.add_evidence(entry, genesis, block, receipt, &mut ids) {
                 continue;
             }
             // A transaction, or (D-214) a wallet action or agent transaction:
@@ -944,6 +991,10 @@ async fn run(
         links: LinkFetch::default(),
         serve: ServeLimits::default(),
         set_changes: crate::set_change::Pool::default(),
+        detector: crate::evidence::Detector::default(),
+        evidence: crate::evidence::Pool::default(),
+        evidence_gossip_at: None,
+        claims_halted: false,
         next_epoch: VecDeque::new(),
         genesis,
         signer: &spec.signer,
@@ -986,6 +1037,7 @@ async fn run(
         _dir: boot.dir,
     };
     rt.adopt_stored_certificate();
+    rt.reload_evidence()?;
     rt.audience();
     rt.look_for_missing_link(Duration::ZERO);
     if follower {
@@ -1032,6 +1084,14 @@ struct Runtime<'a> {
     /// D-173: set-change entries admitted from operators or gossip, to
     /// propose while their epoch is the executed one and none is pending.
     set_changes: crate::set_change::Pool,
+    /// D-221: first statements per slot, and the evidence held.
+    detector: crate::evidence::Detector,
+    evidence: crate::evidence::Pool,
+    /// D-221: when this node next re-sends the evidence it holds.
+    evidence_gossip_at: Option<Instant>,
+    /// D-221: set once this node refused to sign a state claim that
+    /// conflicts with one it signed; it signs no more.
+    claims_halted: bool,
     /// Messages for the next epoch, until this node starts it.
     next_epoch: VecDeque<Inbound>,
     genesis: &'a ValidatedGenesis,
@@ -1182,6 +1242,7 @@ impl Runtime<'_> {
         s.gossip_mutes = gossip.mutes;
         s.gossip_dropped = gossip.dropped;
         s.mempool_bytes = self.mempool.bytes();
+        s.evidence_held = self.evidence.len();
         let connected = self.transport.connected();
         let dropped = connected
             .iter()
@@ -1216,6 +1277,7 @@ impl Runtime<'_> {
             self.follow.poll_at,
             self.links.at,
             self.set_change_gossip_at,
+            self.evidence_gossip_at,
         ]
         .into_iter()
         .flatten()
@@ -1263,6 +1325,9 @@ impl Runtime<'_> {
         if self.set_change_gossip_at.is_some_and(|at| at <= now) {
             self.gossip_set_changes(now);
         }
+        if self.evidence_gossip_at.is_some_and(|at| at <= now) {
+            self.gossip_evidence(now);
+        }
     }
 
     /// D-87: sends transactions admitted from clients to every validator,
@@ -1298,6 +1363,11 @@ impl Runtime<'_> {
     /// Admits a wallet action or agent transaction (D-214), kind byte
     /// first; one from a client is queued for `Entries` gossip.
     fn admit_entry(&mut self, entry: &[u8], from_client: bool) -> Submitted {
+        if entry.first() == Some(&sagittarius_types::ENTRY_EVIDENCE)
+            && self.genesis.context().is_v5()
+        {
+            return self.admit_evidence(entry, from_client);
+        }
         let rules = crate::entries::ExchangeRules {
             executor: &self.executor,
             context: *self.genesis.context(),
@@ -1375,8 +1445,18 @@ impl Runtime<'_> {
             return Ok(Admission::Known);
         }
         let system = self.executor.system().ok_or("this chain has no epochs")?;
-        let refused = match system.check_set_change(body, context, &Blake3Hasher, &self.signatures)
-        {
+        // D-219: on version 5 a set naming a caught key is refused.
+        let exchange = self.executor.exchange();
+        let v5 = context.is_v5();
+        let removed =
+            |id: &sagittarius_types::ValidatorId| v5 && exchange.is_some_and(|e| e.is_caught(id));
+        let refused = match system.check_set_change_removing(
+            body,
+            context,
+            &Blake3Hasher,
+            &self.signatures,
+            &removed,
+        ) {
             Err(_) => Some("malformed".to_string()),
             Ok(Some(SetChangeOutcome::AlreadyPending))
                 if decode_exact::<SetChange>(body, DecodeLimits::new(0, 0)).is_ok_and(|c| {
@@ -1429,6 +1509,242 @@ impl Runtime<'_> {
         }
         if !own.is_empty() {
             self.set_change_gossip_at = Some(now + SET_CHANGE_REGOSSIP);
+        }
+    }
+
+    /// D-218, D-221: remembers a member's signed proposal, vote or state
+    /// claim, sent by that member itself, in the current or previous
+    /// epoch; a second, different one for the same slot, when both verify,
+    /// is evidence, admitted as this node's own.
+    fn detect(&mut self, from: &ValidatorId, msg: &ConsensusMsg) {
+        use crate::evidence::CAP;
+        use sagittarius_types::{Evidence, ValidatorEntry, Verifier};
+        let context = *self.genesis.context();
+        if !context.is_v5() {
+            return;
+        }
+        let Some(signed) = signed_statement(msg, &context) else {
+            return;
+        };
+        if signed.signer != *from || self.evidence.contains(&signed.signer) {
+            return;
+        }
+        if self
+            .executor
+            .exchange()
+            .is_some_and(|e| e.is_caught(&signed.signer))
+        {
+            return;
+        }
+        let Some(validator) = self.store.validator_of(signed.epoch) else {
+            return;
+        };
+        let set = validator.certs().set();
+        let Some(key) = set
+            .index_of(&signed.signer)
+            .and_then(|i| set.get(i))
+            .map(|v| *v.public_key())
+        else {
+            return;
+        };
+        // Two epochs' members share the memory.
+        let share = CAP / (2 * set.len()).max(1);
+        let Some(earlier) = self.detector.observe(&signed, share) else {
+            return;
+        };
+        let entries: Vec<ValidatorEntry> = set
+            .validators()
+            .iter()
+            .map(|v| ValidatorEntry {
+                id: v.id(),
+                public_key: *v.public_key(),
+                voting_power: v.voting_power(),
+            })
+            .collect();
+        let Some(evidence) = Evidence::new(
+            key,
+            signed.epoch,
+            entries,
+            signed.slot,
+            earlier,
+            (signed.what, signed.signature),
+        ) else {
+            return;
+        };
+        let statements = evidence.statements(context);
+        let verifies = |i: usize| {
+            let (domain, bytes, signature) = &statements[i];
+            self.signatures
+                .verify(&key, *domain, bytes, signature)
+                .is_ok()
+        };
+        let new = usize::from(statements[0].2 != signed.signature);
+        if !verifies(new) {
+            return;
+        }
+        if !verifies(1 - new) {
+            // The remembered one was forged: remember the genuine one.
+            self.detector.replace(&signed);
+            return;
+        }
+        self.status.evidence_detected += 1;
+        tracing::warn!(
+            offender = %signed.signer,
+            epoch = signed.epoch.get(),
+            slot = ?signed.slot,
+            "caught a validator signing two conflicting statements (D-218)"
+        );
+        let _ = self.admit_evidence(&evidence.entry(), true);
+    }
+
+    /// D-221: admits evidence (`ENTRY_EVIDENCE ‖ Evidence`) that executing
+    /// now would catch someone with, one per offender, persisting it before
+    /// holding it; `own` (detected here, or from a client) is re-sent until
+    /// committed. Gossiped evidence is never forwarded again.
+    fn admit_evidence(&mut self, entry: &[u8], own: bool) -> Submitted {
+        let refuse = |reason: String, retry: bool| Submitted::Rejected { reason, retry };
+        let body = &entry[1..];
+        let offender = match self.executor.check_evidence(body, self.last_time) {
+            Some(Ok(offender)) => offender,
+            Some(Err(reason)) => {
+                self.status.evidence_refused += 1;
+                return refuse(format!("evidence refused: {reason}"), false);
+            }
+            None => return refuse("this chain has no exchange".into(), false),
+        };
+        let Ok(evidence) =
+            decode_exact_with::<sagittarius_types::Evidence>(body, &self.genesis.wire())
+        else {
+            return refuse("evidence refused: malformed".into(), false);
+        };
+        let id = evidence.id(&Blake3Hasher, self.genesis.context());
+        if self.evidence.contains(&offender) {
+            return Submitted::Admitted { id, fresh: false };
+        }
+        if self.evidence.len() >= crate::evidence::Pool::MAX {
+            return refuse("the evidence pool is full".into(), true);
+        }
+        // D-218: persisted before it is acted on.
+        if let Err(e) = self.store.put_evidence(offender.as_bytes(), entry) {
+            tracing::error!(error = %e, "could not persist evidence");
+            return refuse("could not persist the evidence".into(), true);
+        }
+        self.evidence.insert(offender, entry.to_vec(), own);
+        self.status.evidence_admitted += 1;
+        tracing::warn!(
+            offender = %offender,
+            epoch = evidence.epoch.get(),
+            own,
+            "evidence admitted (D-221)"
+        );
+        if own && self.evidence_gossip_at.is_none() {
+            self.evidence_gossip_at = Some(Instant::now());
+        }
+        Submitted::Admitted { id, fresh: true }
+    }
+
+    /// D-221: whether the pool holds evidence with ID `id`.
+    fn holds_evidence(&self, id: &TxId) -> bool {
+        let wire = self.genesis.wire();
+        self.evidence.entries().any(|(_, entry)| {
+            decode_exact_with::<sagittarius_types::Evidence>(
+                entry.get(1..).unwrap_or_default(),
+                &wire,
+            )
+            .is_ok_and(|e| e.id(&Blake3Hasher, self.genesis.context()) == *id)
+        })
+    }
+
+    /// D-221: sends this node's own evidence to every validator, now and
+    /// every [`EVIDENCE_REGOSSIP`] while it holds any.
+    fn gossip_evidence(&mut self, now: Instant) {
+        self.evidence_gossip_at = None;
+        let own: Vec<Vec<u8>> = self.evidence.own().map(<[u8]>::to_vec).collect();
+        if own.is_empty() {
+            return;
+        }
+        self.gossip_batches(own, ConsensusMsg::Entries);
+        self.evidence_gossip_at = Some(now + EVIDENCE_REGOSSIP);
+    }
+
+    /// D-221: forgets evidence that executing now would refuse: committed
+    /// (its offender caught), or too old.
+    fn prune_evidence(&mut self) -> Result<(), NodeError> {
+        if self.evidence.is_empty() {
+            return Ok(());
+        }
+        let executor = &self.executor;
+        let now = self.last_time;
+        let gone = self.evidence.retain(|_, entry| {
+            matches!(
+                executor.check_evidence(entry.get(1..).unwrap_or_default(), now),
+                Some(Ok(_))
+            )
+        });
+        for offender in gone {
+            self.store.delete_evidence(offender.as_bytes())?;
+            tracing::info!(
+                offender = %offender,
+                caught = executor.exchange().is_some_and(|e| e.is_caught(&offender)),
+                "evidence done (D-221)"
+            );
+        }
+        Ok(())
+    }
+
+    /// D-221: the evidence persisted before a restart, held again as this
+    /// node's own until committed.
+    fn reload_evidence(&mut self) -> Result<(), NodeError> {
+        for (offender, entry) in self.store.evidence()? {
+            self.evidence
+                .insert(ValidatorId::new(Digest::new(offender)), entry, true);
+        }
+        if !self.evidence.is_empty() {
+            tracing::info!(held = self.evidence.len(), "evidence reloaded (D-221)");
+            self.evidence_gossip_at = Some(Instant::now());
+        }
+        self.prune_evidence()
+    }
+
+    /// D-221: the state-claim journal. Before signing `claim` in `epoch`,
+    /// records it durably; refuses (and signs no more claims) if a
+    /// different claim was signed for the same slot. Version 5 only, where
+    /// a second claim is slashable.
+    fn guard_claim(&mut self, epoch: EpochNumber, claim: &StateClaim) -> Result<bool, NodeError> {
+        if !self.genesis.context().is_v5() {
+            return Ok(true);
+        }
+        let mut slot = [0u8; 17];
+        slot[..8].copy_from_slice(&epoch.get().to_be_bytes());
+        slot[8..16].copy_from_slice(&claim.height.get().to_be_bytes());
+        slot[16] = claim.commitment;
+        let bytes = claim.to_canonical_bytes();
+        match self.store.signed_claim(&slot)? {
+            Some(signed) if signed == bytes => Ok(true),
+            Some(_) => {
+                self.claims_halted = true;
+                self.status.claims_refused += 1;
+                tracing::error!(
+                    epoch = epoch.get(),
+                    height = claim.height.get(),
+                    commitment = claim.commitment,
+                    "refused to sign a state claim conflicting with one signed before: \
+                     this node's execution differs from its own past; it signs no more \
+                     state claims (D-221)"
+                );
+                Ok(false)
+            }
+            None => {
+                // Kept back to the oldest epoch evidence is still accepted
+                // for.
+                let keep_from = self
+                    .executor
+                    .exchange()
+                    .and_then(sagittarius_orderbook::Exchange::oldest_epoch)
+                    .map_or(epoch.get(), |e| e.get().min(epoch.get()));
+                self.store.put_signed_claim(&slot, &bytes, keep_from)?;
+                Ok(true)
+            }
         }
     }
 
@@ -1545,6 +1861,7 @@ impl Runtime<'_> {
                     match self.mempool.state(&id) {
                         Some(TxState::Pending) => Lookup::Pending { in_flight: false },
                         Some(TxState::InFlight(_)) => Lookup::Pending { in_flight: true },
+                        None if self.holds_evidence(&id) => Lookup::Pending { in_flight: false },
                         None => Lookup::Unknown,
                     }
                 };
@@ -1646,6 +1963,9 @@ impl Runtime<'_> {
             let current = self.store.epoch();
             if !self.may_speak(epoch, &inbound.from) {
                 return Ok(());
+            }
+            if epoch <= current && epoch.get() + 1 >= current.get() {
+                self.detect(&inbound.from, &inbound.msg);
             }
             if epoch < current {
                 // D-169: a validator still in an epoch that closed here,
@@ -2058,7 +2378,13 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
+        if self.claims_halted {
+            return Ok(());
+        }
         for claim in claims {
+            if !self.guard_claim(epoch, &claim)? {
+                return Ok(());
+            }
             let vote = StateVote::sign(self.signer, *self.genesis.context(), epoch, claim, self.me);
             let _ = self.transport.broadcast(&ConsensusMsg::StateVote(vote));
             self.on_state_vote(&vote)?;
@@ -2295,13 +2621,31 @@ impl Runtime<'_> {
                     .for_block(s.epoch().get(), s.pending().is_some())
             })
             .map(<[u8]>::to_vec);
-        let (max_txs, max_bytes) = match &change {
+        let (mut max_txs, mut max_bytes) = match &change {
             Some(entry) => (
                 max_txs.saturating_sub(1),
                 max_bytes.saturating_sub(u32::try_from(entry.len()).unwrap_or(u32::MAX)),
             ),
             None => (max_txs, max_bytes),
         };
+        // D-221: then the evidence held, but none an uncommitted ancestor
+        // already carries.
+        let mut evidence: Vec<Vec<u8>> = Vec::new();
+        for (_, entry) in self.evidence.entries() {
+            let size = u32::try_from(entry.len()).unwrap_or(u32::MAX);
+            if max_txs == 0 || size > max_bytes {
+                break;
+            }
+            if ancestry
+                .iter()
+                .any(|b| b.payload().transactions().iter().any(|t| t == entry))
+            {
+                continue;
+            }
+            evidence.push(entry.to_vec());
+            max_txs -= 1;
+            max_bytes -= size;
+        }
         let rules = crate::entries::ExchangeRules {
             executor: &self.executor,
             context: *self.genesis.context(),
@@ -2318,7 +2662,7 @@ impl Runtime<'_> {
                 .flat_map(|b| b.payload().transactions().iter().map(Vec::as_slice)),
             &rules,
         );
-        let entries: Vec<Vec<u8>> = change.into_iter().chain(txs).collect();
+        let entries: Vec<Vec<u8>> = change.into_iter().chain(evidence).chain(txs).collect();
         let payload = Payload::new(entries)
             .validate(self.genesis.limits())
             .unwrap_or_else(|_| self.empty.clone());
@@ -2429,6 +2773,9 @@ impl Runtime<'_> {
             self.set_changes
                 .prune(system.epoch().get(), system.pending().is_some());
         }
+        if !blocks.is_empty() {
+            self.prune_evidence()?;
+        }
         Ok(last)
     }
 
@@ -2460,6 +2807,8 @@ impl Runtime<'_> {
         // after 4Δ.
         self.links.fetch = None;
         self.status.epoch = set.epoch().get();
+        self.detector
+            .prune(EpochNumber::new(set.epoch().get().saturating_sub(1)));
         self.audience();
         self.look_for_missing_link(4 * self.delta());
         let root = ParentRef {
@@ -2493,6 +2842,46 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+}
+
+/// D-218: the signed proposal, vote or state claim a message carries.
+fn signed_statement(
+    msg: &ConsensusMsg,
+    context: &sagittarius_types::ProtocolContext,
+) -> Option<crate::evidence::Signed> {
+    use crate::evidence::Signed;
+    use sagittarius_types::{ClaimBody, ClaimOrBlock, Slot};
+    Some(match msg {
+        ConsensusMsg::Proposal(p) => {
+            let header = &p.block.header;
+            Signed {
+                epoch: header.epoch,
+                signer: header.proposer,
+                slot: Slot::Proposal(header.round),
+                what: ClaimOrBlock::Block(header.id(&Blake3Hasher, context)),
+                signature: p.signature,
+            }
+        }
+        ConsensusMsg::Vote(v) => Signed {
+            epoch: v.epoch,
+            signer: v.voter,
+            slot: Slot::Vote(v.view),
+            what: ClaimOrBlock::Block(v.block_id),
+            signature: v.signature,
+        },
+        ConsensusMsg::StateVote(v) => Signed {
+            epoch: v.epoch,
+            signer: v.voter,
+            slot: Slot::State(v.claim.height, v.claim.commitment),
+            what: ClaimOrBlock::Claim(ClaimBody {
+                block_id: v.claim.block_id,
+                state_root: v.claim.state_root,
+                next_set_hash: v.claim.next_set_hash,
+            }),
+            signature: v.signature,
+        },
+        _ => return None,
+    })
 }
 
 /// The local wall clock in milliseconds since the Unix epoch (D-156): the only

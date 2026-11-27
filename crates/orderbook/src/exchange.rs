@@ -7,9 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+mod stake;
+pub use stake::{Caught, EpochTimes, FLOOR_PPB, GenesisStake, MULTIPLIER, PPB};
+
 use sagittarius_execution::{LtHash16, StateTree};
 use sagittarius_types::{
     AccountId, Decode, DecodeError, DecodeLimits, Encode, Hasher, PublicKeyBytes, Reader,
+    ValidatorId,
 };
 
 use crate::action::{Action, Phase};
@@ -28,6 +32,9 @@ pub const SNAPSHOT_VERSION_SYSTEM: u8 = 4;
 /// The contents, the agents, then the system section, on protocol version 4
 /// chains (D-212).
 pub const SNAPSHOT_VERSION_AGENTS: u8 = 5;
+/// The contents, the agents, the stake section, then the system section, on
+/// protocol version 5 chains (D-220).
+pub const SNAPSHOT_VERSION_STAKE: u8 = 6;
 
 const SUPPLY_BOUND: &str = "supply bounds every balance";
 
@@ -76,6 +83,14 @@ enum Key {
     Supply(AssetId),
     Order(OrderId),
     Agent(AccountId, PublicKeyBytes),
+    // Version 5 (D-220), in tag order.
+    Registration(ValidatorId),
+    Bond(ValidatorId),
+    Unbonding(ValidatorId, u64),
+    Caught(ValidatorId),
+    Served(ValidatorId),
+    Burnt(AssetId),
+    Epoch(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +107,8 @@ pub struct Exchange {
     by_owner: BTreeSet<(AccountId, OrderId)>,
     /// Agent keys of wallet accounts (D-209, D-212), version 4.
     agents: BTreeMap<(AccountId, PublicKeyBytes), AgentRecord>,
+    /// Bonds, caught keys and epoch records (D-220), version 5.
+    stake: stake::Stake,
     acc: LtHash16,
     /// The commitment version 2 tree over the same elements (D-202,
     /// D-204), updated with the accumulator.
@@ -117,6 +134,7 @@ impl Exchange {
             open: BTreeMap::new(),
             by_owner: BTreeSet::new(),
             agents: BTreeMap::new(),
+            stake: stake::Stake::default(),
             acc: LtHash16::default(),
             tree: StateTree::new(),
             dirty: BTreeMap::new(),
@@ -824,6 +842,7 @@ impl Exchange {
             Key::Agent(account, agent) => self.agents.get(&(account, agent)).map(|r| {
                 element::agent(&account, &agent, r.approval, r.expires_at, r.nonce, &r.name)
             }),
+            _ => self.stake_element(key),
         }
     }
 
@@ -948,7 +967,7 @@ impl Exchange {
         hasher: &impl Hasher,
         r: &mut Reader<'_>,
     ) -> Result<Self, DecodeError> {
-        Self::decode_sections(config, hasher, r, false)
+        Self::decode_sections(config, hasher, r, false, false)
     }
 
     /// [`Exchange::decode_contents`] followed by the agents section of a
@@ -963,7 +982,22 @@ impl Exchange {
         hasher: &impl Hasher,
         r: &mut Reader<'_>,
     ) -> Result<Self, DecodeError> {
-        Self::decode_sections(config, hasher, r, true)
+        Self::decode_sections(config, hasher, r, true, false)
+    }
+
+    /// [`Exchange::decode_with_agents`] followed by the stake section of a
+    /// version 5 snapshot ([`Exchange::encode_stake`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Exchange::decode_with_agents`], and for stake out of order or
+    /// not conserved.
+    pub fn decode_with_stake(
+        config: Config,
+        hasher: &impl Hasher,
+        r: &mut Reader<'_>,
+    ) -> Result<Self, DecodeError> {
+        Self::decode_sections(config, hasher, r, true, true)
     }
 
     fn decode_sections(
@@ -971,6 +1005,7 @@ impl Exchange {
         hasher: &impl Hasher,
         r: &mut Reader<'_>,
         agents: bool,
+        stake: bool,
     ) -> Result<Self, DecodeError> {
         let mut s = Self::new(config);
         for _ in 0..r.seq_len()? {
@@ -1052,6 +1087,9 @@ impl Exchange {
                 s.agents.insert((account, agent), record);
             }
         }
+        if stake {
+            s.decode_stake(r)?;
+        }
         s.dirty.clear();
         s.acc = s.recompute(hasher);
         s.tree = s.recompute_tree(hasher);
@@ -1080,6 +1118,11 @@ impl Exchange {
         }
         for &(account, agent) in self.agents.keys() {
             if let Some(e) = self.element(Key::Agent(account, agent)) {
+                acc.add(hasher, &e);
+            }
+        }
+        for key in self.stake_keys() {
+            if let Some(e) = self.element(key) {
                 acc.add(hasher, &e);
             }
         }
@@ -1126,6 +1169,11 @@ impl Exchange {
                 .keys()
                 .filter_map(|&(account, agent)| self.element(Key::Agent(account, agent))),
         );
+        out.extend(
+            self.stake_keys()
+                .into_iter()
+                .filter_map(|k| self.element(k)),
+        );
         out
     }
 
@@ -1139,6 +1187,12 @@ impl Exchange {
                 return Err("zero balance entry");
             }
             *held.entry(asset).or_insert(0) += u128::from(b.available) + u128::from(b.locked);
+        }
+        // Version 5: bonds and unbonding funds count too (D-220).
+        if let Some((asset, bonded)) = self.stake_held()
+            && bonded > 0
+        {
+            *held.entry(asset).or_insert(0) += bonded;
         }
         let supplies: BTreeMap<AssetId, u128> = self
             .supply

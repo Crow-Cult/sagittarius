@@ -55,6 +55,15 @@ const EPOCHS: TableDefinition<u64, &[u8]> = TableDefinition::new("epochs");
 /// D-152, D-171: per epoch, the state certificate at its boundary, which
 /// with the next epoch's record proves the next set. Never pruned.
 const EPOCH_PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("epoch_proofs");
+/// Evidence held, as `(offender, ENTRY_EVIDENCE ‖ Evidence)`.
+pub type HeldEvidence = Vec<([u8; 32], Vec<u8>)>;
+
+/// M9 (D-218, D-221): evidence this node holds, by offender ID, persisted
+/// before it is gossiped or proposed.
+const EVIDENCE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("evidence");
+/// M9 (D-221): the state claims this node signed, by `epoch ‖ height ‖
+/// commitment`, so it never signs a second for one slot.
+const STATE_CLAIMS: TableDefinition<&[u8; 17], &[u8]> = TableDefinition::new("state_claims");
 /// Executor snapshots kept: the newest, and one to fall back on.
 pub const SNAPSHOTS_KEPT: usize = 2;
 /// State certificates kept besides those at snapshot heights (D-127).
@@ -254,6 +263,8 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
             txn.open_table(TREE_CERTS).map_err(engine)?;
             txn.open_table(EPOCHS).map_err(engine)?;
             txn.open_table(EPOCH_PROOFS).map_err(engine)?;
+            txn.open_table(EVIDENCE).map_err(engine)?;
+            txn.open_table(STATE_CLAIMS).map_err(engine)?;
         }
         txn.commit().map_err(engine)?;
         let genesis = ParentRef::genesis(validator.certs().genesis_id());
@@ -818,6 +829,95 @@ impl<H: Hasher, V: Verifier> BlockDb<H, V> {
             .get(epoch)
             .map_err(engine)?
             .map(|b| b.value().to_vec()))
+    }
+
+    /// M9 (D-221): durably holds evidence against `offender`.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn put_evidence(&mut self, offender: &[u8; 32], bytes: &[u8]) -> Result<(), DbError> {
+        self.write(Durability::Immediate, |txn| {
+            txn.open_table(EVIDENCE)
+                .map_err(engine)?
+                .insert(offender, bytes)
+                .map_err(engine)?;
+            Ok(())
+        })
+    }
+
+    /// Forgets the evidence against `offender` (committed, or no longer
+    /// acceptable).
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn delete_evidence(&mut self, offender: &[u8; 32]) -> Result<(), DbError> {
+        self.write(Durability::Immediate, |txn| {
+            txn.open_table(EVIDENCE)
+                .map_err(engine)?
+                .remove(offender)
+                .map_err(engine)?;
+            Ok(())
+        })
+    }
+
+    /// Every piece of evidence held, by offender.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn evidence(&self) -> Result<HeldEvidence, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(EVIDENCE).map_err(engine)?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(engine)? {
+            let (k, v) = item.map_err(engine)?;
+            out.push((*k.value(), v.value().to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// M9 (D-221): the state claim this node signed for `epoch ‖ height ‖
+    /// commitment`, if any.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn signed_claim(&self, slot: &[u8; 17]) -> Result<Option<Vec<u8>>, DbError> {
+        let read = self.db.begin_read().map_err(engine)?;
+        let table = read.open_table(STATE_CLAIMS).map_err(engine)?;
+        Ok(table.get(slot).map_err(engine)?.map(|b| b.value().to_vec()))
+    }
+
+    /// Durably records the claim this node is about to sign for `slot`,
+    /// and forgets those of epochs before `keep_from`.
+    ///
+    /// # Errors
+    ///
+    /// If the engine fails.
+    pub fn put_signed_claim(
+        &mut self,
+        slot: &[u8; 17],
+        claim: &[u8],
+        keep_from: u64,
+    ) -> Result<(), DbError> {
+        self.write(Durability::Immediate, |txn| {
+            let mut table = txn.open_table(STATE_CLAIMS).map_err(engine)?;
+            let mut lower = [0u8; 17];
+            lower[..8].copy_from_slice(&keep_from.to_be_bytes());
+            let old: Vec<[u8; 17]> = table
+                .range::<&[u8; 17]>(..&lower)
+                .map_err(engine)?
+                .filter_map(Result::ok)
+                .map(|(k, _)| *k.value())
+                .collect();
+            for k in &old {
+                table.remove(k).map_err(engine)?;
+            }
+            table.insert(slot, claim).map_err(engine)?;
+            Ok(())
+        })
     }
 
     /// The stored commitment 2 certificate bytes at `height` (D-203).

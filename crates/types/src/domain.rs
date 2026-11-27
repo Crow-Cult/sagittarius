@@ -40,10 +40,16 @@ pub enum Domain {
     AgentTransaction,
     /// What an agent key signs (D-212).
     AgentSignature,
+    /// What a validator key signs to name its operator account (D-217).
+    OperatorRegistration,
+    /// A registration's ID (D-220).
+    Registration,
+    /// Evidence's ID (D-218, D-220).
+    Evidence,
 }
 
 impl Domain {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::ValidatorId,
         Self::ValidatorSet,
         Self::ProtocolConfig,
@@ -68,6 +74,9 @@ impl Domain {
         Self::WalletAction,
         Self::AgentTransaction,
         Self::AgentSignature,
+        Self::OperatorRegistration,
+        Self::Registration,
+        Self::Evidence,
     ];
 
     pub const fn context(self) -> &'static str {
@@ -96,6 +105,9 @@ impl Domain {
             Self::WalletAction => "sagittarius 2026-11-26 v0 wallet-action",
             Self::AgentTransaction => "sagittarius 2026-11-26 v0 agent-transaction",
             Self::AgentSignature => "sagittarius 2026-11-26 v0 agent-signature",
+            Self::OperatorRegistration => "sagittarius 2026-11-27 v0 operator-registration",
+            Self::Registration => "sagittarius 2026-11-27 v0 registration",
+            Self::Evidence => "sagittarius 2026-11-27 v0 evidence",
         }
     }
 }
