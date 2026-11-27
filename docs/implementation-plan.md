@@ -243,6 +243,10 @@ Exit gate: an equivocating validator is caught in the simulator and on the devne
 evidence committed, slashed and removed from the next set; no honest validator is
 slashed under crashes, restarts and partitions.
 
+Status (2026-11-27): in progress; decided (D-217 to D-219): bonded collateral beside
+D-149's set changes, conflicting votes, proposals and state claims as offences,
+correlated slashing, burnt, offenders removed for good.
+
 ## B1 — Deposits and withdrawals
 
 Depends on M9 and W4. Funds from Ethereum and Solana are credited to the depositor's

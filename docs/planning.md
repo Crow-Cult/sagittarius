@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-27. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. After W4 come M9 accountability (evidence and slashing), B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
+Status: updated 2026-11-27. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. M9, accountability (evidence and slashing), is in progress: decided (D-217 to D-219), the specification next. Then come B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -40,7 +40,7 @@ decisions log.
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
 | W4 | Wallet connection: Ethereum and Solana first | Done (2026-11-27, D-209 to D-216) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | Planned (2026-11-26) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
+| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided (2026-11-27, D-217 to D-219) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
 | M10 | Token economics (after M9) | Planned (2026-11-26) | Supply, rewards and fees decided, documented with their assumptions and reviewed legally; rewards and fees distributed by rule and conserved, equal on every node |
 | M11 | Aggregate or threshold signatures (after M10) | Planned (2026-11-26) | Certificates of a new protocol version, verified by nodes and the browser, with golden vectors; certificate size and verification cost measured against the baseline |
@@ -184,6 +184,11 @@ In order, the work that unblocks the most:
     accountability (equivocation evidence, stake and slashing), M10 token economics, M11
     aggregate or threshold signatures, M12 separate data availability. Each starts with its
     decisions; tasks are broken down then.
+41. M9 started (2026-11-27). E9.1 decided (D-217 to D-219): bonded collateral in a
+    genesis-named asset from an operator account, beside D-149's set changes; conflicting
+    votes, proposals and state claims are offences; evidence for 14 days of block time,
+    unbonding 15; correlated slashing with a 5% floor, burnt; offenders removed for good.
+    Next: E9.2, the specification and vectors.
 
 ---
 
@@ -1670,48 +1675,79 @@ Done when: the testnet has run a week with its report published, and the web app
 
 ---
 
-## M9 — Accountability: evidence, stake and slashing (planned)
+## M9 — Accountability: evidence, stake and slashing (in progress)
 
 Today a validator that signs two conflicting votes or proposals is tolerated (safety holds
 while Byzantine power stays below a third of each epoch's set) but never caught or punished,
 and power is whatever the outgoing set signs into the next one (D-149). M9 makes misbehaviour
 provable and costly, before any value rides on the chain. Depends on M6 (epochs, set
-changes) and W4. Owner: protocol and backend.
+changes) and W4. A protocol version, run like W4: decisions, then the specification and
+vectors, then the node, execution and the exit gate. Owner: protocol (E9.1, E9.2), node
+(E9.3), execution (E9.4), with verification (E9.5).
 
 ### E9.1 Decisions
 
-- [ ] Stake: whether a validator's power comes from an on-chain bonded balance or stays as
-      set by quorum-signed set changes with stake as collateral; which asset; the unbonding
-      delay, at least as long as evidence can be submitted.
-- [ ] Offences: two conflicting votes, proposals or timeouts in one slot; conflicting
-      epoch-change proofs signed by a past set (the gap noted in
-      [protocol](protocol.md#fault-assumption-across-epochs)); whether being offline is an
-      offence or only grounds for removal.
-- [ ] Penalties: how much is slashed, burnt or paid to the reporter; removal from the next
-      set, automatic or through D-149's signed set change.
-- [ ] Evidence on chain: its payload entry kind and protocol version, and how old evidence
-      may be.
+- [x] Stake: bonded collateral beside D-149's signed set changes, which still set power;
+      a genesis-named bond asset and minimum bond (the devnet's own asset until M10); an
+      operator account named once by the consensus key bonds and unbonds; no delegation
+      (D-217).
+- [x] Offences: two conflicting votes, proposals or state claims for one slot; not
+      timeouts (one view's timeouts sign the same bytes), not set-change signatures (signing
+      two candidates is honest), not downtime (D-218).
+- [x] Evidence and windows: a payload entry anyone may submit, accepted for 14 days of
+      block time; unbonding 15 days; both genesis parameters (D-218).
+- [x] Penalties: max(5%, 3 × the share of power caught in the window) of the bond, burnt;
+      the offender's key removed at the next boundary and never admitted again (D-219).
 
-### E9.2 Evidence
+Done (2026-11-27): D-217 to D-219 `proposed`, accepted as M9 implements them. Found while
+deciding: catching validators that vote against their lock in a later view ("amnesia")
+needs evidence beyond two statements for one slot; E9.5 settles it with the model.
+
+### E9.2 Specification and vectors
+
+- [ ] Protocol version 5: the evidence entry kind; operator registration (signed by the
+      consensus key), bond and unbond; their encodings, IDs, admission order and receipts.
+- [ ] State elements for registrations, bonds, unbonding funds, frozen offenders,
+      permanently removed keys and the bond asset's burnt total, with commitment version 2
+      keys.
+- [ ] The rules as functions: when a pair is evidence, a statement's time, the correlated
+      rate and its raising, freezing, the set that takes over at a boundary (signed or
+      current, minus offenders and members below the minimum bond), the chain halting
+      with no member left.
+- [ ] Genesis: the bond asset, the minimum bond, both windows, operators and bonds at
+      genesis.
+- [ ] Golden vectors from the Python reference for every new encoding and rule, including
+      evidence that must be refused.
+
+### E9.3 Evidence in the node
 
 - [ ] The verification review's required case (2026-11-10): evidence that one validator
       signed two conflicting votes or proposals in one slot keeps both signed statements,
       verifies both signatures against that epoch's set, refuses identical statements and
-      different slots, and is persisted before it is acted on.
-- [ ] Nodes detect conflicting statements, persist them, gossip the evidence and propose it.
+      different slots, and is persisted before it is acted on; state claims likewise.
+- [ ] Nodes detect conflicting statements in what they receive, persist them, gossip the
+      evidence and propose it; submission by anyone; checks off the loop (D-107).
+- [ ] The honest side: the signing journal (D-04) covers every offence, state claims
+      included, across crashes and restarts.
 
-### E9.3 Stake and slashing in execution
+### E9.4 Stake and slashing in execution
 
-- [ ] Bond and unbond with the decided delay; power of the next set from stake, if decided.
-- [ ] Slashing applied deterministically from committed evidence; the offender leaves the
-      next set; balances conserved under the slashing rule.
+- [ ] Registration, bond and unbond with the delay; the minimum bond at a boundary.
+- [ ] Slashing applied deterministically from committed evidence, at the correlated rate,
+      raised by later evidence, burnt; balances and the bond asset's supply conserved under
+      the rule; offenders and lapsed members leave the set that takes over; removed keys
+      refused for good.
+- [ ] Reads and proofs of bonds and offences; the SDK verifies them.
 
-### E9.4 Verification
+### E9.5 Verification and exit gate
 
 - [ ] Simulator scenarios: an equivocating validator caught and slashed across an epoch
-      boundary; honest validators never slashed under crashes, restarts and partitions (the
-      crash-safe signing journal, D-04, is what keeps them from signing twice).
-- [ ] The model extended if the decisions change what the safety argument assumes.
+      boundary; a third of the power equivocating together loses everything; honest
+      validators never slashed under crashes, restarts and partitions.
+- [ ] The model: whether a fork is possible under these rules without a same-slot conflict
+      ("amnesia"), and if so what evidence would catch it, decided then.
+- [ ] The devnet: a validator made to equivocate is caught, slashed and removed on every
+      node, in CI.
 
 Done when: an equivocating validator is caught in the simulator and on the devnet, its
 evidence is committed, it is slashed by rule and leaves the next set, and no honest validator
