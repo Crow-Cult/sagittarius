@@ -2,6 +2,7 @@
 //! scenarios that run them. Only this module depends on the consensus
 //! crates.
 
+mod accountability;
 mod byzantine;
 pub mod catalog;
 mod clients;
@@ -40,6 +41,13 @@ pub struct Outcome {
     pub violations: Vec<Violation>,
     /// Conflicting statements Byzantine validators signed (evidence only).
     pub equivocations: usize,
+    /// E9.5 (D-221): equivocations honest nodes caught (offender, kind,
+    /// epoch and slot), counted once however many caught them.
+    pub caught: usize,
+    /// E9.5: Byzantine equivocations by kind (`proposal`, `vote`,
+    /// `state`): signed; both halves received by honest nodes between them;
+    /// caught (both halves at one node).
+    pub by_kind: std::collections::BTreeMap<&'static str, (usize, usize, usize)>,
     /// Trace head: equal for equal runs.
     pub trace: String,
     pub events: u64,
@@ -101,7 +109,101 @@ pub fn check<Net: Network<ConsensusMsg>>(
     violations.extend(consensus::certificate_violations(&nodes));
     violations.extend(consensus::tree_certificate_violations(&nodes));
     violations.extend(consensus::attribution_violations(&nodes));
+    violations.extend(false_catches(&nodes));
     violations
+}
+
+/// E9.5 (D-221): an honest node's catches of honest validators. An honest
+/// key must never be slashable, whatever crashes, restarts and partitions.
+fn false_catches(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for node in nodes {
+        // Every pair this node received is caught (D-221), and nothing
+        // else is.
+        for (validator, slot, _) in node.detector.caught.difference(&node.detector.catchable) {
+            out.push(Violation::FalseCatch {
+                node: node.index,
+                validator: node.parts().net.member_of(validator).unwrap_or(usize::MAX),
+                kind: kind_of(*slot),
+            });
+        }
+        for (validator, slot, _) in node.detector.catchable.difference(&node.detector.caught) {
+            out.push(Violation::Uncaught {
+                node: node.index,
+                validator: node.parts().net.member_of(validator).unwrap_or(usize::MAX),
+                kind: kind_of(*slot),
+            });
+        }
+        let parts = node.parts();
+        for (validator, slot, _) in &node.detector.caught {
+            let Some(index) = parts.net.member_of(validator) else {
+                continue;
+            };
+            if !parts.roles.is_byzantine(index) {
+                out.push(Violation::FalseCatch {
+                    node: node.index,
+                    validator: index,
+                    kind: kind_of(*slot),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn kind_of(slot: sagittarius_types::Slot) -> &'static str {
+    match slot {
+        sagittarius_types::Slot::Proposal(_) => "proposal",
+        sagittarius_types::Slot::Vote(_) => "vote",
+        sagittarius_types::Slot::State(..) => "state",
+    }
+}
+
+/// E9.5: Byzantine equivocations signed, and caught by honest nodes, by
+/// kind.
+pub fn by_kind<Net: Network<ConsensusMsg>>(
+    cluster: &Cluster<ConsensusNode<'_>, Net>,
+) -> std::collections::BTreeMap<&'static str, (usize, usize, usize)> {
+    let mut out: std::collections::BTreeMap<&'static str, (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for v in equivocations(cluster) {
+        if let Violation::DoubleSign { kind, .. } = v {
+            out.entry(kind).or_default().0 += 1;
+        }
+    }
+    let caught: std::collections::BTreeSet<_> = cluster
+        .nodes()
+        .filter(|n| !n.byzantine)
+        .flat_map(|n| n.detector.caught.iter().copied())
+        .collect();
+    for (_, slot, _) in caught {
+        out.entry(kind_of(slot)).or_default().2 += 1;
+    }
+    // Between honest nodes: slots for which two distinct genuine
+    // statements arrived, at one node or at two.
+    let mut jointly: std::collections::BTreeMap<_, std::collections::BTreeSet<&String>> =
+        std::collections::BTreeMap::new();
+    for node in cluster.nodes().filter(|n| !n.byzantine) {
+        for (catch, what) in &node.detector.ever {
+            jointly.entry(*catch).or_default().insert(what);
+        }
+    }
+    for ((_, slot, _), whats) in jointly {
+        if whats.len() >= 2 {
+            out.entry(kind_of(slot)).or_default().1 += 1;
+        }
+    }
+    out
+}
+
+/// E9.5 (D-221): the distinct equivocations honest nodes caught.
+pub fn caught<Net: Network<ConsensusMsg>>(cluster: &Cluster<ConsensusNode<'_>, Net>) -> usize {
+    cluster
+        .nodes()
+        .filter(|n| !n.byzantine)
+        .flat_map(|n| n.detector.caught.iter().copied())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// Conflicting statements signed by Byzantine validators (Twins). Evidence
@@ -627,6 +729,8 @@ impl Run {
             heights,
             honest_height: shortest.map_or(0, |n| n.ledger.len()),
             equivocations: equivocations(&cluster).len(),
+            caught: caught(&cluster),
+            by_kind: by_kind(&cluster),
             violations,
             trace: cluster.trace().head_hex(),
             events: cluster.delivered(),

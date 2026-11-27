@@ -31,6 +31,6 @@ jobs:
       # Changes run the configurations that finish in seconds; the nightly and
       # manual runs include the passing configurations (about an hour).
       - if: github.event_name == 'pull_request' || github.event_name == 'push'
-        run: spec/tla/run.sh nolock broken witness_commit witness_fork
+        run: spec/tla/run.sh nolock broken witness_commit witness_fork amnesia_fork
       - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: spec/tla/run.sh

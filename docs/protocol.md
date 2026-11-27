@@ -517,6 +517,10 @@ rate, its funds are burnt, and its key leaves the set at the next boundary, for 
     `Entries` until committed, and proposed first after a set change;
   - before signing a state claim a node journals it durably, and refuses to sign a
     different claim for a slot it signed.
+- **Verified (E9.5, D-223).** The simulator runs the detector on every node of every
+  scenario against a ground truth; a fault-injection build double-votes on a version 5
+  devnet in CI and is caught, slashed and removed on every node. Lock violations
+  ("amnesia") are modelled, not yet evidence.
 
 ### Toy transactions (decision D-17)
 
@@ -864,6 +868,13 @@ height, a boundary certificate included, is evidence against each signer while i
 epoch ended at most the evidence window ago (D-218, D-220); keys compromised after that
 are still answered only by weak subjectivity.
 
+Beyond the bound, D-218's evidence is not enough: Byzantine validators that never sign
+two statements for one slot can still fork the chain by voting against their locks
+("amnesia"). The model shows that every such fork leaves validators holding at least a
+third of the power provably culpable by a lock violation, two signed votes whose blocks'
+headers show the later one justifying a lower view than the earlier (D-223, see
+[amnesia](#amnesia-e95-d-223)). Version 5 does not take that evidence; it is in Later.
+
 ### Required cases (verification review, 2026-11-10)
 
 - Cross-epoch replay: B3; tested in E6.4, and under a different set at the M6
@@ -940,6 +951,32 @@ violated:
 | `epochs_notruncate` | Epoch 0 finalizes suffix blocks above the boundary (B1 broken) | `Safety` |
 | `witness_epoch_commit` | Asserts epoch 1 commits nothing | `NoEpochOneCommit` |
 | `witness_suffix` | Asserts epoch 0 certifies nothing above the boundary | `NoCertifiedSuffix` |
+
+### Amnesia (E9.5, D-223)
+
+`spec/tla/Amnesia.tla` asks who can be blamed when the bound is broken. Honest behaviour,
+the reductions, blocks and commits are `HotStuff2.tla`'s. Byzantine votes are explicit
+instead of free: each Byzantine validator votes at most once per view, so it never signs
+two statements for one slot and D-218's evidence never applies, but it may ignore its
+lock and vote in views in any order. `Accountable` holds when the chain is safe or the
+validators that signed a lock violation hold at least a third of the power; a lock
+violation is two votes by one key in views v1 < v2 where the block voted in v2 justifies
+a lower view than the block voted in v1. An honest validator never signs one: its votes
+rise in view, and each block it votes for justifies at least its lock, which is at least
+every justify it voted for before.
+
+| Configuration | Validators and power | Views, blocks per view | Distinct states | Time | Result |
+| --- | --- | --- | --- | --- | --- |
+| `amnesia_fork` | 2 honest and 2 Byzantine, power 1 each | 1–4, 1 | 12,865 | 3 s | `Safety` violated, as expected: a fork with no same-slot conflict |
+| `amnesia_accountable` | 2 honest and 2 Byzantine, power 1 each | 1–4, 2 | 540,181 | 36 s | Pass: every fork leaves a third of the power culpable |
+| `amnesia_safe` | 3 honest and 1 Byzantine, power 1 each | 1–4, 2 | 849,821 | 1 min 1 s | Pass: under the bound, safe |
+
+TLC 2.19 (tla2tools v1.7.4) on the 2-core Linux container, 2026-11-28, run alone. In the
+fork TLC finds, both Byzantine validators vote in view 2 for a block justified by view 1's
+and in view 3 for a conflicting block justified by genesis, each pair a lock violation, and
+honest votes complete the certificates on both branches until both commit. Two mutants of the model were caught: no culprits
+(`Accountable` violated) and honest votes ignoring the lock (`Safety` violated under
+`amnesia_safe`). `amnesia_fork` runs on every change with the other negative controls.
 
 `spec/tla/run.sh` downloads the pinned jar, verifies its checksum, and checks
 every configuration against its expected outcome. The model does not check

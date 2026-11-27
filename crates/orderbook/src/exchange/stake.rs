@@ -40,8 +40,10 @@ pub struct Caught {
 }
 
 impl Caught {
+    /// Rounded up (D-224), so caught keys holding a third of a set's power
+    /// together always reach the cap.
     fn share(&self) -> u128 {
-        u128::from(self.power) * u128::from(PPB) / u128::from(self.total.max(1))
+        (u128::from(self.power) * u128::from(PPB)).div_ceil(u128::from(self.total.max(1)))
     }
 }
 

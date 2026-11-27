@@ -15,6 +15,8 @@ pub mod client;
 pub mod config;
 pub mod entries;
 pub mod evidence;
+#[cfg(feature = "faults")]
+pub mod faults;
 pub mod fetch;
 pub mod keys;
 pub mod preverify;

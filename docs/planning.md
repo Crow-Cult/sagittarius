@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-27. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. M9, accountability (evidence and slashing), is in progress: decided (D-217 to D-219) and specified (D-220, protocol version 5); evidence in the node next. Then come B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
+Status: updated 2026-11-28. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. M9, accountability (evidence, stake and slashing), is done (D-217 to D-224): version 5 catches validators that sign two conflicting statements, slashes them by rule and removes them for good, opt-in on the devnet. Then come B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -40,7 +40,7 @@ decisions log.
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
 | W4 | Wallet connection: Ethereum and Solana first | Done (2026-11-27, D-209 to D-216) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
-| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | In progress: E9.1 decided, E9.2 specified, E9.3 catches and slashes, E9.4 manages stake (2026-11-27, D-217 to D-222) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
+| M9 | Accountability: equivocation evidence, stake and slashing (after W4) | Done (2026-11-28, D-217 to D-224): caught in the simulator and on the devnet, slashed by rule, removed for good; amnesia modelled and recorded | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
 | M10 | Token economics (after M9) | Planned (2026-11-26) | Supply, rewards and fees decided, documented with their assumptions and reviewed legally; rewards and fees distributed by rule and conserved, equal on every node |
 | M11 | Aggregate or threshold signatures (after M10) | Planned (2026-11-26) | Certificates of a new protocol version, verified by nodes and the browser, with golden vectors; certificate size and verification cost measured against the baseline |
@@ -192,7 +192,12 @@ In order, the work that unblocks the most:
     runs with genesis bonds; nodes catch, persist, gossip and propose evidence; execution
     slashes, burns and removes. E9.4 done (D-222): registration, Bond and Unbond from both
     account kinds, automatic release, reads and proofs of stake verified by the SDK, and a
-    version 5 devnet in CI. Next: E9.5, the exit gate.
+    version 5 devnet in CI. E9.5 done (D-223, D-224), and M9 with it: the simulator checks every
+    honest node's detector against the ground truth over every scenario; TLA+ shows that
+    beyond the fault bound a fork needs no same-slot conflict ("amnesia") but leaves a
+    third of the power provably culpable by lock violations, recorded in Later; split
+    proposals are harmless alone; a fault-injection build double-votes on a version 5
+    devnet in CI and is caught, slashed and removed on every node. Next: B1.
 
 ---
 
@@ -1679,7 +1684,7 @@ Done when: the testnet has run a week with its report published, and the web app
 
 ---
 
-## M9 — Accountability: evidence, stake and slashing (in progress)
+## M9 — Accountability: evidence, stake and slashing (done)
 
 Today a validator that signs two conflicting votes or proposals is tolerated (safety holds
 while Byzantine power stays below a third of each epoch's set) but never caught or punished,
@@ -1784,17 +1789,34 @@ entry from the read; range proofs would close it.
 
 ### E9.5 Verification and exit gate
 
-- [ ] Simulator scenarios: an equivocating validator caught and slashed across an epoch
+- [x] Simulator scenarios: an equivocating validator caught and slashed across an epoch
       boundary; a third of the power equivocating together loses everything; honest
       validators never slashed under crashes, restarts and partitions.
-- [ ] The model: whether a fork is possible under these rules without a same-slot conflict
+- [x] The model: whether a fork is possible under these rules without a same-slot conflict
       ("amnesia"), and if so what evidence would catch it, decided then.
-- [ ] The devnet: a validator made to equivocate is caught, slashed and removed on every
+- [x] The devnet: a validator made to equivocate is caught, slashed and removed on every
       node, in CI.
 
 Done when: an equivocating validator is caught in the simulator and on the devnet, its
 evidence is committed, it is slashed by rule and leaves the next set, and no honest validator
 is slashed in any scenario.
+
+Done (2026-11-27): [D-223](adr/D-223-e9-5-exit-gate-an-accountability-monitor-amnesia-modelled-and-recorded-split-proposals-harmless-alone-a-fault-injection-devnet.md);
+D-219 accepted, so D-217 to D-223 all are. Every simulated node runs D-221's detector, and
+each of the 39 scenarios checks it against a ground truth kept apart: no false catch, no
+pair received in one incarnation left uncaught, no honest key caught, honest state claims
+included (`seven-two-faulty` catches all 8 equivocations). Execution: a third of the power
+caught together loses its whole bond and the other two thirds run on; that needed
+[D-224](adr/D-224-slashing-shares-round-up-so-a-third-of-the-power-loses-everything.md):
+shares rounded down had left a third at 999,999,999 ppb, so they now round up (new vector
+`rule.third`). `spec/tla/Amnesia.tla`:
+beyond the bound, a fork with no same-slot conflict (`amnesia_fork`); every such fork leaves
+a third of the power provably culpable by lock violations (`amnesia_accountable`); under the
+bound, safe (`amnesia_safe`). Split proposals: harmless alone (`twins-livelessness`). The
+node's `faults` feature and `scripts/devnet.py --equivocate`, in CI: v3 double-votes once
+and every node slashes it 7,500 of 10,000 and runs epoch 1 without it. Found too: D-221's
+counters never reached `/status`; now they do. Equivocations whose halves reach different
+nodes stay uncaught (one vote pair of 8 in `competing-forks`).
 
 ---
 
@@ -1903,3 +1925,5 @@ Each item needs its own decision and verification evidence before work starts.
 | Epic | Depends on | Note |
 | --- | --- | --- |
 | Leverage and perpetual markets | M5, W4 | Margin, funding, liquidation, oracle. Decided after W4 (2026-11-26). |
+| Lock-violation evidence (amnesia) | M9 | Beyond the fault bound a fork needs no same-slot conflict, but leaves a third of the power provably culpable by two votes and their blocks' headers (D-223, `spec/tla/Amnesia.tla`). Needs headers in evidence and forensics over committed certificates; a protocol version. |
+| Relaying signed statements | M9 | Catch equivocations whose halves reach different nodes (D-221, D-223); costs a relay on every message. |

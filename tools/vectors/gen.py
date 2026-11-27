@@ -1969,7 +1969,8 @@ def check_evidence(entry, context, current_epoch, records, caught, t, window):
 
 
 def share(o):
-    return o["power"] * PPB // o["total"]
+    # Rounded up (D-224): a third of the power together reaches the cap.
+    return -(-o["power"] * PPB // o["total"])
 
 
 def recompute(caught, t, window):
@@ -2251,12 +2252,32 @@ def build_accountability():
     recompute(lower, t + 5, window)
     assert lower["x"]["rate"] == 600_000_000 and lower["x"]["slashed"] == 600
     emit("rule.never_lowered", u32(lower["x"]["rate"]) + u64(lower["x"]["slashed"]))
-    # A third of the power together loses everything: 4 of 10 → 3 × 40% capped.
+    # More than a third loses everything: 4 of 10 → 3 × 40% capped.
     third_power = {"z": {"power": 4, "total": 10, "offence_time": 0, "base": 777, "rate": 0,
                          "slashed": 0}}
     burnt = recompute(third_power, t, window)
     assert (third_power["z"]["rate"], burnt["z"]) == (CAP, 777)
     emit("rule.cap", u32(CAP) + u64(777))
+    # Exactly a third, in shares that are not whole ppb (D-224): shares round
+    # up, so it reaches the cap. 1 of 6 is caught first at 3 × 166,666,667;
+    # then 2 of 6 together lose everything. Rounded down they would stop at
+    # 999,999,999. Three of nine, likewise.
+    sixths = {"a": {"power": 1, "total": 6, "offence_time": 0, "base": 10_000, "rate": 0,
+                    "slashed": 0}}
+    first = recompute(sixths, t, window)["a"]
+    first_rate = sixths["a"]["rate"]
+    sixths["b"] = {"power": 1, "total": 6, "offence_time": 0, "base": 10_000, "rate": 0,
+                   "slashed": 0}
+    second = recompute(sixths, t, window)
+    assert (first_rate, first) == (500_000_001, 5_000)
+    assert (sixths["a"]["rate"], sixths["b"]["rate"]) == (CAP, CAP)
+    assert (second["a"], second["b"]) == (5_000, 10_000)
+    ninths = {k: {"power": 1, "total": 9, "offence_time": 0, "base": 1, "rate": 0,
+                  "slashed": 0} for k in "xyz"}
+    recompute(ninths, t, window)
+    assert all(o["rate"] == CAP for o in ninths.values())
+    emit("rule.third", u32(first_rate) + u64(first) + u32(CAP) + u64(second["a"])
+         + u64(second["b"]))
     # Taking 750: the bond (600) first, then unbonding funds oldest first.
     bonded, left = take(600, [(t + 2, 100), (t + 1, 300)], 750)
     assert (bonded, left) == (0, [(t + 1, 150), (t + 2, 100)])

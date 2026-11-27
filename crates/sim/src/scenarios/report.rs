@@ -219,12 +219,26 @@ fn fault_programs(s: &mut String, catalog: &[Entry]) {
         let o = &e.outcome;
         let _ = writeln!(
             s,
-            "Trace `{}…`, {} events, ended at {} ms; Byzantine equivocations caught: {}.",
+            "Trace `{}…`, {} events, ended at {} ms; Byzantine equivocations signed: {}, \
+             caught by honest nodes (D-221): {}.",
             short(&o.trace),
             o.events,
             o.end_ms,
-            o.equivocations
+            o.equivocations,
+            o.caught
         );
+        if !o.by_kind.is_empty() {
+            let kinds: Vec<String> = o
+                .by_kind
+                .iter()
+                .map(|(kind, (signed, jointly, caught))| {
+                    format!(
+                        "{kind}s {signed} signed, {jointly} with both halves at honest nodes, {caught} caught"
+                    )
+                })
+                .collect();
+            let _ = writeln!(s, "\nBy kind: {}.", kinds.join("; "));
+        }
         if !o.violations.is_empty() {
             let _ = writeln!(s, "\nViolations: `{:?}`.", o.violations);
             if let Some(first) = &o.first {

@@ -453,6 +453,19 @@ async fn status(State(api): State<Api>) -> Response {
         "epoch": s.epoch,
         "follower": s.follower,
         "proposals_sent": s.proposals_sent,
+        // D-221, D-222: accountability, as the runtime counts it.
+        "evidence": {
+            "detected": s.evidence_detected,
+            "admitted": s.evidence_admitted,
+            "held": s.evidence_held,
+            "refused": s.evidence_refused,
+        },
+        "registrations": {
+            "admitted": s.registrations_admitted,
+            "held": s.registrations_held,
+            "refused": s.registrations_refused,
+        },
+        "claims_refused": s.claims_refused,
     }))
     .into_response()
 }

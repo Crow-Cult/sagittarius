@@ -77,7 +77,7 @@ Four equal validators, no faults.
 
 No injected faults.
 
-Trace `4e20b7ae6ac0992d…`, 2403 events, ended at 1079 ms; Byzantine equivocations caught: 0.
+Trace `4e20b7ae6ac0992d…`, 2403 events, ended at 1079 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### healthy-seven
 
@@ -85,7 +85,7 @@ Seven equal validators, no faults.
 
 No injected faults.
 
-Trace `142f384146f4c19b…`, 3272 events, ended at 863 ms; Byzantine equivocations caught: 0.
+Trace `142f384146f4c19b…`, 3272 events, ended at 863 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### unequal-stake
 
@@ -95,7 +95,7 @@ Stakes 1, 2, 3, 4; the power-3 validator is silent (3B < W).
 byzantine.3 = silent
 ```
 
-Trace `3653782ba7ddc205…`, 1755 events, ended at 1685 ms; Byzantine equivocations caught: 0.
+Trace `3653782ba7ddc205…`, 1755 events, ended at 1685 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### faulty-leader
 
@@ -105,7 +105,7 @@ One silent validator of four: its views time out.
 byzantine.0 = silent
 ```
 
-Trace `e86f2d0bf11f6067…`, 1795 events, ended at 1645 ms; Byzantine equivocations caught: 0.
+Trace `e86f2d0bf11f6067…`, 1795 events, ended at 1645 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### seven-two-faulty
 
@@ -117,7 +117,9 @@ byzantine.7 = impersonate replay=200
 twins = 1
 ```
 
-Trace `0e9d02bb2b19eda9…`, 3770 events, ended at 1143 ms; Byzantine equivocations caught: 8.
+Trace `0e9d02bb2b19eda9…`, 3770 events, ended at 1143 ms; Byzantine equivocations signed: 8, caught by honest nodes (D-221): 8.
+
+By kind: proposals 4 signed, 4 with both halves at honest nodes, 4 caught; votes 4 signed, 4 with both halves at honest nodes, 4 caught.
 
 ### delayed-qc
 
@@ -127,7 +129,7 @@ A Byzantine node holds QC-carrying messages back 15Δ (late QC reveal).
 byzantine.2 = delay=newviews,proposals:300
 ```
 
-Trace `bc9a9489f3fed632…`, 2468 events, ended at 2136 ms; Byzantine equivocations caught: 0.
+Trace `bc9a9489f3fed632…`, 2468 events, ended at 2136 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### isolated-minority
 
@@ -137,7 +139,7 @@ One node cut off for 3 s, then GST.
 phase.0 = 0..3000 partition=3
 ```
 
-Trace `251bd079e940074e…`, 4430 events, ended at 3036 ms; Byzantine equivocations caught: 0.
+Trace `251bd079e940074e…`, 4430 events, ended at 3036 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### no-quorum-split
 
@@ -147,7 +149,7 @@ A 2 | 2 split for 2 s: no quorum anywhere, then GST.
 phase.0 = 0..2000 partition=0,1|2,3
 ```
 
-Trace `846a438186127981…`, 2275 events, ended at 2910 ms; Byzantine equivocations caught: 0.
+Trace `846a438186127981…`, 2275 events, ended at 2910 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### partition-healing
 
@@ -159,7 +161,7 @@ phase.1 = 1000..2000 partition=0,1|2,3
 phase.2 = 2000..3000 partition=3
 ```
 
-Trace `0d99f5de5fde339a…`, 2109 events, ended at 3262 ms; Byzantine equivocations caught: 0.
+Trace `0d99f5de5fde339a…`, 2109 events, ended at 3262 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### repeated-view-changes
 
@@ -169,7 +171,7 @@ Trace `0d99f5de5fde339a…`, 2109 events, ended at 3262 ms; Byzantine equivocati
 phase.0 = 0..3000 loss=400 delay=1..60
 ```
 
-Trace `db4c96ca593f82b0…`, 2829 events, ended at 3686 ms; Byzantine equivocations caught: 0.
+Trace `db4c96ca593f82b0…`, 2829 events, ended at 3686 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### lagging-recovery
 
@@ -179,7 +181,7 @@ The low-stake node is down 7.7 s, falls over 128 blocks behind, and catches up b
 crash.0 = 1@300..8000
 ```
 
-Trace `f891c58508b95799…`, 12949 events, ended at 8070 ms; Byzantine equivocations caught: 0.
+Trace `f891c58508b95799…`, 12949 events, ended at 8070 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### crash-boundaries
 
@@ -192,7 +194,7 @@ crash.2 = 2@2500..2510
 crash.3 = 3@3500..3501
 ```
 
-Trace `29ab6dfbd93b62fa…`, 7198 events, ended at 3547 ms; Byzantine equivocations caught: 0.
+Trace `29ab6dfbd93b62fa…`, 7198 events, ended at 3547 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### competing-forks
 
@@ -206,7 +208,9 @@ phase.3 = 3100..3800 partition=4,2,3|0,1
 twins = 0
 ```
 
-Trace `b4499311293d84a2…`, 5237 events, ended at 4016 ms; Byzantine equivocations caught: 15.
+Trace `b4499311293d84a2…`, 5237 events, ended at 4016 ms; Byzantine equivocations signed: 15, caught by honest nodes (D-221): 13.
+
+By kind: proposals 7 signed, 7 with both halves at honest nodes, 7 caught; votes 8 signed, 7 with both halves at honest nodes, 6 caught.
 
 ### duplicate-traffic
 
@@ -217,7 +221,7 @@ byzantine.1 = replay=300
 phase.0 = 0..3000 dup=500 delay=1..60
 ```
 
-Trace `71eefb02d806e2e4…`, 3615 events, ended at 3051 ms; Byzantine equivocations caught: 0.
+Trace `71eefb02d806e2e4…`, 3615 events, ended at 3051 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### payload-withholding
 
@@ -227,7 +231,7 @@ A Byzantine leader shows proposals to one node and withholds votes.
 byzantine.3 = split=0 withhold=votes
 ```
 
-Trace `afc614e6ef3caed3…`, 2254 events, ended at 1793 ms; Byzantine equivocations caught: 0.
+Trace `afc614e6ef3caed3…`, 2254 events, ended at 1793 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### lock-split
 
@@ -237,7 +241,7 @@ Two-phase livelessness: a Byzantine leader shows its QC to one node only (needs 
 byzantine.3 = split=0 withhold=votes,newviews,timeouts
 ```
 
-Trace `5f683c6df704791d…`, 2721 events, ended at 2106 ms; Byzantine equivocations caught: 0.
+Trace `5f683c6df704791d…`, 2721 events, ended at 2106 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### resource-flood
 
@@ -248,7 +252,7 @@ byzantine.2 = flood=200
 lanes = 64
 ```
 
-Trace `04353b857f642ab7…`, 7130 events, ended at 723 ms; Byzantine equivocations caught: 0.
+Trace `04353b857f642ab7…`, 7130 events, ended at 723 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### twins-livelessness
 
@@ -261,7 +265,9 @@ phase.0 = 0..2000 delay=1..60
 twins = 0
 ```
 
-Trace `6ac529623d51d4be…`, 2953 events, ended at 2590 ms; Byzantine equivocations caught: 9.
+Trace `6ac529623d51d4be…`, 2953 events, ended at 2590 ms; Byzantine equivocations signed: 9, caught by honest nodes (D-221): 0.
+
+By kind: proposals 4 signed, 4 with both halves at honest nodes, 0 caught; votes 5 signed, 0 with both halves at honest nodes, 0 caught.
 
 ### crashed-validator
 
@@ -271,7 +277,7 @@ One silent validator of four from the start: replaced as leader after the activi
 byzantine.0 = silent
 ```
 
-Trace `0fdf7475195d9053…`, 10358 events, ended at 6554 ms; Byzantine equivocations caught: 0.
+Trace `0fdf7475195d9053…`, 10358 events, ended at 6554 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### slow-validator
 
@@ -279,7 +285,7 @@ Stakes 1, 10, 10, 10; the power-1 validator is 12 ms slower than the rest yet ke
 
 No injected faults.
 
-Trace `73ee5ed866812c8d…`, 24235 events, ended at 11637 ms; Byzantine equivocations caught: 0.
+Trace `73ee5ed866812c8d…`, 24235 events, ended at 11637 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### dropped-votes
 
@@ -289,7 +295,7 @@ As slow-validator, and a Byzantine validator drops the slow one's vote from its 
 byzantine.2 = omit=1
 ```
 
-Trace `4b563ccc5da81861…`, 24259 events, ended at 11873 ms; Byzantine equivocations caught: 0.
+Trace `4b563ccc5da81861…`, 24259 events, ended at 11873 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### exchange-healthy
 
@@ -297,7 +303,7 @@ The devnet exchange on four equal validators: clients trade, cancel, transfer an
 
 No injected faults.
 
-Trace `eccb148c1cec97a3…`, 2443 events, ended at 1084 ms; Byzantine equivocations caught: 0.
+Trace `eccb148c1cec97a3…`, 2443 events, ended at 1084 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### exchange-crashes
 
@@ -310,7 +316,7 @@ crash.2 = 2@2500..2510
 crash.3 = 3@3500..3501
 ```
 
-Trace `c1642595e1131508…`, 7285 events, ended at 3563 ms; Byzantine equivocations caught: 0.
+Trace `c1642595e1131508…`, 7285 events, ended at 3563 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### exchange-lagging
 
@@ -320,7 +326,7 @@ The exchange's low-stake node falls over 128 blocks behind and catches up by ran
 crash.0 = 1@300..8000
 ```
 
-Trace `617fd3444631ff99…`, 13241 events, ended at 8070 ms; Byzantine equivocations caught: 0.
+Trace `617fd3444631ff99…`, 13241 events, ended at 8070 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### exchange-byzantine-leader
 
@@ -330,7 +336,7 @@ The exchange with a Byzantine leader that shows proposals to one node and withho
 byzantine.3 = split=0 withhold=votes
 ```
 
-Trace `f1d2751708d4dbff…`, 2293 events, ended at 1794 ms; Byzantine equivocations caught: 0.
+Trace `f1d2751708d4dbff…`, 2293 events, ended at 1794 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### clock-skew
 
@@ -338,7 +344,7 @@ Protocol version 2 (block timestamps); one clock 5 s ahead, two others 700 ms ap
 
 No injected faults.
 
-Trace `62ef412420262b66…`, 3019 events, ended at 2865 ms; Byzantine equivocations caught: 0.
+Trace `62ef412420262b66…`, 3019 events, ended at 2865 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-handoff
 
@@ -346,7 +352,7 @@ Protocol version 2 across the first epoch boundary (height 1,000): each node clo
 
 No injected faults.
 
-Trace `63864b7c6749bd4a…`, 64403 events, ended at 27942 ms; Byzantine equivocations caught: 0.
+Trace `63864b7c6749bd4a…`, 64403 events, ended at 27942 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-set-change
 
@@ -354,7 +360,7 @@ A set change signed by all four validators in epoch 0 sets the powers to 1, 2, 3
 
 No injected faults.
 
-Trace `c36d871151d0f904…`, 64278 events, ended at 28030 ms; Byzantine equivocations caught: 0.
+Trace `c36d871151d0f904…`, 64278 events, ended at 28030 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-crashes
 
@@ -367,7 +373,7 @@ crash.2 = 2@25350..26500
 crash.3 = 3@25150..25152
 ```
 
-Trace `d8946d19a7be3468…`, 63949 events, ended at 28128 ms; Byzantine equivocations caught: 0.
+Trace `d8946d19a7be3468…`, 63949 events, ended at 28128 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-add
 
@@ -375,7 +381,7 @@ A fifth key follows epoch 0 by committed ranges; a set change adds it and it pro
 
 No injected faults.
 
-Trace `328622e00f77075e…`, 68983 events, ended at 27967 ms; Byzantine equivocations caught: 0.
+Trace `328622e00f77075e…`, 68983 events, ended at 27967 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-remove
 
@@ -385,7 +391,7 @@ Five validators; a set change removes the fifth, which is cut off across the bou
 phase.0 = 27500..29000 partition=0,1,2,3|4
 ```
 
-Trace `95d4f5c4d815bc58…`, 80843 events, ended at 30502 ms; Byzantine equivocations caught: 0.
+Trace `95d4f5c4d815bc58…`, 80843 events, ended at 30502 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-replace-key
 
@@ -395,7 +401,7 @@ Validator 3's key is compromised and replays old messages; a set change moves it
 byzantine.3 = replay=300
 ```
 
-Trace `df09061e118450f4…`, 68930 events, ended at 28245 ms; Byzantine equivocations caught: 0.
+Trace `df09061e118450f4…`, 68930 events, ended at 28245 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-partition
 
@@ -406,7 +412,7 @@ crash.0 = 4@26000..27000
 phase.0 = 25000..27500 partition=0,1,2,4|3
 ```
 
-Trace `7766f8b6283e42cf…`, 69074 events, ended at 29923 ms; Byzantine equivocations caught: 0.
+Trace `7766f8b6283e42cf…`, 69074 events, ended at 29923 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### epoch-byzantine-outgoing
 
@@ -418,7 +424,9 @@ byzantine.5 = split=1 withhold=votes,newviews,timeouts
 twins = 4
 ```
 
-Trace `cd2df59bfcda73cd…`, 91791 events, ended at 34359 ms; Byzantine equivocations caught: 6.
+Trace `cd2df59bfcda73cd…`, 91791 events, ended at 34359 ms; Byzantine equivocations signed: 6, caught by honest nodes (D-221): 0.
+
+By kind: proposals 3 signed, 3 with both halves at honest nodes, 0 caught; votes 3 signed, 0 with both halves at honest nodes, 0 caught.
 
 ### tree-epoch-handoff
 
@@ -426,7 +434,7 @@ The exchange on protocol version 3 (D-207's default) across the first epoch boun
 
 No injected faults.
 
-Trace `812ce8c0b14e0029…`, 67849 events, ended at 27733 ms; Byzantine equivocations caught: 0.
+Trace `812ce8c0b14e0029…`, 67849 events, ended at 27733 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### tree-set-change
 
@@ -434,7 +442,7 @@ As epoch-set-change, on the exchange at version 3: the new powers take over at t
 
 No injected faults.
 
-Trace `78bad5fb1a0163df…`, 67702 events, ended at 27925 ms; Byzantine equivocations caught: 0.
+Trace `78bad5fb1a0163df…`, 67702 events, ended at 27925 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### tree-epoch-crashes
 
@@ -447,7 +455,7 @@ crash.2 = 2@25350..26500
 crash.3 = 3@25150..25152
 ```
 
-Trace `a5cda3b7cc728661…`, 67744 events, ended at 28666 ms; Byzantine equivocations caught: 0.
+Trace `a5cda3b7cc728661…`, 67744 events, ended at 28666 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### tree-byzantine-leader
 
@@ -457,7 +465,7 @@ The exchange at version 3 with a Byzantine leader that shows proposals to one no
 byzantine.3 = split=0 withhold=votes
 ```
 
-Trace `055d43ffd161f167…`, 4102 events, ended at 2622 ms; Byzantine equivocations caught: 0.
+Trace `055d43ffd161f167…`, 4102 events, ended at 2622 ms; Byzantine equivocations signed: 0, caught by honest nodes (D-221): 0.
 
 ### beyond-the-bound
 
@@ -469,7 +477,9 @@ phase.1 = 1500..3000 partition=4,1,2|0,5,3
 twins = 0,1
 ```
 
-Trace `d87a0c629f53dcb7…`, 520 events, ended at 378 ms; Byzantine equivocations caught: 8.
+Trace `d87a0c629f53dcb7…`, 520 events, ended at 378 ms; Byzantine equivocations signed: 8, caught by honest nodes (D-221): 0.
+
+By kind: proposals 2 signed, 2 with both halves at honest nodes, 0 caught; votes 6 signed, 0 with both halves at honest nodes, 0 caught.
 
 Violations: `[Fork { height: 2, a: 3, b: 2 }, Fork { height: 3, a: 3, b: 2 }, Fork { height: 2, a: 2, b: 3 }, RootMismatch { height: 2, a: 2, b: 3 }]`.
 First at 378 ms, event 520: `Fork { height: 2, a: 3, b: 2 }`.

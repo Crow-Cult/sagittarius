@@ -129,6 +129,13 @@ async fn an_equivocating_validator_is_caught_slashed_and_removed_at_the_boundary
     assert_eq!(s.evidence_detected, 1);
     assert_eq!(s.evidence_admitted, 1);
     assert_eq!(s.committed, Height::ZERO);
+    // Reported as D-221 says, in `/status`.
+    let reported = get(&alone, "/status").await.1;
+    assert_eq!(
+        reported["evidence"],
+        json!({ "detected": 1, "admitted": 1, "held": 1, "refused": 0 })
+    );
+    assert_eq!(reported["claims_refused"], 0);
     // A second pair of the same kind changes nothing: one per offender.
     let more = [5u8, 6].map(|b| net.vote(ROGUE, Round::new(8), block(b)));
     for vote in more {

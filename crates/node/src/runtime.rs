@@ -2558,6 +2558,39 @@ impl Runtime<'_> {
     }
 
     /// Logs and counts what is broadcast, then sends it.
+    /// D-223, the `faults` feature only: once armed, sign a second vote
+    /// for another block in this vote's slot, past the safety journal, and
+    /// send both to every peer.
+    #[cfg(feature = "faults")]
+    fn double_vote(&mut self, msg: &ConsensusMsg) {
+        use sagittarius_types::Statement as _;
+        let ConsensusMsg::Vote(vote) = msg else {
+            return;
+        };
+        if !crate::faults::double_vote(vote.view) {
+            return;
+        }
+        let block_id = crate::faults::other_block(vote.block_id);
+        let statement = sagittarius_types::VoteStatement {
+            context: *self.genesis.context(),
+            epoch: vote.epoch,
+            view: vote.view,
+            block_id,
+        };
+        let second = sagittarius_types::Vote {
+            block_id,
+            signature: statement.sign_with(self.signer),
+            ..*vote
+        };
+        tracing::warn!(
+            epoch = vote.epoch.get(),
+            view = vote.view.get(),
+            "FAULT INJECTED: signed a second, conflicting vote (D-223)"
+        );
+        self.broadcast(&ConsensusMsg::Vote(*vote));
+        self.broadcast(&ConsensusMsg::Vote(second));
+    }
+
     fn broadcast(&mut self, msg: &ConsensusMsg) {
         match msg {
             ConsensusMsg::Timeout(t) => {
@@ -2698,6 +2731,8 @@ impl Runtime<'_> {
                     }
                     msg => msg,
                 };
+                #[cfg(feature = "faults")]
+                self.double_vote(&msg);
                 let _ = self.transport.send(&to, &msg);
             }
             Effect::Broadcast(msg) => self.broadcast(&msg),

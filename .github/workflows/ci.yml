@@ -35,6 +35,9 @@ jobs:
       # D-81: the storage library as a node builds it, without the test-only
       # `faults` feature (tests turn it on through a dev-dependency).
       - run: cargo clippy -p sagittarius-storage --lib --locked -- -D warnings
+      # D-223: the node's fault-injection build stays clean too; it is
+      # built only for the equivocation devnet, never released.
+      - run: cargo clippy -p sagittarius-node --features faults --all-targets --locked -- -D warnings
 
   devnet:
     name: four-validator devnet with a killed node (D-93)
@@ -59,6 +62,10 @@ jobs:
       # set change, the leaver's bond is paid back after its last epoch, and
       # the light client proves the joiner's stake.
       - run: python3 scripts/devnet.py --protocol-version 5 --light-client
+      # D-223 (E9.5): a validator built with the `faults` feature double-votes
+      # once; the honest nodes catch it, every node slashes it the same, it
+      # leaves the set at the boundary, and the other three go on.
+      - run: python3 scripts/devnet.py --equivocate
       # Version 3 and 2 chains stay valid: no wallet accounts (D-207), and
       # commitment 1 alone (D-174).
       - run: python3 scripts/devnet.py --protocol-version 3 --light-client

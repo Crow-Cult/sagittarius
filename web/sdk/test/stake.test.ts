@@ -236,6 +236,7 @@ const NOT_FOR_CLIENTS: Record<string, string> = Object.fromEntries([
     "rule.correlated",
     "rule.never_lowered",
     "rule.cap",
+    "rule.third",
     "rule.take",
     "rule.release",
     "rule.frozen_until",

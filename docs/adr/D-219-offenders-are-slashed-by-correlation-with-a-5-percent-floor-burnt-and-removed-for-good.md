@@ -1,7 +1,7 @@
 ---
 id: D-219
 title: An offender loses max(5%, 3 × the share of power caught in the window) of its bond, burnt, and its key leaves the set for good
-status: proposed
+status: accepted
 date: 2026-11-27
 deciders: [maintainer]
 area: protocol
@@ -10,7 +10,15 @@ refines: [D-149, D-217, D-218]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - orderbook/tests/accountability::evidence_is_caught_slashed_at_the_correlated_rate_and_burnt
+  - orderbook/tests/accountability::a_lone_small_offender_pays_the_floor
+  - orderbook/tests/accountability::frozen_offenders_are_raised_across_epochs_and_rates_never_fall
+  - orderbook/tests/accountability::a_third_of_the_power_caught_together_loses_everything
+  - orderbook/tests/accountability::a_caught_key_leaves_the_next_set_for_good
+  - orderbook/tests/accountability::with_every_member_caught_the_chain_halts_at_the_boundary
+  - orderbook/tests/accountability::slashing_takes_the_bond_then_unbonding_funds_oldest_first_and_they_stay_frozen
+  - sim/tests/catalog::the_scenario_matrix_passes_and_renders_the_report
+  - scripts/devnet.py
 ---
 
 # D-219: An offender loses max(5%, 3 × the share of power caught in the window) of its bond, burnt, and its key leaves the set for good

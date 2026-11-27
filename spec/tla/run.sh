@@ -6,7 +6,7 @@
 #
 # Negative controls and witnesses (each a few seconds): nolock broken
 # witness_commit witness_fork epochs_nocommit epochs_notruncate
-# witness_epoch_commit witness_suffix.
+# witness_epoch_commit witness_suffix amnesia_fork.
 #
 # Needs Java 11 or later; set JAVA to override the java binary.
 set -euo pipefail
@@ -31,6 +31,8 @@ expected() {
     epochs_nocommit | epochs_notruncate) echo Safety ;;
     witness_epoch_commit) echo NoEpochOneCommit ;;
     witness_suffix) echo NoCertifiedSuffix ;;
+    amnesia_fork) echo Safety ;;
+    amnesia_accountable | amnesia_safe) echo pass ;;
     *) return 1 ;;
   esac
 }
@@ -40,6 +42,7 @@ expected() {
 module() {
   case "$1" in
     epochs* | witness_epoch_commit | witness_suffix) echo MCEpochs.tla ;;
+    amnesia*) echo MCAmnesia.tla ;;
     *) echo MC.tla ;;
   esac
 }
@@ -60,7 +63,7 @@ fi
 
 configs=("$@")
 if [[ ${#configs[@]} -eq 0 ]]; then
-  configs=(nolock broken witness_commit witness_fork epochs_nocommit epochs_notruncate witness_epoch_commit witness_suffix heavy epochs weighted equal)
+  configs=(nolock broken witness_commit witness_fork epochs_nocommit epochs_notruncate witness_epoch_commit witness_suffix amnesia_fork amnesia_safe amnesia_accountable heavy epochs weighted equal)
 fi
 
 work=$(mktemp -d)

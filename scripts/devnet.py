@@ -62,6 +62,15 @@ committing on all five.
     scripts/devnet.py --protocol-version 5
                                       a version 5 exchange (D-220): bonds,
                                       registration, unbonding and release
+    scripts/devnet.py --equivocate    version 5 with a faulty validator (E9.5,
+                                      D-223): v3 runs a build with the `faults`
+                                      feature and `--fault double-vote=VIEW`;
+                                      the honest nodes catch it, every node
+                                      slashes it the same, it leaves the set
+                                      at the boundary, and the other three go on
+    scripts/devnet.py --faulty-binary PATH
+                                      with --equivocate: that build instead of
+                                      building one
 
 Standard library only.
 """
@@ -185,6 +194,8 @@ class Node:
         self.listen = f"127.0.0.1:{free_port()}"
         self.api = f"127.0.0.1:{free_port()}"
         self.process = None
+        # D-223: flags after `run --config`, for the faulty validator only.
+        self.extra = []
         self.log_path = self.dir / "node.log"
 
     def write_config(self, genesis, peers):
@@ -208,7 +219,7 @@ class Node:
     def start(self):
         log_file = open(self.log_path, "a")
         self.process = subprocess.Popen(
-            [str(self.binary), "run", "--config", str(self.dir / "node.toml")],
+            [str(self.binary), "run", "--config", str(self.dir / "node.toml"), *self.extra],
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
@@ -242,6 +253,23 @@ def build(release):
     # repository, where cargo ran), else ./target.
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     return target / ("release" if release else "debug") / "sagittarius-node"
+
+
+def build_faulty(release):
+    """D-223: the node with the `faults` feature, copied aside as
+    `sagittarius-node-faults`; then the ordinary binary is built again in its
+    place (only the node crate relinks), so nothing else runs the faulty one."""
+    args = ["cargo", "build", "--locked", "-p", "sagittarius-node", "--bin", "sagittarius-node"]
+    if release:
+        args.append("--release")
+    log("building sagittarius-node with the faults feature (D-223)")
+    subprocess.run([*args, "--features", "faults"], cwd=ROOT, check=True)
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    built = target / ("release" if release else "debug") / "sagittarius-node"
+    faulty = built.with_name("sagittarius-node-faults")
+    shutil.copy2(built, faulty)
+    subprocess.run(args, cwd=ROOT, check=True)
+    return faulty
 
 
 FAST = ["--delta-ms", 50, "--base-ms", 200, "--cap-ms", 4000]
@@ -776,6 +804,100 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
     log(f"all {len(codes)} nodes stopped cleanly")
 
 
+# D-223: the faulty validator double-votes at the first view from this one,
+# early in epoch 0.
+FAULT_VIEW = 30
+
+
+def equivocation(binary, faulty, workdir):
+    """E9.5 (D-223): v3 double-votes once, and the honest nodes catch it,
+    every node slashes it the same at the correlated rate and freezes it, it
+    leaves the set at the next boundary, and the other three go on."""
+    nodes, genesis, client = setup(binary, workdir, version="5")
+    client_dir = Path(client["dir"])
+    rogue = nodes[3]
+    honest = nodes[:3]
+    rogue.binary = faulty
+    rogue.extra = ["--fault", f"double-vote={FAULT_VIEW}"]
+    rogue_id = rogue.identity["validator_id"]
+    for node in nodes:
+        node.start()
+    try:
+        wait("all four validators to finalize blocks", lambda: all(n.committed() >= 3 for n in nodes))
+        log(f"all validators are finalizing; v3 runs the faulty build, set to double-vote "
+            f"at view {FAULT_VIEW}")
+
+        def caught():
+            records = []
+            for node in nodes:
+                stake = validator_stake(node, rogue_id)
+                if not stake or not stake["caught"]:
+                    return None
+                records.append(stake)
+            return records
+        records = wait("every node to catch and slash v3", caught)
+        record = records[0]["caught"]
+        for node, stake in zip(nodes, records):
+            if stake["caught"] != record or stake["bonded"] != records[0]["bonded"]:
+                raise RuntimeError(f"v{node.index} disagrees: {stake} vs {records[0]}")
+        if record["slashed"] <= 0 or records[0]["bonded"] + record["slashed"] != GENESIS_BOND:
+            raise RuntimeError(f"slashed {record['slashed']} of {GENESIS_BOND}, "
+                               f"bonded {records[0]['bonded']}")
+        statuses = [n.status() for n in honest]
+        detected = sum(s["evidence"]["detected"] for s in statuses)
+        if detected < 1 or any(s["evidence"]["admitted"] < 1 for s in statuses):
+            raise RuntimeError(f"evidence counts {statuses}")
+        injected = [line for line in rogue.log_path.read_text().splitlines()
+                    if "FAULT INJECTED" in line]
+        if len(injected) != 1:
+            raise RuntimeError(f"v3 logged {len(injected)} injected faults")
+        log(f"v3 double-voted once; {detected} honest node(s) caught it, all three admitted the "
+            f"evidence, and every node slashed {record['slashed']} of its {GENESIS_BOND} STAKE "
+            f"(rate {record['rate_ppb'] / 1e7:.0f}%) in epoch {record['epoch']}")
+
+        ids = [submit(binary, genesis, client_dir, n, honest[n % 3]) for n in range(10)]
+        wait("10 transactions to commit everywhere",
+             lambda: committed_everywhere(nodes, ids, True))
+
+        def removed():
+            sets = []
+            for node in nodes:
+                body = validators(node)
+                if body is None or body["epoch"] <= record["epoch"]:
+                    return None
+                sets.append((body["epoch"], [v["id"] for v in body["validators"]]))
+            if any(s != sets[0] for s in sets):
+                raise RuntimeError(f"the nodes report different sets: {sets}")
+            return sets[0]
+        epoch, members = wait("the next epoch on every node", removed, timeout=3 * TIMEOUT)
+        expected = [n.identity["validator_id"] for n in honest]
+        if sorted(members) != sorted(expected):
+            raise RuntimeError(f"epoch {epoch} set {members}, expected v0 to v2 alone")
+        wait("v3 to follow", lambda: (rogue.status() or {}).get("follower"))
+        stake = validator_stake(nodes[0], rogue_id)
+        if stake["member"] or stake["pending"]:
+            raise RuntimeError(f"v3 still in a set: {stake}")
+        log(f"epoch {epoch} runs with v0 to v2 alone; v3 follows without signing")
+
+        later = [submit(binary, genesis, client_dir, n, honest[n % 3]) for n in range(10, 20)]
+        wait("10 transactions after the boundary on all four",
+             lambda: committed_everywhere(nodes, later, True))
+        common = same_blocks(nodes)
+        log(f"10 more transactions committed; all four agree up to height {common}")
+    except Exception:
+        for node in nodes:
+            print(f"--- v{node.index} log tail ---\n{node.tail()}", file=sys.stderr)
+        raise
+    finally:
+        for node in nodes:
+            if node.process and node.process.poll() is None:
+                node.process.send_signal(signal.SIGTERM)
+    codes = [node.process.wait(timeout=20) for node in nodes if node.process]
+    if any(code != 0 for code in codes):
+        raise RuntimeError(f"unclean exit codes {codes}")
+    log(f"all {len(codes)} nodes stopped cleanly")
+
+
 def serve(binary, workdir, endpoints, version=None):
     """Four validators on the exchange, for tests that drive them (W1.6).
     `endpoints` gets, once every node finalizes: each node's API, process
@@ -843,11 +965,24 @@ def main():
     parser.add_argument("--light-client", action="store_true",
                         help="versions 3 and 4: check every node with the SDK's light client "
                              "(D-198); on 4, also the SDK's wallet flow (D-214)")
+    parser.add_argument("--equivocate", action="store_true",
+                        help="version 5 with v3 double-voting from a fault-injection build "
+                             "(E9.5, D-223): caught, slashed and removed")
+    parser.add_argument("--faulty-binary", type=Path,
+                        help="with --equivocate: this `faults` build instead of building one")
     args = parser.parse_args()
     version = args.protocol_version or default_version(args.app)
+    if args.equivocate and (args.app != "exchange" or version != "5" and args.protocol_version
+                            or args.light_client or args.serve or args.keep):
+        parser.error("--equivocate runs a version 5 exchange on its own")
+    if args.faulty_binary and not args.equivocate:
+        parser.error("--faulty-binary needs --equivocate")
     if args.light_client and version not in ("3", "4", "5"):
         parser.error("--light-client needs protocol version 3 to 5 (4 is the exchange's default)")
 
+    faulty = None
+    if args.equivocate:
+        faulty = args.faulty_binary or build_faulty(args.release)
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))
     workdir.mkdir(parents=True, exist_ok=True)
@@ -863,8 +998,11 @@ def main():
                 shutil.rmtree(workdir, ignore_errors=True)
         return 0
     try:
-        scenario(binary.resolve(), workdir.resolve(), args.keep, args.app,
-                 args.protocol_version, args.light_client)
+        if faulty:
+            equivocation(binary.resolve(), faulty.resolve(), workdir.resolve())
+        else:
+            scenario(binary.resolve(), workdir.resolve(), args.keep, args.app,
+                     args.protocol_version, args.light_client)
     except Exception as error:  # noqa: BLE001 - report and fail
         log(f"FAILED: {error}")
         return 1

@@ -263,7 +263,22 @@ pub enum Violation {
         validator: usize,
         view: u64,
     },
-    /// A validator signed two votes in a view or two proposals in a round.
+    /// E9.5 (D-221): an honest node caught an honest validator: an honest
+    /// key would be slashed.
+    FalseCatch {
+        node: usize,
+        validator: usize,
+        kind: &'static str,
+    },
+    /// E9.5 (D-221): an honest node received two conflicting statements
+    /// that verify for one slot, from their signer, and did not catch them.
+    Uncaught {
+        node: usize,
+        validator: usize,
+        kind: &'static str,
+    },
+    /// A validator signed two votes in a view or two proposals in a round,
+    /// or (E9.5) two state claims for one height and commitment.
     DoubleSign {
         validator: usize,
         kind: &'static str,
@@ -456,6 +471,10 @@ pub struct ConsensusNode<'a> {
     /// as a tree that is not deterministic would be (D-203).
     pub tree_fault: bool,
     outgoing_votes: Vec<sagittarius_types::StateVote>,
+    /// E9.5 (D-221): what this node caught in what it received.
+    pub(crate) detector: super::accountability::Detector,
+    /// E9.5: every state claim this validator signed, across incarnations.
+    pub signed_claims: Vec<sagittarius_types::StateVote>,
 }
 
 impl<'a> ConsensusNode<'a> {
@@ -505,6 +524,8 @@ impl<'a> ConsensusNode<'a> {
             tree_roots: Vec::new(),
             tree_fault: false,
             outgoing_votes: Vec::new(),
+            detector: super::accountability::Detector::default(),
+            signed_claims: Vec::new(),
         }
     }
 
@@ -1365,6 +1386,7 @@ impl<'a> ConsensusNode<'a> {
             let outcome = self.certifier.own(claim);
             self.on_certified(outcome);
             self.outgoing_votes.push(vote);
+            self.signed_claims.push(vote);
             self.on_state_vote(&vote);
         }
     }
@@ -1477,6 +1499,9 @@ impl SimNode for ConsensusNode<'_> {
                 if let Some(program) = self.program.as_mut() {
                     program.incoming(&msg);
                 }
+                // E9.5 (D-221): the detector sees everything that arrives.
+                let sender = net.id(self.parts.roles.layout[from]);
+                self.detector.observe(net, sender, &msg);
                 // D-151 B3: consensus messages count only in their own
                 // epoch; the next epoch's wait until this node starts it.
                 let Some(msg) = self.route_epoch(ctx, from, msg) else {
@@ -1568,6 +1593,7 @@ impl SimNode for ConsensusNode<'_> {
         self.follow_fetch = None;
         self.certifier = sagittarius_consensus::StateCertifier::new();
         self.outgoing_votes.clear();
+        self.detector.crash();
         self.journal = self.journal.restart();
         self.timers.clear();
         self.fetch_timers.clear();
@@ -1749,11 +1775,16 @@ pub(crate) fn prefix_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> 
 /// across all incarnations of all nodes holding their key.
 pub(crate) fn signing_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation> {
     let mut by_validator: BTreeMap<usize, Vec<&Authorization>> = BTreeMap::new();
+    let mut claims_of: BTreeMap<usize, Vec<&sagittarius_types::StateVote>> = BTreeMap::new();
     for node in nodes {
         by_validator
             .entry(node.validator)
             .or_default()
             .extend(node.signed.iter());
+        claims_of
+            .entry(node.validator)
+            .or_default()
+            .extend(node.signed_claims.iter());
     }
     let mut out = Vec::new();
     for (validator, signed) in by_validator {
@@ -1761,6 +1792,25 @@ pub(crate) fn signing_violations(nodes: &[&ConsensusNode<'_>]) -> Vec<Violation>
         let mut votes: BTreeMap<(u64, u64), BlockId> = BTreeMap::new();
         let mut proposals: BTreeMap<(u64, u64), BlockId> = BTreeMap::new();
         let mut reported = BTreeSet::new();
+        // E9.5 (D-221): state claims too, by (epoch, height, commitment).
+        let mut claims: BTreeMap<(u64, u64, u8), sagittarius_types::StateClaim> = BTreeMap::new();
+        for vote in claims_of.get(&validator).into_iter().flatten() {
+            let slot = (
+                vote.epoch.get(),
+                vote.claim.height.get(),
+                vote.claim.commitment,
+            );
+            if let Some(previous) = claims.insert(slot, vote.claim)
+                && previous != vote.claim
+                && reported.insert(("state", (slot.0, slot.1)))
+            {
+                out.push(Violation::DoubleSign {
+                    validator,
+                    kind: "state",
+                    view: slot.1,
+                });
+            }
+        }
         for a in signed {
             let (kind, slot, block, seen) = match a {
                 Authorization::Vote(s) => (

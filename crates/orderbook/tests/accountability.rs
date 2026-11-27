@@ -644,10 +644,11 @@ fn frozen_offenders_are_raised_across_epochs_and_rates_never_fall() {
     let kept: Vec<_> = entries.iter().copied().filter(|e| e.id != a).collect();
     assert_eq!(exec.system().unwrap().next_validators(), kept.as_slice());
     // B, power 2 of 9, in epoch 1, exactly the window after A's offence:
-    // both count, 1/10 + 2/9 tripled, and A, still frozen, is raised too.
+    // both count, 1/10 + 2/9 tripled (2/9 rounded up, D-224), and A, still
+    // frozen, is raised too.
     chain.time = end0 + WINDOW - 10;
     let r = chain.run(&mut exec, vec![double_vote(&net, two, 1, 3, kept.clone())]);
-    let rate = 3 * (100_000_000 + 222_222_222);
+    let rate = 3 * (100_000_000 + 222_222_223);
     assert_eq!(
         r,
         [ExchangeReceipt::Evidence(EvidenceOutcome::Slashed {
@@ -731,6 +732,64 @@ fn a_caught_key_leaves_the_next_set_for_good() {
         restored.state().recompute(&Blake3Hasher),
         *exec.state().accumulator()
     );
+}
+
+/// E9.5's scenario (D-219, D-223): a third of the power equivocating in one
+/// window loses everything, the rest lose nothing, and the chain goes on
+/// without them from the boundary.
+#[test]
+fn a_third_of_the_power_caught_together_loses_everything() {
+    let net = network(&[1; 6]);
+    let entries = net.genesis().config().validators.clone();
+    let mut exec = executor(&net);
+    let mut chain = Chain::new(network(&[1; 6]));
+    let supply = exec.state().supply_of(STAKE);
+    // E9.2's `rule.third` (D-224): rate ‖ slash, then cap ‖ both slashes.
+    let v = &vectors()["rule.third"];
+    let u32_at = |i: usize| u32::from_be_bytes(v[i..i + 4].try_into().unwrap());
+    let u64_at = |i: usize| u64::from_be_bytes(v[i..i + 8].try_into().unwrap());
+    // One sixth, its share rounded up: 3 × 166,666,667 ppb.
+    let r = chain.run(&mut exec, vec![double_vote(&net, 0, 0, 4, entries.clone())]);
+    assert_eq!(
+        r,
+        [ExchangeReceipt::Evidence(EvidenceOutcome::Slashed {
+            amount: BOND / 2,
+            rate_ppb: 500_000_001
+        })]
+    );
+    assert_eq!((u32_at(0), u64_at(4)), (500_000_001, BOND / 2));
+    // Then a third: 100%, the first raised to it. Rounded down, it would
+    // stop at 999,999,999 ppb.
+    let r = chain.run(&mut exec, vec![double_claim(&net, 1, 10)]);
+    assert_eq!(
+        r,
+        [ExchangeReceipt::Evidence(EvidenceOutcome::Slashed {
+            amount: BOND,
+            rate_ppb: 1_000_000_000
+        })]
+    );
+    assert_eq!(
+        (u32_at(12), u64_at(16), u64_at(24)),
+        (1_000_000_000, BOND / 2, BOND)
+    );
+    for i in 0..6 {
+        let expected = if i < 2 { 0 } else { BOND };
+        assert_eq!(exec.state().bonded(&net.id(i)), expected, "validator {i}");
+    }
+    assert_eq!(exec.state().caught(&net.id(0)).unwrap().slashed, BOND);
+    assert_eq!(exec.state().burnt(STAKE), 2 * BOND);
+    assert_eq!(exec.state().supply_of(STAKE), supply - 2 * BOND);
+    // The other two thirds take over at the boundary, and the chain goes on.
+    chain.up_to(&mut exec, 1_000).unwrap();
+    let kept: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|e| e.id != net.id(0) && e.id != net.id(1))
+        .collect();
+    assert_eq!(kept.len(), 4);
+    assert_eq!(exec.system().unwrap().next_validators(), kept.as_slice());
+    chain.run(&mut exec, vec![]);
+    assert_eq!(exec.system().unwrap().current(), kept.as_slice());
 }
 
 #[test]

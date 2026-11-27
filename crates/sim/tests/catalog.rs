@@ -32,6 +32,8 @@ fn the_scenario_matrix_passes_and_renders_the_report() {
         "{crashed:.1} blocks/s against {healthy:.1}"
     );
 
+    accountability(&catalog);
+
     // D-138: far-ahead blocks were refused, and every node still committed.
     let skew = catalog
         .iter()
@@ -107,6 +109,38 @@ fn forks(fixture: &sagittarius_sim::Fixture) -> bool {
             .iter()
             .any(|v| matches!(v, Violation::Fork { .. }))
     })
+}
+
+/// E9.5 (D-221, D-223): what the honest nodes' detectors caught.
+fn accountability(catalog: &[sagittarius_sim::scenarios::report::Entry]) {
+    // Every honest node catches every equivocation it received both
+    // halves of (the run's `Uncaught` and `FalseCatch` checks
+    // passed above); here, that catches happen, and what is left uncaught.
+    for e in catalog {
+        for (kind, &(signed, jointly, caught)) in &e.outcome.by_kind {
+            assert!(caught <= jointly && jointly <= signed, "{}: {kind}", e.name);
+        }
+    }
+    let kinds = |name: &str| {
+        catalog
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} ran"))
+            .outcome
+            .by_kind
+            .clone()
+    };
+    // Twins whose halves meet at honest nodes are caught, votes and
+    // proposals alike.
+    let seven = kinds("seven-two-faulty");
+    assert_eq!(seven.get("vote"), Some(&(4, 4, 4)), "{seven:?}");
+    assert_eq!(seven.get("proposal"), Some(&(4, 4, 4)), "{seven:?}");
+    assert!(kinds("competing-forks")["vote"].2 > 0);
+    // A split proposal is seen by honest nodes only between them, so no
+    // single node catches it; it forks nothing (the run passed).
+    let split = kinds("twins-livelessness");
+    assert_eq!(split["proposal"].2, 0, "{split:?}");
+    assert!(split["proposal"].1 > 0, "{split:?}");
 }
 
 /// Two Byzantine validators of four (3B >= W) break safety: the

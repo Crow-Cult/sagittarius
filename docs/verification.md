@@ -1317,6 +1317,28 @@ unbonding amounts not compared, unbonding fields swapped, the bond notice left u
 unbond shown as a bond, no bond section read, a slash read without its amount. None survived
 the first run; one harness pattern failed to compile and was rewritten.
 
+### Exit gate (E9.5)
+
+| Requirement | Evidence |
+| --- | --- |
+| Every honest simulated node catches every equivocation it receives, and nothing else; no honest validator is ever caught, under crashes, restarts, partitions and Byzantine behaviour (D-221, D-223) | `sim/tests/catalog::the_scenario_matrix_passes_and_renders_the_report`: each of the 39 scenarios runs D-221's detector on every node and checks it against a ground truth kept apart (`FalseCatch`, `Uncaught`), honest state claims included as double signs; `seven-two-faulty` catches all 4 vote and 4 proposal equivocations, `competing-forks` catches votes, `twins-livelessness` catches no split proposal and forks nothing; caught ≤ received jointly ≤ signed everywhere; the report counts them per run and kind (`docs/m3-acceptance.md`). `sim/tests/byzantine::twins_equivocate_and_honest_nodes_stay_safe_and_live`: honest nodes catch the twins. |
+| The detector's rules, one by one | `sim::scenarios::accountability::tests::a_member_s_own_conflicting_pair_is_caught_and_catchable`, `sim::scenarios::accountability::tests::a_pair_relayed_by_another_is_not_the_relay_s_to_report`, `sim::scenarios::accountability::tests::a_forged_first_statement_does_not_hide_the_genuine_pair` (and is no conflict in the ground truth), `sim::scenarios::accountability::tests::a_crash_forgets_the_first_half`. |
+| A third of the power caught together loses everything; the rest run on (D-219, D-224) | `orderbook/tests/accountability::a_third_of_the_power_caught_together_loses_everything`, against E9.2's new vector `rule.third`: two of six caught in one window, the first at 500,000,001 ppb (its share rounded up), then both at the cap, both bonds burnt, the other four untouched and the next set. `tools/vectors/gen.py --check` (three of nine reach the cap too). |
+| Beyond the bound, forks without a same-slot conflict, and who is to blame (D-223) | TLC: `spec/tla/amnesia_fork.cfg` (`Safety` violated), `spec/tla/amnesia_accountable.cfg` (a third of the power culpable by lock violations in every fork), `spec/tla/amnesia_safe.cfg` (safe under the bound); see [protocol.md](protocol.md#amnesia-e95-d-223). |
+| A validator made to equivocate is caught, slashed and removed on every node of a live network (D-223) | `scripts/devnet.py --equivocate`, in CI: v3, built with the node's `faults` feature and run with `--fault double-vote=30`, double-votes once; every honest node catches it or admits the evidence, every node slashes it 7,500 of 10,000 (75%) in epoch 0, epoch 1's set is v0 to v2 on every node with v3 following, and transactions commit on all four after the boundary. The ordinary binary refuses `--fault`. |
+| `/status` reports evidence as D-221 says | `node/tests/accountability::an_equivocating_validator_is_caught_slashed_and_removed_at_the_boundary`: `evidence` `{detected, admitted, held, refused}` and `claims_refused`. |
+
+Mutants, 14, each caught. For D-224, 2: shares rounded down in the executor or in the reference. In the simulator, 7: a forged remembered statement not
+replaced, statements relayed by another member counted, a crash keeping the detector's
+memory, nothing caught, the ground truth counting forged statements, proposals never
+caught (the scenarios' `Uncaught`), and Byzantine nodes' catches counted as honest. In the
+node, 3: `/status` hiding detected evidence, the fault firing on every vote, the second
+vote never sent (the devnet fails). In the model, 2: no culprits, and honest votes ignoring
+the lock.
+One survived the first run: the ground truth counting a forged statement as half of a
+pair; the forged-statement test now asserts the ground truth too. One harness pattern did
+not compile and was rewritten.
+
 ## Simulator contract
 
 ```text

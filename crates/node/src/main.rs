@@ -18,7 +18,7 @@
 //! sagittarius-node set-change sign --genesis FILE --change FILE --key FILE [--out FILE]
 //! sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE...
 //!                  --api ADDR[,ADDR...]
-//! sagittarius-node run --config FILE
+//! sagittarius-node run --config FILE [--fault double-vote=VIEW]   (--fault: the `faults` feature only, D-223)
 //! sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS
 //!                  [--accounts N] [--seed N] [--batch-ms N]
 //! sagittarius-node version
@@ -58,7 +58,7 @@ const USAGE: &str = "usage:
   sagittarius-node set-change propose --genesis FILE --api ADDR --validator PUBKEY[:POWER]... --out FILE
   sagittarius-node set-change sign --genesis FILE --change FILE --key FILE [--out FILE]
   sagittarius-node set-change submit --genesis FILE --change FILE --signature FILE... --api ADDR[,ADDR...]
-  sagittarius-node run --config FILE
+  sagittarius-node run --config FILE   (a `faults` build also takes --fault double-vote=VIEW, D-223)
   sagittarius-node load --genesis FILE --api ADDR[,ADDR...] --rate TX_PER_S --duration SECS [--accounts N] [--seed N] [--batch-ms N]
   sagittarius-node version
 --validator, --fund, --fund-key, --operator, --signature and the tx actions may be repeated; any other flag at most once";
@@ -1024,9 +1024,23 @@ async fn post_set_change(
 
 fn run(args: &[String]) -> Result<(), Failure> {
     let f = flags(args)?;
+    #[cfg(not(feature = "faults"))]
     only(&f, &["config"], &[])?;
+    #[cfg(feature = "faults")]
+    only(&f, &["config", "fault"], &[])?;
+    // D-223: a fault-injection build only.
+    #[cfg(feature = "faults")]
+    let fault = optional::<sagittarius_node::faults::Fault>(&f, "fault")?;
     let config = NodeConfig::load(Path::new(one(&f, "config")?)).map_err(run_err)?;
     init_logs(&config);
+    #[cfg(feature = "faults")]
+    if let Some(fault) = fault {
+        sagittarius_node::faults::arm(fault);
+        tracing::warn!(
+            ?fault,
+            "FAULT INJECTION armed: this node will break the rules on purpose"
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

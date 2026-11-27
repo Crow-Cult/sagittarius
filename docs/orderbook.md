@@ -560,13 +560,17 @@ action (wallet, v5) = … | 0x02 Bond ‖ validator [32] ‖ amount u64
 
 ```text
 time(o)    = offence_time(o) if set, else t                       (an open epoch counts as now)
-share(o)   = ⌊power(o) · 10^9 / total(o)⌋                         ppb
+share(o)   = ⌈power(o) · 10^9 / total(o)⌉                         ppb, rounded up (D-224)
 s(o)       = Σ share(o') over caught keys o' with |time(o') − time(o)| ≤ W
 rate(o)    = max(rate(o), min(CAP, max(FLOOR, MULTIPLIER · s(o))))   never lowered
 slash(o)   = ⌊base(o) · rate(o) / 10^9⌋ − slashed(o)              taken from bonded, then unbonding oldest first
 frozen(o)  = offence_time(o) = 0, or t < offence_time(o) + FREEZE
 ```
 
+- **Why shares round up (D-224).** Caught keys holding at least a third of their set's
+  power together always reach `CAP`, however the third is split and whatever the total;
+  rounding down left a third at 999,999,999 ppb. An inexact share costs an offender less
+  than 1 ppb more.
 - **When rates are recomputed.** For every caught key still frozen, whenever evidence
   commits and at every boundary block, in key order.
 - **What moves.** Each slash burns from the bond asset's supply and adds to `burnt`. A

@@ -56,6 +56,7 @@ fn twins_equivocate_and_honest_nodes_stay_safe_and_live() {
     // the honest nodes, so each twin builds on what its side saw.
     let parts = setup.parts_with(Roles::honest(4).twin(0));
     let mut caught = 0;
+    let mut detected = 0;
     for seed in 1..=4 {
         let timeline = Timeline::synchronous(15)
             .then("1000..1700 partition=0,1,2|4,3".parse().unwrap())
@@ -81,8 +82,11 @@ fn twins_equivocate_and_honest_nodes_stay_safe_and_live() {
             "{evidence:?}"
         );
         caught += evidence.len();
+        // E9.5 (D-221): honest nodes caught some of it.
+        detected += sagittarius_sim::scenarios::caught(&c);
     }
     assert!(caught > 0, "the twins signed conflicting statements");
+    assert!(detected > 0, "honest nodes caught the twins");
 }
 
 #[test]
