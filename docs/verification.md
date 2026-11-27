@@ -1087,7 +1087,7 @@ separately.
 
 | Requirement | Evidence |
 | --- | --- |
-| New exchange chains are version 3; key-value chains version 2 (D-207) | `config::genesis::tests::the_builder_defaults_to_version_3_for_the_exchange_and_2_otherwise`; `node/tests/cli::an_exchange_genesis_and_order_transactions` (version 3 and 10,000-block epochs unless asked; versions 2 and 1 on request); `scripts/devnet.py` uses the node's default, and CI runs it with `--light-client` and with `--protocol-version 2`. |
+| New exchange chains are version 3; key-value chains version 2 (D-207; superseded by D-216 in W4.7, version 4) | `config::genesis::tests::the_builder_defaults_to_version_4_for_the_exchange_and_2_otherwise` (since W4.7); `node/tests/cli::an_exchange_genesis_and_order_transactions` (version 3 and 10,000-block epochs unless asked; versions 2 and 1 on request); `scripts/devnet.py` uses the node's default, and CI runs it with `--light-client` and with `--protocol-version 2`. |
 | A node lying about a balance, an order or a link is caught and shown | `web/e2e/tests/verify.spec.ts`: the liar in front of the app's node inflates a balance (refused, signing paused until confirmed), then the size of a resting order once it is verified (refused, and signing pauses again: another value); in a fresh browser it serves epoch links with a signature byte changed, and every value shown is refused under the link. Rules: `web/app/lib/verification.test.ts` (refusing everything covers values not yet shown). |
 | Honest values turn verified within ten heights | The node: `node/tests/proofs::a_change_is_proven_at_the_first_certified_height_after_its_block` (a change committed at height c is first proven at the first certified height at or above c, at most c + 9; every earlier proof holds the old value; five repeated runs). The browser: `verify.spec.ts` shows a funded balance verified within 5 s of first showing it (the e2e devnet makes about 100 blocks a second, so ten heights is a tenth of a second there; at a realistic block rate the browser's next look after a certificate follows within a certificate interval). |
 | The simulator's scenarios pass with commitment 2 certified | `docs/m3-acceptance.md` (38 of 38): `tree-epoch-handoff`, `tree-set-change`, `tree-epoch-crashes` and `tree-byzantine-leader` run the exchange at version 3; every run now also fails if a certifying node ends without commitment 2 certificates, or with the two commitments naming different blocks at one height (`sim/tests/exchange::the_checker_requires_tree_certificates_naming_the_same_blocks`). |
@@ -1209,6 +1209,51 @@ small-order keys usable, a proof's expiry read from another field, and agent ele
 no tree key. One survived the first run, any `v` accepted: decoding already refuses such
 bytes, and for a random `r` recovery bits 2 and 3 fail; a test over small `r`, where they
 can succeed, now catches it.
+
+### App (W4.7)
+
+| Requirement | Evidence |
+| --- | --- |
+| A trader connects either wallet, approves an agent once and trades with no further prompt; revoking stops it (D-209, D-215) | `web/e2e/tests/wallets.spec.ts`, against the e2e devnet, once with an EIP-1193 wallet announced by EIP-6963 and once with a Wallet Standard wallet, each backed by a test key and counting what it would have asked: connect and approve are the only prompts; every node lists the agent, and the light client marks it verified; after funding, orders go out with no prompt, after a reload too, and every node holds them as the wallet account's, the agent's nonce at 2; reconnecting and revoking (the Solana wallet in the Ledger format) are the next two prompts; every node drops the agent, and the app stops trading until it is approved again. The Ethereum test wallet hashes `eth_signTypedData_v4`'s JSON with its own EIP-712 encoder. The pages pass axe. |
+| The wallets' signatures are checked in the browser before anything is sent (D-215) | `web/app/lib/wallets/ethereum.test.ts` (EIP-6963 discovery, one wallet per `rdns`, unsafe icons dropped; the SDK's typed data sent; `v` 0 or 1 normalized; another key's or no signature refused; a refusal read as declined; mixed-case addresses); `web/app/lib/wallets/solana.test.ts` (only Solana wallets that connect and sign messages listed; raw text by default and the envelope for a Ledger, both verifying; a changed message or another key refused). |
+| `eth_signTypedData_v4`'s JSON is the node's digest | `web/sdk/test/wallet.test.ts`: a generic EIP-712 encoder (`web/sdk/test/eip712-generic.ts`), which first reproduces EIP-712's Mail example, gets `eip712Digest` from the JSON for an approval and a revocation at nonce 2^64 − 1; integers travel as decimal strings. |
+| Agent keys can't leave the browser (D-215) | `web/app/lib/agent-key.test.ts`: the key is non-extractable (exporting it throws), kept per wallet account, signs as `verifyAgentTransaction` accepts through `signAgentTransactionWith`; a stored extractable key, a short public key or a non-key is not loaded. `web/sdk/test/wallet.test.ts`: a WebCrypto key signs as the bytes do, and a signer whose key is not the one it names is caught. |
+| The agent's state and the provider's refusals | `web/app/lib/agent-key.test.ts`: none, not approved, expired at its expiry, expiring within a day, ready; a ninth live agent refused but not a renewal or an expired one; paused, blocked, and an agent asked to transfer. `web/sdk/test/sequencer.test.ts`: a refused agent transaction is final, and its nonce is read again unless it was used. |
+| The account page: connect, approve, agents, revoke | `web/app/components/wallet/connect-panel.test.tsx`: the wallets found, connecting one; none found; a remembered wallet reconnected to sign; approving with a name, the Ledger option for Solana only; a refusal shown; approved, expiring and expired keys; eight live agents; no Ed25519; each agent's mark and this browser's named; revoking; nothing signed while paused. `web/app/components/trade/order-form.test.tsx`: a wallet without an approved agent points to the account page. |
+| Agents are proven, and a lie about one is caught (D-199, D-214) | `web/app/lib/verification.test.ts`: an agent's mark, verified while the listed agent is the proven one, unverified when any field changed, refused with its field or everything; a listed agent the root does not hold, or holds otherwise, at exactly that height is a lie. |
+| The proxy passes wallet entries and agent proofs, nothing more (D-180) | `web/app/lib/node-proxy.test.ts` (`POST /entry` forwarded with its body; `/proof/agent/{account}/{agent}` forwarded, its malformed forms refused; two submission routes). |
+| No wallet library beyond the standards reaches the page (D-215) | `web/app/scripts/check-bundle.ts` after the build: the client carries `eth_signTypedData_v4` and the Wallet Standard's event, and none of viem's, ox's or `@solana/kit`'s markers. |
+| Light client syncs asked for at once are serialized | `web/sdk/test/light.test.ts` "syncs asked for at once follow the links one at a time": three syncs at once over one-link pages all reach epoch 3, fetching each page once. Found by the full end-to-end run: the account, its orders and (now) its agents are proven at once, each syncing when its answer names a newer epoch; two pages fetched for the same epoch were both taken, and the second was refused as "a page from epoch 27, asked 28", which paused signing. Before W4.7 orders alone could race this way. |
+| Replayed agent transactions are refused on every node | `web/sdk/scripts/wallet-check.ts` (in `scripts/devnet.py --light-client`): each agent transaction, sent again to each of the five nodes after it committed, is refused as stale. |
+| Version 4 is the exchange's default (D-216) | `config::genesis::tests::the_builder_defaults_to_version_4_for_the_exchange_and_2_otherwise` (versions 2 and 3 on request); `node/tests/cli::an_exchange_genesis_and_order_transactions` (version 4 and 10,000-block epochs; 3, 2 and 1 on request); CI's devnet job runs the default with `--light-client`, then `--protocol-version 3 --light-client` and `--protocol-version 2`; the end-to-end suite runs the default. |
+
+W4's exit gate: a trader connects an Ethereum or a Solana wallet, approves an agent once and
+trades with no further prompt (`web/e2e/tests/wallets.spec.ts`); a revoked agent's
+transaction is refused on every node (`node/tests/wallets::a_wallet_approves_an_agent_that_trades_through_any_node`,
+`web/sdk/scripts/wallet-check.ts`), as is a replayed one (`wallet-check.ts`) and an
+out-of-scope one (the node's rules, `node/tests/wallets`, and execution,
+`orderbook/tests/wallets`); an expired one is refused from its expiry by the latest block's
+time (`node::entries::tests::an_agent_is_refused_from_its_expiry_by_the_latest_block_time`;
+the rule is every node's, not run on a live devnet, which would take 30 days); the vectors
+agree in Rust, Python and TypeScript (`orderbook/tests/wallets::rust_matches_the_wallet_vectors`,
+`tools/vectors/gen.py --check`, `web/sdk/test/vectors.test.ts`); the end-to-end suite runs
+both wallets.
+
+Mutants, 25, each caught. In the unit suites, 22: the Ethereum or Solana signature not
+checked, the address spelled otherwise, the Ledger format ignored, wallets of other chains
+listed, any icon shown, agent keys extractable, extractable keys loaded, renewal a
+millisecond late, an expired agent ready at its expiry, a renewal counted as a ninth agent,
+an agent sending transfers, an agent's name not compared, no `/entry` route, the agent proof
+route unanchored, the 8-agent limit off by one, signing while paused, a refused agent's
+nonce not read again, syncs not serialized, the nonce as a JSON number, no `EIP712Domain`
+in the JSON, and an agent signer not checked. End to end, 3: agents never proven, the agent
+key not kept, the connection not remembered.
+
+One of three full end-to-end runs after the sync fix failed: the Solana wallet's agent
+stayed unverified for 30 s while the app's node showed height 40,999, one block before an
+epoch boundary, and did not advance. Its logs were not kept. Two later full runs, with logs,
+passed, as did a probe that restarted a validator and approved agents just before three
+boundaries (each crossed in about 0.4 s). Recorded as open, unexplained.
 
 
 ## Simulator contract

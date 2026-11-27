@@ -7,7 +7,12 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { mock } from "bun:test"
 
-import { accountMarks, fields, orderMark } from "@/lib/verification"
+import {
+  accountMarks,
+  agentMark,
+  fields,
+  orderMark,
+} from "@/lib/verification"
 
 import { fake } from "./fake"
 
@@ -46,5 +51,15 @@ mock.module("@/lib/verifier", () => ({
       fake.verification.orders.get(fields.order(order.market, order.order)),
       fake.verification.refused
     ),
+  useAgentMark: (agent: Parameters<typeof agentMark>[0]) =>
+    agentMark(
+      agent,
+      fake.verification.agents.get(agent.key),
+      fake.verification.refused
+    ),
   VerifierProvider: ({ children }: { children: unknown }) => children,
+}))
+// W4.7: the wallets the page found, set per test.
+mock.module("@/lib/wallets/discover", () => ({
+  useConnectors: () => fake.connectors,
 }))

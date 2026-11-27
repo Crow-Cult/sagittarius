@@ -243,6 +243,14 @@ export class Sequencer<P> {
         // A malformed body still uses its nonce (D-124).
         this.update(id, { state: "failed", error: "malformed" })
         return
+      case "agent-refused":
+        // D-212: an agent unknown, approved again or expired did not use
+        // its nonce, and nothing after it can run until the agent is
+        // approved again: final, and the nonce is read again. An action
+        // outside the agent's scope used its nonce.
+        this.update(id, { state: "failed", error: `agent refused: ${receipt.refusal}` })
+        if (receipt.refusal !== "not-permitted") this.resyncing = true
+        return
       default:
         this.update(id, { state: "done" })
     }

@@ -4,6 +4,11 @@
  * of its key's configuration. The same markers must appear in the server
  * build, so a renamed message cannot make this check pass vacuously.
  *
+ * D-215: the page reaches wallets through the standards directly. The
+ * client carries the app's own EIP-1193 call and the Wallet Standard's
+ * event, and none of viem, ox or `@solana/kit` (their error texts name
+ * them).
+ *
  *     bun run check-bundle    (after bun run build)
  */
 import { readdirSync, readFileSync, statSync } from "node:fs"
@@ -37,7 +42,21 @@ for (const marker of MARKERS) {
     failed = true
   }
 }
+const WALLETS_PRESENT = ["eth_signTypedData_v4", "wallet-standard:app-ready"]
+const WALLETS_ABSENT = ["Version: viem@", "viem@2", "Version: ox@", "SOLANA_ERROR__"]
+for (const marker of WALLETS_PRESENT) {
+  if (carrying(".next/static", marker).length === 0) {
+    console.error(`no client file carries "${marker}": update WALLETS_PRESENT`)
+    failed = true
+  }
+}
+for (const marker of WALLETS_ABSENT) {
+  for (const f of carrying(".next/static", marker)) {
+    console.error(`${f} carries "${marker}": a wallet library D-215 left out reached the browser`)
+    failed = true
+  }
+}
 if (failed) process.exit(1)
 console.log(
-  `the client bundle carries none of ${MARKERS.length} faucet markers`
+  `the client bundle carries none of ${MARKERS.length} faucet markers, the wallet standards, and none of ${WALLETS_ABSENT.length} wallet library markers`
 )

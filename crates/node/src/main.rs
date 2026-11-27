@@ -208,7 +208,7 @@ fn genesis(args: &[String]) -> Result<(), Failure> {
         "exchange" => builder = builder.exchange(exchange_genesis(&f)?),
         other => return Err(usage(format!("unknown --app {other:?}"))),
     }
-    // D-174, D-207: version 3 on the exchange, 2 on key-value, unless asked.
+    // D-174, D-216: version 4 on the exchange, 2 on key-value, unless asked.
     if let Some(version) = optional(&f, "protocol-version")? {
         builder = builder.protocol_version(version);
     }

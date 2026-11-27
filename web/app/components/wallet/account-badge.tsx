@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useWallet } from "@/lib/wallet"
 
 export function AccountBadge() {
-  const { account } = useWallet()
+  const { account, session } = useWallet()
   return (
     <Link
       href="/account"
@@ -14,8 +14,10 @@ export function AccountBadge() {
       {account === undefined
         ? "…"
         : account === null
-          ? "No key"
-          : `${account.slice(0, 6)}…${account.slice(-4)}`}
+          ? "Connect"
+          : session
+            ? `${session.label.slice(0, 6)}…${session.label.slice(-4)}`
+            : `${account.slice(0, 6)}…${account.slice(-4)}`}
     </Link>
   )
 }

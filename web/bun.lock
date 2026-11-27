@@ -11,6 +11,8 @@
       "dependencies": {
         "@sagittarius/sdk": "workspace:*",
         "@tanstack/react-query": "5.108.4",
+        "@wallet-standard/app": "1.1.1",
+        "@wallet-standard/base": "1.1.1",
         "class-variance-authority": "^0.7.1",
         "cn": "^0.5.2",
         "lightweight-charts": "5.3.0",
@@ -25,6 +27,8 @@
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "21.0.4",
+        "@noble/curves": "2.4.0",
+        "@noble/hashes": "2.4.0",
         "@tailwindcss/postcss": "^4",
         "@testing-library/dom": "10.4.2",
         "@testing-library/react": "16.3.3",
@@ -45,6 +49,8 @@
       "version": "0.0.1",
       "devDependencies": {
         "@axe-core/playwright": "4.14.0",
+        "@noble/curves": "2.4.0",
+        "@noble/hashes": "2.4.0",
         "@playwright/test": "1.63.0",
         "@sagittarius/sdk": "workspace:*",
         "@types/node": "^20",
@@ -534,6 +540,10 @@
     "@unrs/resolver-binding-win32-ia32-msvc": ["@unrs/resolver-binding-win32-ia32-msvc@1.13.0", "", { "os": "win32", "cpu": "ia32" }, "sha512-N4gDKkDoiyIQEcn3vTqe2ksRxUAtBvQ8c5TiT+WonSa6FHgCAY5+RggnZ134hXJoRj57JEjv4/m+i/pAKHWrTQ=="],
 
     "@unrs/resolver-binding-win32-x64-msvc": ["@unrs/resolver-binding-win32-x64-msvc@1.13.0", "", { "os": "win32", "cpu": "x64" }, "sha512-DpLMlAqlrk4zBVK3DiDjwKD0oq7pZNy+8BiIBRuByqb6dm5jsdoLMhIiyh/xR7+WejaW/1Ui+XgbgMNa4+zWJg=="],
+
+    "@wallet-standard/app": ["@wallet-standard/app@1.1.1", "", { "dependencies": { "@wallet-standard/base": "^1.1.1" } }, "sha512-WDGwoByhP5gwHH01r5EaLgQdLVkACPCdOMQhmhn8rsm10h/siSgTorShzBxrn0ExSPof+Lu+C3TfgqBrPa1xoQ=="],
+
+    "@wallet-standard/base": ["@wallet-standard/base@1.1.1", "", {}, "sha512-gggIHTtxicF9XFMQ12DkfS6NAG92Ak795JeSA7f2whAQ6Y3AkMWWuCMxSZXG2NIPN42kEaZSNVjqMsJRaJRxMQ=="],
 
     "acorn": ["acorn@8.19.0", "", { "bin": { "acorn": "bin/acorn" } }, "sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw=="],
 

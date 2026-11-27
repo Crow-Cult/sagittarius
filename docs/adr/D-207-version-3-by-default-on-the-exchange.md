@@ -1,16 +1,15 @@
 ---
 id: D-207
 title: Version 3 by default on the exchange, version 2 on the key-value application
-status: accepted
+status: superseded
 date: 2026-11-25
 deciders: [maintainer]
 area: execution
 kind: code
 refines: [D-203]
 supersedes: [D-174]
-superseded_by: []
+superseded_by: [D-216]
 enforced_by:
-  - config::genesis::tests::the_builder_defaults_to_version_3_for_the_exchange_and_2_otherwise
   - node/tests/cli::an_exchange_genesis_and_order_transactions
   - scripts/devnet.py
   - .github/workflows/ci.yml
@@ -18,6 +17,8 @@ enforced_by:
 
 # D-207: Version 3 by default on the exchange, version 2 on the key-value application
 
+
+Superseded by [D-216](D-216-version-4-by-default-on-the-exchange.md) (W4.7): version 4 is the exchange's default.
 ## Context and problem
 
 Protocol version 3 certifies commitment version 2, the state tree, beside

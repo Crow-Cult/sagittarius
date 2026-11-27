@@ -1,7 +1,7 @@
 ---
 id: D-211
 title: Wallets connect through viem (EIP-6963 injected wallets) and the Solana Wallet Standard, pinned, with no connect kit or hosted service
-status: proposed
+status: accepted
 date: 2026-11-26
 deciders: [maintainer]
 area: web
@@ -10,7 +10,8 @@ refines: [D-181]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - web/e2e/tests/wallets.spec.ts
+  - web/app/scripts/check-bundle.ts
 ---
 
 # D-211: Wallets connect through viem (EIP-6963 injected wallets) and the Solana Wallet Standard, pinned, with no connect kit or hosted service
@@ -59,5 +60,11 @@ Option 1, decided 2026-11-26 (W4.1).
 
 ## Confirmation
 
-Proposed until W4's app epic adds the packages. Then: the bundle check, the
-dependency review notes, and the end-to-end tests with mocked wallets.
+Accepted in W4.7 (2026-11-27) as refined by
+[D-215](D-215-the-app-reaches-wallets-through-the-standards-directly-and-keeps-agent-keys-non-extractable.md):
+no connect kit, no hosted relay, pinned versions, an SDK free of wallets;
+the standards (EIP-1193, EIP-6963, the Wallet Standard) in place of viem
+and `@solana/kit`, which the SDK had made unnecessary. D-215 holds the
+dependency review. Checked by the bundle check
+(`web/app/scripts/check-bundle.ts`) and the end-to-end tests with mocked
+wallets (`web/e2e/tests/wallets.spec.ts`).

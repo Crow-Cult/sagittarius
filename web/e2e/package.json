@@ -10,6 +10,8 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "@playwright/test": "1.63.0",
     "@sagittarius/sdk": "workspace:*",
     "@types/node": "^20",

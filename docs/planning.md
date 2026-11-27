@@ -1,6 +1,6 @@
 # Roadmap and task breakdown
 
-Status: updated 2026-11-26. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is in progress: decided (D-209 to D-211) and specified (D-212), with its crypto (D-213), execution and the node (D-214); the SDK next. T1, the public testnet, is in the backlog until hosting is chosen. After W4 come M9 accountability (evidence and slashing), B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
+Status: updated 2026-11-27. M0 to M6 and M8 are complete; W1 and W2 are done. M7, decision records and team workflow, is in progress (E7.1 to E7.3 done, E7.4 and E7.5 built). W3, partial fills on the screens, is done; W4, wallet connection (Ethereum and Solana first), is done (D-209 to D-216): traders connect a wallet, approve an agent key once and trade without prompts, and version 4 is the exchange's default. T1, the public testnet, is in the backlog until hosting is chosen. After W4 come M9 accountability (evidence and slashing), B1 deposits and withdrawals, M10 token economics, M11 aggregate signatures and M12 separate data availability; leverage stays in Later and is decided after W4. This document
 breaks the milestones of the [implementation plan](implementation-plan.md) into
 epics, tasks, and subtasks. The implementation plan stays the source for
 milestone scope and exit gates; the [decisions](decisions.md) log stays the source
@@ -38,7 +38,7 @@ decisions log.
 | W2 | Landing page in the web app (before M8) | Done (2026-11-24): Fathom's landing at `/`, the brand theme, in the end-to-end suite (D-200, D-201) | Visitors land on a page that explains Sagittarius with live data from the devnet; it passes the same end-to-end and accessibility checks; it can move to its own site by moving one folder |
 | M8 | Verified state in the browser (D-136, D-197 to D-199) | Done (2026-11-25): E8.1 to E8.7; new exchange chains are version 3 (D-207); a lying node is caught in CI | The browser shows its account's balances, nonce and orders verified against a certified root of the current validator set, which it learns from genesis; a node that lies is caught in CI |
 | W3 | Partial fills, market orders and order history on the screens | Done (2026-11-26, D-208) | A trader sees how far each order filled, its fills and fees, places market orders within a slippage bound, sizes orders from the balance, and sees closed orders; the end-to-end suite trades a partial fill |
-| W4 | Wallet connection: Ethereum and Solana first | In progress: W4.1 to W4.6 done (2026-11-27, D-209 to D-214): decided, specified, crypto, execution, node, SDK | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
+| W4 | Wallet connection: Ethereum and Solana first | Done (2026-11-27, D-209 to D-216) | A trader connects an Ethereum or Solana wallet, approves an agent key once and trades without prompts; agents trade only, expire and can be revoked |
 | T1 | Public testnet on real hosts | Backlog (2026-11-26): decided after comparing cloud services | Validators in several regions, the app and faucet deployed, metrics and alerts; a week of uptime with a published report |
 | M9 | Accountability: equivocation evidence, stake and slashing (after W4) | Planned (2026-11-26) | A validator that signs two conflicting statements is caught, its evidence is on chain, it is slashed by rule and leaves the next set; no honest validator is ever slashed, crashes and restarts included |
 | B1 | Deposits and withdrawals from Ethereum and Solana (after M9) | Planned (2026-11-26, D-210) | Funds deposited on Ethereum or Solana are credited to the depositor's wallet account and can be withdrawn by the wallet alone, with attestations from slashable validators |
@@ -175,10 +175,11 @@ In order, the work that unblocks the most:
     services are compared.
 38. ~~W3, partial fills on the screens.~~ Done (2026-11-26, D-208): fill progress and fills
     per order, market orders within a slippage bound, sizing from the balance, order history.
-39. W4, wallet connection, Ethereum and Solana first: in progress. W4.1 decided
-    (2026-11-26, D-209 to D-211): wallet-owned accounts with agent keys, devnet funds until
-    B1, viem and the Solana Wallet Standard. W4.2 specified (D-212, vectors). W4.3 done (D-213). W4.4 done (D-209 and D-212 accepted). W4.5 done (D-214). W4.6 done. Next: W4.7, the app. Leverage is
-    decided after W4, on that foundation, and stays in Later until then.
+39. ~~W4, wallet connection, Ethereum and Solana first.~~ Done (2026-11-27, D-209 to
+    D-216): wallet-owned accounts with agent keys, devnet funds until B1, the wallet
+    standards reached directly (D-215, refining D-211), version 4 the exchange's default
+    (D-216). Leverage is decided after W4, on that foundation, and stays in Later until
+    then.
 40. After W4, the protocol milestones from Later, in this order (decided 2026-11-26): M9
     accountability (equivocation evidence, stake and slashing), M10 token economics, M11
     aggregate or threshold signatures, M12 separate data availability. Each starts with its
@@ -1505,12 +1506,13 @@ rewritten for W3; `trade.spec.ts` extended. See [verification](verification.md#p
 
 ---
 
-## W4 — Wallet connection (in progress)
+## W4 — Wallet connection (done)
 
 Traders connect an existing Ethereum or Solana wallet instead of a key made in the browser.
 The wallet owns the account and approves, once per browser, an agent key that trades for it
 without prompts (D-209); funds stay devnet funds until deposits and withdrawals (B1, D-210);
-wallets are reached through viem and the Solana Wallet Standard (D-211). A protocol version:
+wallets are reached through the wallet standards themselves, without a connect kit (D-211,
+D-215). A protocol version:
 the work runs like M8, specification first. Owner: protocol (W4.2 to W4.4), node (W4.5),
 frontend (W4.6, W4.7).
 
@@ -1524,7 +1526,8 @@ frontend (W4.6, W4.7).
 - [x] Assets: devnet faucet funds in wallet accounts; deposits and withdrawals are B1, after
       M9 (D-210).
 - [x] Libraries: viem with EIP-6963 injected wallets, the Solana Wallet Standard
-      (`@solana/kit`), pinned, no connect kit or hosted service (D-211).
+      (`@solana/kit`), pinned, no connect kit or hosted service (D-211). W4.7 kept the
+      choice and dropped the two packages for the standards they implement (D-215).
 
 Done (2026-11-26): D-209 to D-211 `proposed`, accepted as W4 implements them.
 
@@ -1606,16 +1609,29 @@ usable Ed25519 keys, safe names, place and cancel only), agent records; receipts
 
 ### W4.7 App
 
-- [ ] Connect an Ethereum or Solana wallet; approve an agent once; trade without prompts;
+- [x] Connect an Ethereum or Solana wallet; approve an agent once; trade without prompts;
       see, name and revoke agents (verified marks); the faucet for wallet accounts; browser
       keys kept for the devnet.
-- [ ] End to end with mocked wallets: an EIP-1193 provider and a Wallet Standard wallet backed
+- [x] End to end with mocked wallets: an EIP-1193 provider and a Wallet Standard wallet backed
       by test keys.
 
 Done when: a trader connects an Ethereum or a Solana wallet, approves an agent once and
 trades with no further prompt; a revoked, expired, replayed or out-of-scope agent transaction
 is refused on every node; the vectors agree in Rust, Python and TypeScript; and the
 end-to-end suite runs both wallets.
+
+Done (2026-11-27): [D-215](adr/D-215-the-app-reaches-wallets-through-the-standards-directly-and-keeps-agent-keys-non-extractable.md)
+and [D-216](adr/D-216-version-4-by-default-on-the-exchange.md); D-210 and D-211 accepted.
+`web/app/lib/wallets/` (EIP-6963 and EIP-1193; the Wallet Standard), `lib/agent-key.ts`
+(non-extractable WebCrypto keys), `lib/wallet.tsx` (wallet or devnet key; agent
+transactions through the sequencer), `components/wallet/connect-panel.tsx` (connect,
+approve, agents with marks, revoke); the proxy allows `POST /entry` and `/proof/agent`; the
+SDK signs through `AgentSigner`, gives `eth_signTypedData_v4`'s JSON, and serializes light
+client syncs (a race the full end-to-end run found). Version 4 is the exchange's default.
+The exit gate: `web/e2e/tests/wallets.spec.ts` runs both wallets; revoked, replayed and
+out-of-scope agent transactions are refused on every node (`devnet.py`'s wallet check,
+`node/tests/wallets`), expired ones by `node::entries`; the vectors agree in Rust, Python
+and TypeScript (W4.3, W4.4, W4.6). See [verification](verification.md#app-w47).
 
 ---
 

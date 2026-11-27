@@ -18,9 +18,11 @@ import { useMarkets } from "@/lib/queries"
 import { useTrust } from "@/lib/trust"
 import { useAccountMarks } from "@/lib/verifier"
 import { useWallet } from "@/lib/wallet"
+import { useConnectors } from "@/lib/wallets/discover"
 
 import { Stamp } from "../market/stamp"
 import { VerifiedMark } from "../verify/verified-mark"
+import { ConnectPanel } from "./connect-panel"
 
 function Message({ text, error }: { text: string | null; error?: boolean }) {
   if (!text) return null
@@ -250,33 +252,45 @@ function Balances({ account }: { account: string }) {
   )
 }
 
-export function AccountPanel() {
+/** The devnet key (D-181), second to wallets since W4.7 (D-216). */
+function DevnetKey() {
   const wallet = useWallet()
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
-      <Card>
-        <CardHeader>
+    <Card>
+      <CardHeader>
+        <div className="space-y-1">
+          <CardTitle>Devnet key</CardTitle>
+          <CardDescription>
+            Or trade with a devnet key, made and kept in this browser
+            (IndexedDB) and never sent anywhere. Clearing this site&apos;s data
+            loses it unless you export it.
+          </CardDescription>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {wallet.account === undefined ? null : wallet.account === null ? (
+          <p className="text-sm">No key in this browser yet.</p>
+        ) : (
           <div className="space-y-1">
-            <CardTitle>Your key</CardTitle>
-            <CardDescription>
-              A devnet key, made and kept in this browser (IndexedDB) and never
-              sent anywhere. Clearing this site&apos;s data loses it unless you
-              export it.
-            </CardDescription>
+            <Label>Account</Label>
+            <p className="font-mono text-xs break-all">{wallet.account}</p>
           </div>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {wallet.account === undefined ? null : wallet.account === null ? (
-            <p className="text-sm">No key in this browser yet.</p>
-          ) : (
-            <div className="space-y-1">
-              <Label>Account</Label>
-              <p className="font-mono text-xs break-all">{wallet.account}</p>
-            </div>
-          )}
-          <KeyActions />
-        </CardContent>
-      </Card>
+        )}
+        <KeyActions />
+      </CardContent>
+    </Card>
+  )
+}
+
+export function AccountPanel() {
+  const wallet = useWallet()
+  const connectors = useConnectors()
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <div className="space-y-4">
+        <ConnectPanel connectors={connectors} />
+        {wallet.mode === "key" ? <DevnetKey /> : null}
+      </div>
       {wallet.account ? <Balances account={wallet.account} /> : null}
     </div>
   )

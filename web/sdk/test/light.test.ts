@@ -149,6 +149,25 @@ describe("epoch links (D-171, D-198)", () => {
     }
   })
 
+  test("syncs asked for at once follow the links one at a time (W4.7)", async () => {
+    // The app proves an account, its orders and its agents at once, and each
+    // syncs when its answer names a newer epoch. Two pages fetched for the
+    // same epoch must not be taken one after the other.
+    const client = await LightClient.open(config, { chainId: toHex(chainId) })
+    const calls: bigint[] = []
+    const slow = pages(LINKS, 1, calls)
+    const fetchPage = async (from: bigint) => {
+      await new Promise((r) => setTimeout(r, 5))
+      return slow(from)
+    }
+    expect(await Promise.all([client.sync(fetchPage), client.sync(fetchPage), client.sync(fetchPage)])).toEqual([
+      3n,
+      3n,
+      3n,
+    ])
+    expect(calls).toEqual([0n, 1n, 2n, 3n, 3n])
+  })
+
   test("the wrong genesis, or a forged link, is refused", async () => {
     await expect(LightClient.open(config, { chainId: "00".repeat(32) })).rejects.toThrow(Refused)
     const forged = [

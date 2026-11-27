@@ -39,9 +39,9 @@ python3 scripts/devnet.py --release --serve "$SAG/endpoints.json" --dir "$SAG/de
 ```
 
 It builds `sagittarius-node` in release mode, makes keys and a genesis, and starts four
-validators on localhost: the exchange with a BTC/USDC market, protocol version 3 (the
-default, D-207: both state commitments certified, so the app can verify your balances and
-orders), epochs
+validators on localhost: the exchange with a BTC/USDC market, protocol version 4 (the
+default, D-216: both state commitments certified, so the app can verify your balances and
+orders, and wallet accounts, D-212), epochs
 of 1,000 blocks, and a client key that is funded and is the faucet. It is ready when it prints
 `[devnet] serving; endpoints in …/endpoints.json`. Leave it running;
 **Ctrl-C** stops all four validators and removes `endpoints.json`.
@@ -86,8 +86,16 @@ For a production build instead of the development server: `bun run build`, then
 
 1. On the landing page, the live strip shows the devnet's heights and epoch. Choose
    **Open the app**.
-2. **Account**: **Create a key**. It is made and kept in this browser; **Export encrypted
-   key** saves it to a file protected by a passphrase.
+2. **Account**: connect a wallet, or use a devnet key.
+   - **A wallet** (W4, D-209, D-215): an Ethereum wallet (MetaMask, Rabby and others that
+     announce themselves by EIP-6963) or a Solana wallet (Phantom, Solflare and others of
+     the Wallet Standard). **Connect**, then **Approve agent key**: the wallet signs once,
+     and approves a key kept in this browser that places and cancels your orders for 30
+     days without asking again. It cannot move funds, and cannot be copied out of the
+     browser. Revoke it, or another browser's, from the same page. With a Ledger on Solana,
+     tick **Signing with a Ledger?** first.
+   - **A devnet key** (D-181): **Create a key**. It is made and kept in this browser;
+     **Export encrypted key** saves it to a file protected by a passphrase.
 3. **Get devnet funds**: 1 BTC and 100,000 USDC, once a day per account.
 4. **Markets**, then **BTC/USDC**: enter a price and a size, choose good till cancelled,
    immediate or cancel, or post only, and buy or sell. **Sent from this browser** shows each
@@ -131,7 +139,7 @@ longer.
 | Simulator without the consensus crates | `cargo clippy -p sagittarius-sim --no-default-features --all-targets --locked -- -D warnings`, `cargo test -p sagittarius-sim --no-default-features --locked` | 1 min |
 | M3 acceptance report | `cargo run -p sagittarius-sim --release --locked -- all --check docs/m3-acceptance.md` | 2 min |
 | Storage as a node builds it | `cargo clippy -p sagittarius-storage --lib --locked -- -D warnings` | seconds |
-| Devnet with a killed node and a set change | `python3 scripts/devnet.py --light-client` (version 3, the default: both commitments certified and checked by the SDK's light client, D-207, D-198), then `python3 scripts/devnet.py --protocol-version 2` | 2 min |
+| Devnet with a killed node and a set change | `python3 scripts/devnet.py --light-client` (version 4, the default: both commitments certified and checked by the SDK's light client, and its wallet flow, D-216, D-198, D-214), then `python3 scripts/devnet.py --protocol-version 3 --light-client` and `python3 scripts/devnet.py --protocol-version 2` | 3 min |
 | Performance harness | `python3 scripts/bench.py --smoke` | 1 min |
 | Dependency policy | `cargo install --locked cargo-deny` once, then `cargo deny check advisories bans licenses sources`, `python3 scripts/check_core_deps.py --self-test`, `python3 scripts/check_core_deps.py` | seconds |
 | Decision records | `python3 scripts/check_adr.py --self-test`, `python3 scripts/check_adr.py`, `python3 scripts/check_verification.py` | seconds |

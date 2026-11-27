@@ -16,10 +16,12 @@
  */
 import type {
   AccountView,
+  AgentView,
   OrderId,
   OrdersPage,
   RestingOrder,
   VerifiedAccount,
+  VerifiedAgent,
   VerifiedOrder,
 } from "@sagittarius/sdk"
 import { toHex } from "@sagittarius/sdk"
@@ -69,6 +71,8 @@ export const fields = {
   balance: (asset: number) => `balance:${asset}`,
   order: (market: number, id: OrderId) =>
     `order:${market}:${id.height}.${id.txIndex}.${id.actionIndex}`,
+  /** W4.7 (D-214): an agent of the account, by its key's hex. */
+  agent: (key: string) => `agent:${key}`,
 } as const
 
 /** A value the node showed that its certified root contradicts. */
@@ -262,6 +266,59 @@ export function orderMark(
   if (reason !== undefined) return { kind: "refused", reason }
   if (!proven || proven.resting === null) return UNVERIFIED
   return verifiedIf(restingEquals(proven.resting, live), proven.height)
+}
+
+function agentEquals(
+  proven: NonNullable<VerifiedAgent["record"]>,
+  live: AgentView
+): boolean {
+  return (
+    proven.approval === live.approval &&
+    proven.expiresAt === live.expiresAt &&
+    proven.nonce === live.nonce &&
+    proven.name === live.name
+  )
+}
+
+/**
+ * W4.7: what the node listed as the account's agent `key` for exactly the
+ * proven height, against the agent's proof. As for orders, an agent missing
+ * from the list is the node's word, not a lie: the list is not proven.
+ */
+export function agentLie(
+  key: string,
+  proven: VerifiedAgent,
+  shown: AccountView | undefined
+): Lie | undefined {
+  if (!shown || shown.height !== proven.height) return undefined
+  const listed = shown.agents.find((a) => a.key === key)
+  if (!listed) return undefined
+  const at = `at height ${proven.height}`
+  if (proven.record === null) {
+    return {
+      field: fields.agent(key),
+      reason: `the node listed an agent ${at} that its certified root does not hold`,
+    }
+  }
+  if (!agentEquals(proven.record, listed)) {
+    return {
+      field: fields.agent(key),
+      reason: `the node listed an agent ${at} other than the one its certified root holds`,
+    }
+  }
+  return undefined
+}
+
+/** The mark of a listed agent, given its newest proof and the refused fields. */
+export function agentMark(
+  live: AgentView,
+  proven: VerifiedAgent | undefined,
+  refused: ReadonlyMap<string, string>
+): Mark {
+  const reason = refused.get(fields.agent(live.key)) ?? refused.get(fields.all)
+  if (reason !== undefined) return { kind: "refused", reason }
+  if (!proven || proven.record === null) return UNVERIFIED
+  return verifiedIf(agentEquals(proven.record, live), proven.height)
 }
 
 /** The words a mark is read as, and shown in its tooltip. */

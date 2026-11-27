@@ -11,6 +11,8 @@
  *
  *   bun scripts/wallet-check.ts --genesis FILE --faucet-key FILE http://host:port [...]
  *
+ * Each agent transaction, sent again, is refused by every node (W4.7).
+ *
  * Prints one JSON line per step; exits 1 on any failure.
  */
 import { readFileSync } from "node:fs"
@@ -142,15 +144,30 @@ async function main() {
 
   // Each agent rests a bid for its wallet account.
   const orders: string[] = []
+  const signed: Uint8Array[] = []
   for (const [i, [wallet, secret]] of wallets.entries()) {
     const body = encodeBody([{ kind: "place", market: 0, side: "bid", price: 1_000_000n + BigInt(i), size: 1n, tif: "gtc" }])
     const tx = signAgentTransaction(ctx, secret, walletAccountId(wallet), 0n, 0n, body)
+    signed.push(agentTransactionEntry(tx))
     const sent = await node(i + 2).submitEntry(agentTransactionEntry(tx))
     const receipt = await committed(sent.id)
     if (receipt.kind !== "applied" || receipt.results[0]?.kind !== "placed") throw new Error(`agent bid: ${json(receipt)}`)
     orders.push(sent.id)
   }
   step("agents traded", { ids: orders })
+
+  // W4.7's exit gate: a replayed agent transaction is refused on every node.
+  for (const [n, client] of nodes.entries()) {
+    for (const entry of signed) {
+      try {
+        const answer = await client.submitEntry(entry)
+        throw new Error(`node ${n} took a replayed agent transaction (${answer.status})`)
+      } catch (e) {
+        if (!(e instanceof NodeApiError) || !/stale/.test(e.message)) throw e
+      }
+    }
+  }
+  step("replays refused", { nodes: nodes.length })
 
   // Every node, checked by the light client from genesis.
   const verifyEverywhere = async (expectAgents: boolean[]) => {

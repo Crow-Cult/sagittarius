@@ -78,17 +78,28 @@ export function OrderForm({
   const [slippage, setSlippage] = useState(String(DEFAULT_SLIPPAGE_BPS / 100))
   const [size, setSize] = useState(units.size(minLots))
 
-  if (wallet.account === null) {
+  if (wallet.blocked !== null && wallet.blocked !== "Loading") {
     return (
       <Card>
         <CardHeader>
           <CardTitle>Trade</CardTitle>
         </CardHeader>
         <CardContent className="text-sm">
-          <Link href="/account" className="underline">
-            Create or import a key
-          </Link>{" "}
-          to trade.
+          {wallet.mode === "key" ? (
+            <>
+              <Link href="/account" className="underline">
+                Connect a wallet, or create or import a key
+              </Link>{" "}
+              to trade.
+            </>
+          ) : (
+            <>
+              {wallet.blocked}.{" "}
+              <Link href="/account" className="underline">
+                Go to the account page
+              </Link>
+            </>
+          )}
         </CardContent>
       </Card>
     )
@@ -343,6 +354,7 @@ export function OrderForm({
               Boolean(tooSmall) ||
               !wallet.context ||
               !wallet.account ||
+              wallet.blocked !== null ||
               trust.paused
             }
           >

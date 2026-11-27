@@ -238,6 +238,19 @@ export function walletTypedData(context: ProtocolContext, nonce: bigint, op: Wal
   } as const
 }
 
+/**
+ * [`walletTypedData`] as the JSON `eth_signTypedData_v4` takes (D-215):
+ * `EIP712Domain` among the types, integers as decimal strings.
+ */
+export function eip712Json(context: ProtocolContext, nonce: bigint, op: WalletOp): string {
+  const data = walletTypedData(context, nonce, op)
+  return JSON.stringify({
+    ...data,
+    types: { EIP712Domain: EIP712_TYPES.EIP712Domain, ...data.types },
+    message: { ...data.message, accountNonce: nonce.toString() },
+  })
+}
+
 /** The EIP-712 digest of [`walletTypedData`], as the node computes it. */
 export function eip712Digest(context: ProtocolContext, nonce: bigint, op: WalletOp): Uint8Array {
   const separator = eip712DomainSeparator()
@@ -355,6 +368,35 @@ export function signAgentTransaction(
   const agent = publicKeyOf(secretKey)
   const signed = digest("agent-signature", agentPreimage(context, account, agent, approval, nonce, body))
   return { account, agent, approval, nonce, body, signature: ed25519.sign(signed, secretKey) }
+}
+
+/**
+ * An agent key the SDK never sees as bytes (D-215): its public key, and a
+ * function signing a 32-byte message with Ed25519 (RFC 8032), such as a
+ * non-extractable WebCrypto key's.
+ */
+export interface AgentSigner {
+  readonly publicKey: Uint8Array
+  sign(message: Uint8Array): Promise<Uint8Array>
+}
+
+/** `signAgentTransaction` through an `AgentSigner`; the signature is checked before it is returned. */
+export async function signAgentTransactionWith(
+  context: ProtocolContext,
+  signer: AgentSigner,
+  account: Uint8Array,
+  approval: bigint,
+  nonce: bigint,
+  body: Uint8Array
+): Promise<AgentTransaction> {
+  const agent = signer.publicKey
+  const signed = digest("agent-signature", agentPreimage(context, account, agent, approval, nonce, body))
+  const signature = await signer.sign(signed)
+  const tx = { account, agent, approval, nonce, body, signature }
+  if (signature.length !== 64 || !verifyAgentTransaction(context, tx)) {
+    throw new Error("the agent key signed something else")
+  }
+  return tx
 }
 
 export function verifyAgentTransaction(context: ProtocolContext, tx: AgentTransaction): boolean {

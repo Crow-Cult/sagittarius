@@ -1,7 +1,7 @@
 ---
 id: D-210
 title: W4 trades devnet funds in wallet accounts; deposits and withdrawals from other chains are their own milestone after M9
-status: proposed
+status: accepted
 date: 2026-11-26
 deciders: [maintainer]
 area: orderbook
@@ -10,7 +10,7 @@ refines: [D-116, D-181]
 supersedes: []
 superseded_by: []
 enforced_by:
-  - review
+  - web/e2e/tests/wallets.spec.ts
 ---
 
 # D-210: W4 trades devnet funds in wallet accounts; deposits and withdrawals from other chains are their own milestone after M9
@@ -55,5 +55,6 @@ Option 1, decided 2026-11-26 (W4.1).
 
 ## Confirmation
 
-Proposed until W4 ships the faucet to wallet accounts. B1 records its own
-decisions.
+Accepted in W4.7 (2026-11-27): the faucet mints to wallet accounts as to
+any account, and `web/e2e/tests/wallets.spec.ts` funds an Ethereum and a
+Solana wallet account through it. B1 records its own decisions.

@@ -5,6 +5,7 @@ import type {
   OrdersPage,
   RestingOrder,
   VerifiedAccount,
+  VerifiedAgent,
   VerifiedOrder,
 } from "@sagittarius/sdk"
 import { fromHex } from "@sagittarius/sdk"
@@ -14,6 +15,8 @@ import {
   UNVERIFIED,
   accountLies,
   accountMarks,
+  agentLie,
+  agentMark,
   confirmedPast,
   newestLie,
   pausedBy,
@@ -280,4 +283,70 @@ test("a caught lie pauses signing until confirmed; the same value again does not
   expect(pausedBy(lie, confirmed)).toBe(false)
   lie = newestLie(lie, nonce)
   expect(pausedBy(lie, confirmed)).toBe(true)
+})
+
+describe("agents (W4.7, D-214)", () => {
+  const KEY = "cd".repeat(32)
+  const agent = {
+    key: KEY,
+    name: "Laptop",
+    approval: 2n,
+    expiresAt: 9_000n,
+    nonce: 5n,
+  }
+  const record = {
+    approval: 2n,
+    expiresAt: 9_000n,
+    nonce: 5n,
+    name: "Laptop",
+  }
+  const at = (record: VerifiedAgent["record"]): VerifiedAgent => ({
+    height: 120n,
+    epoch: 0n,
+    record,
+  })
+
+  test("verified while the listed agent is the proven one; unverified otherwise", () => {
+    expect(agentMark(agent, at(record), NONE)).toEqual({
+      kind: "verified",
+      height: 120n,
+    })
+    expect(agentMark(agent, undefined, NONE)).toEqual(UNVERIFIED)
+    expect(agentMark(agent, at(null), NONE)).toEqual(UNVERIFIED)
+    for (const changed of [
+      { nonce: 6n },
+      { name: "Phone" },
+      { approval: 3n },
+      { expiresAt: 9_001n },
+    ]) {
+      expect(agentMark({ ...agent, ...changed }, at(record), NONE)).toEqual(
+        UNVERIFIED
+      )
+    }
+    const refused = new Map([[fields.agent(KEY), "no"]])
+    expect(agentMark(agent, at(record), refused)).toEqual({
+      kind: "refused",
+      reason: "no",
+    })
+    expect(
+      agentMark(agent, at(record), new Map([[fields.all, "link"]]))
+    ).toEqual({ kind: "refused", reason: "link" })
+  })
+
+  test("a listed agent the root does not hold, or holds otherwise, at that height is a lie", () => {
+    const shown = live(120n, { agents: [agent] })
+    expect(agentLie(KEY, at(record), shown)).toBeUndefined()
+    expect(agentLie(KEY, at(record), live(121n, { agents: [] }))).toBeUndefined()
+    expect(agentLie(KEY, at(record), live(120n))).toBeUndefined()
+    expect(agentLie(KEY, at(null), shown)?.reason).toMatch(
+      /does not hold/
+    )
+    expect(
+      agentLie(KEY, at({ ...record, nonce: 4n }), shown)
+    ).toEqual({
+      field: fields.agent(KEY),
+      reason:
+        "the node listed an agent at height 120 other than the one its certified root holds",
+    })
+  })
 })

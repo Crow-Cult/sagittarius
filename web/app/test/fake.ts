@@ -14,6 +14,7 @@ import { mock } from "bun:test"
 import type { Trust } from "@/lib/trust"
 import type { Verification } from "@/lib/verifier"
 import type { Wallet } from "@/lib/wallet"
+import type { Connector } from "@/lib/wallets/types"
 
 export const BTC: Asset = { id: 0, symbol: "BTC", decimals: 8 }
 export const USDC: Asset = { id: 1, symbol: "USDC", decimals: 6 }
@@ -35,14 +36,24 @@ const STAMP = { height: 120n, stateRoot: null, certified: 118n }
 function wallet(): Wallet & { submitted: Action[][] } {
   const submitted: Action[][] = []
   return {
+    mode: "key",
     account: ACCOUNT,
     context: { chainId: new Uint8Array(32), version: 2 },
     contextError: null,
     entries: [],
+    blocked: null,
     create: mock(async () => {}),
     import: mock(async () => {}),
     export: mock(async () => "{}"),
     forget: mock(async () => {}),
+    session: null,
+    connected: false,
+    agent: { kind: "loading" },
+    agentKey: null,
+    connect: mock(async () => {}),
+    disconnect: mock(async () => {}),
+    approve: mock(async () => {}),
+    revoke: mock(async () => {}),
     fund: mock(async () => "cd".repeat(32)),
     submit: mock((actions: Action[]) => void submitted.push(actions)),
     submitted,
@@ -63,6 +74,7 @@ function verification(): Verification {
     state: "ready",
     account: undefined,
     orders: new Map(),
+    agents: new Map(),
     refused: new Map(),
   }
 }
@@ -71,6 +83,7 @@ export const fake = {
   wallet: wallet(),
   trust: trust(),
   verification: verification(),
+  connectors: [] as readonly Connector[],
   account: undefined as AccountView | undefined,
   orders: undefined as OrdersPage | undefined,
   fills: undefined as TradesPage | undefined,
@@ -82,6 +95,7 @@ export function resetFake() {
   fake.wallet = wallet()
   fake.trust = trust()
   fake.verification = verification()
+  fake.connectors = []
   fake.account = {
     ...STAMP,
     account: ACCOUNT,

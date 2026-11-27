@@ -7,16 +7,24 @@ import { describe, expect, test } from "bun:test"
 import { ed25519 } from "@noble/curves/ed25519.js"
 
 import {
+  type AgentSigner,
   type WalletAction,
   agentMaySend,
+  eip712Digest,
+  eip712Json,
   ethereumSignature,
   recoverEthereumAddress,
   publicKeyOf,
+  signAgentTransaction,
+  signAgentTransactionWith,
   solanaMessage,
+  toHex,
   usableKey,
   validAgentName,
+  verifyAgentTransaction,
   verifyWalletAction,
 } from "../src/index.ts"
+import { typedDataDigest } from "./eip712-generic.ts"
 
 const ctx = { chainId: new Uint8Array(32).fill(0x44), version: 4 }
 const secret = new Uint8Array(32).fill(0x21)
@@ -92,5 +100,75 @@ describe("wallet checks at their edges", () => {
     expect(agentMaySend([place, cancel])).toBe(true)
     expect(agentMaySend([place, { kind: "transfer", asset: 0, to: new Uint8Array(32), amount: 1n }])).toBe(false)
     expect(agentMaySend([{ kind: "mint", asset: 0, to: new Uint8Array(32), amount: 1n }])).toBe(false)
+  })
+})
+
+describe("agent signers that are not bytes (D-215)", () => {
+  const account = new Uint8Array(32).fill(0xaa)
+  const body = new Uint8Array([0, 0])
+
+  test("a WebCrypto Ed25519 key signs as the secret key does, and a wrong signer is caught", async () => {
+    const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"])) as CryptoKeyPair
+    const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))
+    const signer: AgentSigner = {
+      publicKey,
+      sign: async (m) => new Uint8Array(await crypto.subtle.sign("Ed25519", pair.privateKey, m as BufferSource)),
+    }
+    const tx = await signAgentTransactionWith(ctx, signer, account, 3n, 7n, body)
+    expect(verifyAgentTransaction(ctx, tx)).toBe(true)
+    expect(toHex(tx.agent)).toBe(toHex(publicKey))
+    expect([tx.approval, tx.nonce]).toEqual([3n, 7n])
+    // The same as signing with the bytes, for a key we can hold as bytes.
+    const seed = new Uint8Array(32).fill(0x31)
+    const bytes: AgentSigner = { publicKey: publicKeyOf(seed), sign: async (m) => ed25519.sign(m, seed) }
+    const a = await signAgentTransactionWith(ctx, bytes, account, 0n, 0n, body)
+    expect(toHex(a.signature)).toBe(toHex(signAgentTransaction(ctx, seed, account, 0n, 0n, body).signature))
+    // A signer whose key is not the one it names.
+    const liar: AgentSigner = { publicKey, sign: async (m) => ed25519.sign(m, seed) }
+    await expect(signAgentTransactionWith(ctx, liar, account, 0n, 0n, body)).rejects.toThrow(/signed something else/)
+  })
+})
+
+describe("the typed data as eth_signTypedData_v4 takes it (D-215)", () => {
+  const agent = new Uint8Array(32).fill(0x31)
+
+  test("a generic EIP-712 encoder over the JSON gets the node's digest", () => {
+    // The encoder first reproduces EIP-712's published Mail example.
+    const mail = JSON.stringify({
+      types: {
+        EIP712Domain: [
+          { name: "name", type: "string" },
+          { name: "version", type: "string" },
+          { name: "chainId", type: "uint256" },
+          { name: "verifyingContract", type: "address" },
+        ],
+        Person: [
+          { name: "name", type: "string" },
+          { name: "wallet", type: "address" },
+        ],
+        Mail: [
+          { name: "from", type: "Person" },
+          { name: "to", type: "Person" },
+          { name: "contents", type: "string" },
+        ],
+      },
+      primaryType: "Mail",
+      domain: { name: "Ether Mail", version: "1", chainId: 1, verifyingContract: "0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC" },
+      message: {
+        from: { name: "Cow", wallet: "0xCD2a3d9F938E13CD947Ec05AbC7FE734Df8DD826" },
+        to: { name: "Bob", wallet: "0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB" },
+        contents: "Hello, Bob!",
+      },
+    })
+    expect(toHex(typedDataDigest(mail))).toBe("be609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2")
+    for (const [nonce, op] of [
+      [0n, { kind: "approve", agent, name: "Laptop" }],
+      [2n ** 64n - 1n, { kind: "revoke", agent }],
+    ] as const) {
+      const json = eip712Json(ctx, nonce, op)
+      expect(toHex(typedDataDigest(json))).toBe(toHex(eip712Digest(ctx, nonce, op)))
+      // Integers travel as decimal strings: JSON numbers lose precision past 2^53.
+      expect(JSON.parse(json).message.accountNonce).toBe(nonce.toString())
+    }
   })
 })

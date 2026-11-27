@@ -116,10 +116,10 @@ fn an_exchange_genesis_and_order_transactions() {
         &client_key,
     ]);
     let g = json(&node(&args));
-    // D-207: version 3 is the exchange's default.
-    assert_eq!(g["protocol_version"], 3);
+    // D-216: version 4 is the exchange's default.
+    assert_eq!(g["protocol_version"], 4);
     assert_eq!(g["epoch_length"], 10_000);
-    version_3_is_the_default(&args, &d, &g);
+    version_4_is_the_default(&args, &d, &g);
     assert_eq!(g["application"], "exchange");
     let loaded = sagittarius_node::config::load_genesis(&genesis).unwrap();
     let sagittarius_config::Application::Exchange(exchange) = loaded.application() else {
@@ -192,7 +192,7 @@ fn an_exchange_genesis_and_order_transactions() {
 /// D-174: version 2 with 10,000 blocks per epoch unless asked otherwise
 /// (`args` made the default exchange genesis `g`); versions 0 and 1 still
 /// on request, and without an epoch length.
-fn version_3_is_the_default(args: &[&str], d: &Path, g: &Value) {
+fn version_4_is_the_default(args: &[&str], d: &Path, g: &Value) {
     let out = d.join("genesis-other.hex");
     let with = |extra: &[&'static str]| {
         let mut v = args.to_vec();
@@ -201,11 +201,14 @@ fn version_3_is_the_default(args: &[&str], d: &Path, g: &Value) {
         v
     };
     let short = json(&node(&with(&["--epoch-length", "2000"])));
-    assert_eq!(short["protocol_version"], 3);
+    assert_eq!(short["protocol_version"], 4);
     assert_eq!(short["epoch_length"], 2000);
     assert_ne!(short["chain_id"], g["chain_id"]);
     let loaded = sagittarius_node::config::load_genesis(&out).unwrap();
     assert_eq!(loaded.epoch_length(), Some(2_000));
+    let v3 = json(&node(&with(&["--protocol-version", "3"])));
+    assert_eq!(v3["protocol_version"], 3);
+    assert_ne!(v3["chain_id"], g["chain_id"]);
     let v2 = json(&node(&with(&["--protocol-version", "2"])));
     assert_eq!(v2["protocol_version"], 2);
     assert_ne!(v2["chain_id"], g["chain_id"]);

@@ -264,11 +264,33 @@ export class LightClient {
     return nextSet
   }
 
+  /** The sync under way: another waits for it, then looks again. */
+  private syncing: Promise<bigint> | undefined
+
   /**
    * Follows the links from the newest verified epoch to the node's, a page
    * at a time, and saves the sets verified. Returns the newest epoch.
+   * Syncs asked for at once run one after another (W4.7): two pages
+   * fetched for the same epoch are never both taken.
    */
   async sync(fetchPage: (from: bigint) => Promise<EpochsPage>): Promise<bigint> {
+    while (this.syncing) {
+      try {
+        await this.syncing
+      } catch {
+        // Its caller sees its refusal; this one looks for itself.
+      }
+    }
+    const run = this.follow(fetchPage)
+    this.syncing = run
+    try {
+      return await run
+    } finally {
+      if (this.syncing === run) this.syncing = undefined
+    }
+  }
+
+  private async follow(fetchPage: (from: bigint) => Promise<EpochsPage>): Promise<bigint> {
     try {
       for (;;) {
         const page = await fetchPage(this.epoch)

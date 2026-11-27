@@ -117,6 +117,24 @@ describe("the sequencer", () => {
     expect(s.needsNonce()).toBe(false)
   })
 
+  test("a refused agent is final; its nonce is read again unless it was used (D-212)", () => {
+    const s = new Sequencer<string>()
+    s.nonceIs(0n)
+    for (const p of ["a", "b"]) s.add(p)
+    s.take()
+    s.receipt(1, { kind: "agent-refused", refusal: "not-permitted" })
+    expect(states(s)[0]).toEqual(["a", "failed", 0n])
+    expect(s.get(1)?.error).toBe("agent refused: not-permitted")
+    expect(s.needsNonce()).toBe(false)
+    s.receipt(2, { kind: "agent-refused", refusal: "expired" })
+    expect(states(s)[1]).toEqual(["b", "failed", 1n])
+    expect(s.needsNonce()).toBe(true)
+    s.nonceIs(1n)
+    s.add("c")
+    expect(s.take()).toEqual([{ id: 3, nonce: 1n, payload: "c" }])
+    expect(s.get(2)?.state).toBe("failed")
+  })
+
   test("the node's nonce is not taken again while all is well", () => {
     const s = new Sequencer<string>()
     s.nonceIs(3n)

@@ -14,19 +14,20 @@ with SIGKILL, keeps submitting, restarts it, and checks that:
 - every node holds the same state certificate at a common certified height (D-127);
 - on the exchange, every node reports the same commitment version 2 tree root
   once the transactions are in, the SIGKILLed one included (D-202, D-204);
-- on version 3, every node also holds the same commitment 2 certificate at a
+- from version 3, every node also holds the same commitment 2 certificate at a
   common height, for the same block as commitment 1's, and at the epoch
   boundary both name the same next set (D-203);
-- with `--light-client` (version 3, D-198), the SDK's light client checks
+- with `--light-client` (versions 3 and 4, D-198), the SDK's light client checks
   every node as the browser would: from the genesis file alone it follows
   the epoch links across the change of membership, then verifies the
   client's proven nonce and each of its resting orders against a commitment
   2 certificate (`web/sdk/scripts/light-check.ts`, needs `bun` and
-  `web/node_modules`);
+  `web/node_modules`); on version 4 the SDK's wallet flow runs on every node
+  too (`web/sdk/scripts/wallet-check.ts`, D-214);
 - the survivors stop cleanly on SIGTERM.
 
-The protocol version is the node's default unless asked for: 3 on the
-exchange (D-207), 2 on the key-value application (D-174). From version 2
+The protocol version is the node's default unless asked for: 4 on the
+exchange (D-216), 2 on the key-value application (D-174). From version 2
 the chain has 1,000 blocks per epoch, and a
 fifth process with a key outside the genesis set starts as a follower (D-153).
 While the client trades, `set-change propose`, `sign` (by all four) and
@@ -46,10 +47,11 @@ committing on all five.
     scripts/devnet.py --app key-value the toy key-value application instead
     scripts/devnet.py --protocol-version 2
                                       a version 2 exchange (D-154), commitment 1
-                                      alone; version 3 is the default (D-207)
-    scripts/devnet.py --light-client  also check every node of the version 3
+                                      alone; 3 has no wallet accounts; version 4
+                                      is the default (D-216)
+    scripts/devnet.py --light-client  also check every node of a version 3 or 4
                                       exchange with the SDK's light client
-                                      (E8.5, D-198)
+                                      (E8.5, D-198), and on 4 its wallet flow
 
 Standard library only.
 """
@@ -232,8 +234,8 @@ EPOCH_LENGTH = 1000
 
 
 def default_version(app):
-    """The node's default protocol version for `app` (D-174, D-207)."""
-    return "3" if app == "exchange" else "2"
+    """The node's default protocol version for `app` (D-174, D-216)."""
+    return "4" if app == "exchange" else "2"
 
 
 def setup(binary, workdir, timing=FAST, app="exchange", fund=(), version=None, extra=0):
@@ -609,9 +611,9 @@ def scenario(binary, workdir, keep, app, version=None, light_client=False):
                     steps = wallet_check(genesis, client_dir, everyone)
                     verified = sum(1 for s in steps if s.get("step") == "verified")
                     log(f"wallets: an Ethereum and a Solana wallet approved agents that traded; "
-                        f"the light client verified agents, accounts and orders on "
-                        f"{verified // 2} nodes, before and after a revocation, and every node "
-                        f"refused the revoked agent")
+                        f"every node refused their transactions replayed; the light client "
+                        f"verified agents, accounts and orders on {verified // 2} nodes, before "
+                        f"and after a revocation, and every node refused the revoked agent")
 
         code, metrics = http(victim.api, "GET", "/metrics")
         if code != 200 or "sagittarius_finalized_height" not in metrics:
@@ -708,8 +710,8 @@ def main():
     parser.add_argument("--app", choices=["exchange", "key-value"], default="exchange",
                         help="the application genesis names (D-123)")
     parser.add_argument("--protocol-version", choices=["0", "1", "2", "3", "4"],
-                        help="the genesis protocol version (default: the node's, 3 on the "
-                             "exchange and 2 on key-value; D-174, D-207; 4 adds wallet "
+                        help="the genesis protocol version (default: the node's, 4 on the "
+                             "exchange and 2 on key-value; D-174, D-216; 4 adds wallet "
                              "accounts, D-212)")
     parser.add_argument("--light-client", action="store_true",
                         help="versions 3 and 4: check every node with the SDK's light client "
@@ -717,7 +719,7 @@ def main():
     args = parser.parse_args()
     version = args.protocol_version or default_version(args.app)
     if args.light_client and version not in ("3", "4"):
-        parser.error("--light-client needs protocol version 3 (the exchange's default) or 4")
+        parser.error("--light-client needs protocol version 3, or 4 (the exchange's default)")
 
     binary = args.binary or build(args.release)
     workdir = args.dir or Path(tempfile.mkdtemp(prefix="sagittarius-devnet-"))

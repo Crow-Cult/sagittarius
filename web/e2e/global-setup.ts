@@ -79,9 +79,8 @@ export default async function globalSetup() {
       binary,
       "--serve",
       endpoints,
-      // E8.6: proofs need commitment 2 certified (D-203).
-      "--protocol-version",
-      "3",
+      // The node's default, version 4 (D-216): commitment 2 certified for
+      // proofs (E8.6, D-203) and wallet accounts (W4.7, D-212).
       "--dir",
       join(work, "devnet"),
     ],

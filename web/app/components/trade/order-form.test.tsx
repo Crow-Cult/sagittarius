@@ -36,11 +36,32 @@ afterEach(cleanup)
 
 describe("the order form", () => {
   test("without a key it points to the account page", () => {
-    fake.wallet = { ...fake.wallet, account: null }
+    fake.wallet = {
+      ...fake.wallet,
+      account: null,
+      blocked: "Create or import a key, or connect a wallet, to trade",
+    }
     const view = form()
     expect(
       view
-        .getByRole("link", { name: "Create or import a key" })
+        .getByRole("link", { name: "Connect a wallet, or create or import a key" })
+        .getAttribute("href")
+    ).toBe("/account")
+    expect(view.queryByLabelText("Price (USDC)")).toBeNull()
+  })
+
+  test("a wallet without an approved agent points to the account page (W4.7)", () => {
+    fake.wallet = {
+      ...fake.wallet,
+      mode: "wallet",
+      blocked:
+        "Approve an agent key for this browser on the account page to trade",
+    }
+    const view = form()
+    expect(view.getByText(/Approve an agent key for this browser/)).toBeTruthy()
+    expect(
+      view
+        .getByRole("link", { name: "Go to the account page" })
         .getAttribute("href")
     ).toBe("/account")
     expect(view.queryByLabelText("Price (USDC)")).toBeNull()

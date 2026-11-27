@@ -213,14 +213,16 @@ Depends on W3. Traders connect an existing wallet, Ethereum and Solana first, in
 of a key made in the browser. The wallet owns the account and approves, once per browser,
 an Ed25519 agent key that places and cancels orders for 30 days without prompts and can
 never move funds (D-209), in a new protocol version; funds stay devnet funds (D-210);
-wallets are reached through viem and the Solana Wallet Standard (D-211).
+wallets are reached through the standards directly, EIP-1193 and EIP-6963 for Ethereum and
+the Wallet Standard for Solana (D-211, D-215).
 
 Exit gate: a trader connects an Ethereum or a Solana wallet, approves an agent once and
 trades with no further prompt; a revoked, expired, replayed or out-of-scope agent
 transaction is refused on every node; the vectors agree in Rust, Python and TypeScript;
 the end-to-end suite runs both wallets.
 
-Status (2026-11-26): in progress; decisions taken (D-209 to D-211).
+Status (2026-11-27): met; see [the app](verification.md#app-w47). Version 4 is the
+exchange's default (D-216).
 
 ## T1 — Public testnet
 

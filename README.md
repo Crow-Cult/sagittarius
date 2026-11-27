@@ -78,7 +78,7 @@ cargo run -p sagittarius-sim --release -- list     # scenarios; also: run NAME [
                                                    # replay PATH, sweep NAME --seeds N, minimize PATH
 python3 scripts/devnet.py                          # four validator processes on the exchange; kill, restart, and check (--app key-value for the toy);
                                                    # from version 2 a fifth process joins and v3 leaves at the boundary;
-                                                   # version 3 (both state commitments certified) is the exchange's default
+                                                   # version 4 (both state commitments certified, wallet accounts) is the exchange's default
 python3 scripts/devnet.py --keep                   # the same, left running (endpoints are printed)
 python3 scripts/bench.py                           # performance baseline into docs/m4-baseline.md
 (cd web && bun install && bun run --cwd sdk test)  # the web track (D-191): the TypeScript SDK against the golden vectors

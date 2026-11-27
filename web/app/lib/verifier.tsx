@@ -13,6 +13,7 @@
  */
 import {
   type AccountView,
+  type AgentView,
   CERTIFY_EVERY,
   IndexedDbSetCache,
   LightClient,
@@ -22,6 +23,7 @@ import {
   type RestingOrder,
   Refused,
   type VerifiedAccount,
+  type VerifiedAgent,
   type VerifiedOrder,
   fromHex,
 } from "@sagittarius/sdk"
@@ -44,6 +46,8 @@ import {
   Shown,
   accountLies,
   accountMarks,
+  agentLie,
+  agentMark,
   fields,
   orderLie,
   orderMark,
@@ -68,6 +72,8 @@ export interface Verification {
   readonly account: VerifiedAccount | undefined
   /** By `fields.order` key. */
   readonly orders: ReadonlyMap<string, VerifiedOrder>
+  /** By agent key (hex): W4.7, D-214. */
+  readonly agents: ReadonlyMap<string, VerifiedAgent>
   /** Refused values, by `fields` key, with why. */
   readonly refused: ReadonlyMap<string, string>
 }
@@ -76,6 +82,7 @@ const STARTING: Verification = {
   state: "starting",
   account: undefined,
   orders: new Map(),
+  agents: new Map(),
   refused: new Map(),
 }
 
@@ -92,6 +99,12 @@ export function useAccountMarks(live: AccountView | undefined): AccountMarks {
     () => accountMarks(live, v.account, v.refused),
     [live, v.account, v.refused]
   )
+}
+
+/** D-199's mark for one of the account's agents (W4.7). */
+export function useAgentMark(agent: AgentView): Mark {
+  const v = useVerification()
+  return agentMark(agent, v.agents.get(agent.key), v.refused)
 }
 
 /** D-199's mark for one live order. */
@@ -261,6 +274,7 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
       const refused = new Map<string, string>()
       let proven: VerifiedAccount | undefined
       const orders = new Map<string, VerifiedOrder>()
+      const agents = new Map<string, VerifiedAgent>()
       const page = queryClient.getQueryData<OrdersPage>([
         "account",
         account,
@@ -331,6 +345,35 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
               }
             })
         )
+        // W4.7 (D-214): each agent the node lists for the account, at most
+        // eight (D-212).
+        await Promise.all(
+          (linkRefused ? [] : live.agents).map(async (a) => {
+            const field = fields.agent(a.key)
+            try {
+              const answer = await node.agentProof(account as string, a.key)
+              await synced(answer.epoch)
+              const verified = (client as LightClient).verifyAgent(
+                answer,
+                me,
+                fromHex(a.key)
+              )
+              agents.set(a.key, verified)
+              const lie = agentLie(
+                a.key,
+                verified,
+                shownAccount.current.at(verified.height)
+              )
+              if (lie) lies.push(lie)
+            } catch (error) {
+              if (error instanceof LinkRefused) return refuseAll(error)
+              if (unanswered(error)) return
+              const reason = `the agent's proof was refused: ${(error as Error).message}`
+              refused.set(field, reason)
+              lies.push({ field, reason })
+            }
+          })
+        )
         if (advanced) lastCertified = live.certified
         for (const lie of lies) refused.set(lie.field, lie.reason)
         if (stopped) return
@@ -342,6 +385,7 @@ export function VerifierProvider({ children }: { children: React.ReactNode }) {
               state: "ready",
               account: proven ?? before.account,
               orders,
+              agents,
               refused: new Map([...before.refused, ...refused]),
             },
           }

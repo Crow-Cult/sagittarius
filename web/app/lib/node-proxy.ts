@@ -30,7 +30,8 @@ const CURSOR = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}\\.${NUM}$`)
 
 /** What the browser may reach: the node's order-book reads, status,
  * blocks, certificates under either commitment, state proofs and epoch
- * links (D-205), transaction lookups and submission (D-180). */
+ * links (D-205), transaction lookups and submission (D-180), agents'
+ * proofs and wallet entries (D-214). */
 export const ROUTES: readonly Route[] = [
   { method: "GET", path: /^status$/, query: {}, kind: "read" },
   { method: "GET", path: /^markets$/, query: {}, kind: "read" },
@@ -96,6 +97,13 @@ export const ROUTES: readonly Route[] = [
     query: {},
     kind: "read",
   },
+  // D-214: an agent's record, or its absence (W4.7).
+  {
+    method: "GET",
+    path: new RegExp(`^proof/agent/${ID}/${ID}$`),
+    query: {},
+    kind: "read",
+  },
   {
     method: "GET",
     path: /^epochs$/,
@@ -104,6 +112,8 @@ export const ROUTES: readonly Route[] = [
   },
   { method: "GET", path: new RegExp(`^tx/${ID}$`), query: {}, kind: "read" },
   { method: "POST", path: /^tx$/, query: {}, kind: "submit" },
+  // D-214: wallet actions and agent transactions, kind byte first (W4.7).
+  { method: "POST", path: /^entry$/, query: {}, kind: "submit" },
 ]
 
 export interface Bucket {

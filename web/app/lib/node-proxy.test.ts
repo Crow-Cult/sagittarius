@@ -81,6 +81,7 @@ describe("the allowlist", () => {
       "certificate/10?commitment=2",
       `proof/account/${A}`,
       "proof/order/0/1.2.0",
+      `proof/agent/${A}/${A}`,
       "epochs?from=3",
       "epochs",
       `tx/${A}`,
@@ -102,6 +103,19 @@ describe("the allowlist", () => {
       method: "POST",
       url: "/tx",
       body: '{"tx":"00"}',
+    })
+    const entry = await p.handle(
+      ...request("entry", {
+        method: "POST",
+        body: '{"entry":"0300"}',
+        headers: { "content-type": "application/json" },
+      })
+    )
+    expect(entry.status).toBe(200)
+    expect(seen.at(-1)).toMatchObject({
+      method: "POST",
+      url: "/entry",
+      body: '{"entry":"0300"}',
     })
   })
 
@@ -133,6 +147,10 @@ describe("the allowlist", () => {
       "proof/order/0/1/2/0",
       "proof/order/x/1.2.0",
       "proof",
+      `proof/agent/${A}`,
+      `proof/agent/${A}/XYZ`,
+      `proof/agent/${A}/${A}/0`,
+      "entries",
       "epochs/0",
     ]) {
       const response = await p.handle(...request(path))
@@ -178,8 +196,11 @@ describe("the allowlist", () => {
     expect(headers.authorization).toBeUndefined()
   })
 
-  test("the table has one submission route, and every pattern is anchored", () => {
-    expect(ROUTES.filter((r) => r.method === "POST").length).toBe(1)
+  test("the table has two submission routes, and every pattern is anchored", () => {
+    // Transactions (D-180), and wallet actions and agent transactions (D-214).
+    expect(
+      ROUTES.filter((r) => r.method === "POST").map((r) => r.path.source)
+    ).toEqual(["^tx$", "^entry$"])
     for (const r of ROUTES) {
       expect(r.path.source.startsWith("^") && r.path.source.endsWith("$")).toBe(
         true
